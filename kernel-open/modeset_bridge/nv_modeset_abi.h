@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* Self-contained 580.178.04 RM<->Modeset C ABI declarations for nvidia_rs_modeset_bridge.ko.
+/* Self-contained 580.178.04 and 615.71.09 RM<->Modeset C ABI declarations for nvidia_rs_modeset_bridge.ko.
  * Type names, struct tags, field types, and function prototypes match the Linux
- * kernel ABI expected by stock nvidia-modeset.ko (580.178.04), enabling exact
+ * kernel ABI expected by the selected stock nvidia-modeset.ko, enabling exact
  * CONFIG_MODVERSIONS genksyms CRC conformance without requiring external headers. */
 #ifndef _NV_RS_MODESET_ABI_H_
 #define _NV_RS_MODESET_ABI_H_
@@ -22,12 +22,19 @@ typedef struct {
     } pci_info;
 
     NvBool needs_numa_setup;
+#ifdef NV_RS_MODESET_615
+    NvBool is_soc_disp;
+#endif
     void *os_device_ptr;
 } nv_gpu_info_t;
 
 #define NV_RM_PAGE_SHIFT 12
 #define NV_RM_PAGE_SIZE  (1 << NV_RM_PAGE_SHIFT)
+#if defined(CONFIG_X86_64)
 #define NV_STACK_SIZE    (NV_RM_PAGE_SIZE * 3)
+#else
+#define NV_STACK_SIZE    (NV_RM_PAGE_SIZE * 2)
+#endif
 
 typedef struct nvidia_stack_s {
     NvU32 size;
@@ -54,8 +61,13 @@ typedef struct {
     int (*alloc_stack)(nvidia_modeset_stack_ptr *sp);
     void (*free_stack)(nvidia_modeset_stack_ptr sp);
     NvU32 (*enumerate_gpus)(nv_gpu_info_t *gpu_info);
+#ifdef NV_RS_MODESET_615
+    int (*open_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp, NvBool reset_aware);
+    void (*close_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp, NvBool reset_aware);
+#else
     int (*open_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp);
     void (*close_gpu)(NvU32 gpu_id, nvidia_modeset_stack_ptr sp);
+#endif
     void (*op)(nvidia_modeset_stack_ptr sp, void *ops_cmd);
     int (*set_callbacks)(const nvidia_modeset_callbacks_t *cb);
 } nvidia_modeset_rm_ops_t;

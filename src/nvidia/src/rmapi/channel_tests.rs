@@ -543,6 +543,7 @@ fn v100() -> Gpu {
         attached: None,
         facts: Some(facts),
         opens: 0,
+        external_kernel_clients: 0,
     }
 }
 

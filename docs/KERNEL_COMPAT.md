@@ -2,6 +2,23 @@
 
 Conditional compile guards and version-independent stock-parity patterns in the `kernel-open` C shims for Linux 5.15 through 7.3+.
 
+## NVIDIA 615.71.09 modeset ABI
+
+`NV_RS_MODESET_VERSION=615.71.09` selects the modeset callback prototypes for this
+driver release independently of the Linux kernel version. The 615 GPU record uses
+byte 13 for `is_soc_disp`. PCI GPUs report zero there. Both reset-aware and ordinary
+kernel clients take a device reference. Only ordinary kernel clients contribute to
+the external-client component of `GPU_GET_ID_INFO`'s `IN_USE` bit. The stock
+definitions are in
+[NVIDIA's modeset header](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/615.71.09/kernel-open/common/inc/nv-modeset-interface.h),
+[GPU info header](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/615.71.09/kernel-open/common/inc/nv-gpu-info.h),
+[device get/put implementation](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/615.71.09/kernel-open/nvidia/nv.c),
+and [RM client accounting](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/615.71.09/src/nvidia/src/kernel/gpu/gpu_rmapi.c).
+
+NVKMS in both releases passes a 48-byte `NVOS64_PARAMETERS` to `NV04_ALLOC`.
+Its status is at byte 40 of the payload. The bridge reports `NV_ERR_NOT_SUPPORTED`
+for unimplemented memory, sharing, and vblank operations. [Stock kernel RM operation layout](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/615.71.09/src/nvidia/arch/nvalloc/unix/include/nv-kernel-rmapi-ops.h)
+
 ## Stock-parity version-independent patterns
 
 Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogether, we mirror stock directly:

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* Standalone RM<->Modeset symbol bridge module (`nvidia_rs_modeset_bridge.ko`).
  *
- * Exports `nvidia_get_rm_ops` with exact 580.178.04 C prototype and Linux
+ * Exports `nvidia_get_rm_ops` with the selected stock C prototype and Linux
  * CONFIG_MODVERSIONS CRC, forwarding every modeset RM operation into
  * `nvidia_rs.ko`'s Rust `nv_rs_modeset_*` state machine. */
 #include <linux/module.h>
@@ -13,8 +13,13 @@ extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
 extern int nv_rs_modeset_alloc_stack(void **sp);
 extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
+#ifdef NV_RS_MODESET_615
+extern int nv_rs_modeset_open_gpu_615(u32 gpu_id, u8 reset_aware);
+extern void nv_rs_modeset_close_gpu_615(u32 gpu_id, u8 reset_aware);
+#else
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
+#endif
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 
@@ -41,6 +46,25 @@ static NvU32 bridge_enumerate_gpus(nv_gpu_info_t *gpu_info)
 	return count;
 }
 
+#ifdef NV_RS_MODESET_615
+static int bridge_open_gpu(NvU32 gpu_id, nvidia_modeset_stack_ptr sp, NvBool reset_aware)
+{
+	int rc = nv_rs_modeset_open_gpu_615(gpu_id, reset_aware);
+
+	if (debug_trace)
+		pr_info("nvidia_rs_modeset_bridge: open_gpu(0x%x, reset_aware=%u) -> %d\n",
+			gpu_id, reset_aware, rc);
+	return rc;
+}
+
+static void bridge_close_gpu(NvU32 gpu_id, nvidia_modeset_stack_ptr sp, NvBool reset_aware)
+{
+	if (debug_trace)
+		pr_info("nvidia_rs_modeset_bridge: close_gpu(0x%x, reset_aware=%u)\n",
+			gpu_id, reset_aware);
+	nv_rs_modeset_close_gpu_615(gpu_id, reset_aware);
+}
+#else
 static int bridge_open_gpu(NvU32 gpu_id, nvidia_modeset_stack_ptr sp)
 {
 	int rc = nv_rs_modeset_open_gpu(gpu_id, (void *)sp);
@@ -57,6 +81,8 @@ static void bridge_close_gpu(NvU32 gpu_id, nvidia_modeset_stack_ptr sp)
 	nv_rs_modeset_close_gpu(gpu_id, (void *)sp);
 }
 
+#endif
+
 static void bridge_op(nvidia_modeset_stack_ptr sp, void *ops_cmd)
 {
 	u32 op = ops_cmd ? *(u32 *)ops_cmd : 0xffffffffU;
@@ -70,7 +96,7 @@ static void bridge_op(nvidia_modeset_stack_ptr sp, void *ops_cmd)
 				p[0], p[1], p[2], p[3],
 				(p[3] == NV_RM_DISP_CLASS_COMMON || (p[3] & 0x00f0U) == 0x0070U)
 					? " [DISP]" : "",
-				p[6]);
+				p[10]); /* NVOS64_PARAMETERS.status */
 			break;
 		case NV_RM_KERNEL_OP_CONTROL:
 			pr_info("nvidia_rs_modeset_bridge: op(CTRL hClient=0x%x hObj=0x%x cmd=0x%x%s sz=%u) -> status=0x%x\n",
@@ -127,7 +153,16 @@ static int bridge_set_callbacks(const nvidia_modeset_callbacks_t *cb)
 
 NV_STATUS nvidia_get_rm_ops(nvidia_modeset_rm_ops_t *rm_ops)
 {
-	NV_STATUS status = nv_rs_modeset_get_rm_ops((void *)rm_ops);
+	NV_STATUS status;
+
+#ifdef NV_RS_MODESET_615
+	if (rm_ops && rm_ops->version_string &&
+	    strcmp(rm_ops->version_string, NV_RS_MODESET_VERSION) != 0) {
+		rm_ops->version_string = NV_RS_MODESET_VERSION;
+		return 0xffffU; /* NV_ERR_GENERIC */
+	}
+#endif
+	status = nv_rs_modeset_get_rm_ops((void *)rm_ops);
 
 	if (status == 0 && rm_ops) {
 		rm_ops->alloc_stack = bridge_alloc_stack;
@@ -146,7 +181,7 @@ EXPORT_SYMBOL(nvidia_get_rm_ops);
 
 static int __init nv_rs_modeset_bridge_init(void)
 {
-	pr_info("nvidia_rs_modeset_bridge: loaded (580.178.04 RM<->Modeset bridge)\n");
+	pr_info("nvidia_rs_modeset_bridge: loaded (%s RM<->Modeset bridge)\n", NV_RS_MODESET_VERSION);
 	return 0;
 }
 
@@ -159,5 +194,5 @@ module_init(nv_rs_modeset_bridge_init);
 module_exit(nv_rs_modeset_bridge_exit);
 
 MODULE_LICENSE("MIT");
-MODULE_VERSION("580.178.04");
+MODULE_VERSION(NV_RS_MODESET_VERSION);
 MODULE_DESCRIPTION("Clean-room Rust nvidia_rs RM<->Modeset symbol bridge for stock nvidia-modeset.ko");

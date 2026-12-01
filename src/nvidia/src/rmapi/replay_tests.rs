@@ -138,6 +138,7 @@ fn capture_machine(node: &mut ControlNode<16, 512>) {
                 // GPUs (sysfs: device 0x1db5, subsystem 10de:1249, revision 0xa1).
                 facts: Some(v100_facts()),
                 opens: 1,
+                external_kernel_clients: 0,
             })
             .unwrap();
     }

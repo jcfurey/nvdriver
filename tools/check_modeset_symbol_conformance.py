@@ -6,8 +6,7 @@ Checks:
    by stock nvidia.ko (`nvidia_get_rm_ops`) is exported by
    `kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko`.
 2. Every CONFIG_MODVERSIONS CRC in stock nvidia-modeset.ko / nvidia-drm.ko matches
-   `nvidia_rs_modeset_bridge.ko`'s Module.symvers 100% (so stock modules load cleanly
-   without --force).
+   the symbol versions exported by the bridge modules.
 3. Every undefined symbol in stock nvidia-drm.ko provided by stock nvidia-modeset.ko
    (`nvKmsKapi*`) has matching CRCs between stock nvidia-drm.ko and stock nvidia-modeset.ko.
 4. Every `nv_rs_modeset_*` symbol imported by `nvidia_rs_modeset_bridge.ko` is defined in
@@ -53,9 +52,9 @@ def parse_elf_symbols(path: Path) -> tuple[set[str], set[str]]:
     return defined, undefined
 
 
-def parse_modversions(path: Path) -> dict[str, str]:
+def parse_modversions(path: Path, option: str = "--dump-modversions") -> dict[str, str]:
     out: dict[str, str] = {}
-    for line in run("/sbin/modprobe", "--dump-modversions", str(path)).splitlines():
+    for line in run("/sbin/modprobe", option, str(path)).splitlines():
         parts = line.split()
         if len(parts) == 2:
             out[parts[1]] = parts[0]
@@ -81,6 +80,10 @@ def main() -> int:
     stock_drm_ko = Path(run("/sbin/modinfo", "-n", "nvidia-drm").strip())
     stock_nv_ko = Path(run("/sbin/modinfo", "-n", "nvidia").strip())
 
+    bridge_version = run("/sbin/modinfo", "-F", "version", str(BRIDGE_KO)).strip()
+    stock_modeset_version = run("/sbin/modinfo", "-F", "version", str(stock_modeset_ko)).strip()
+    stock_drm_version = run("/sbin/modinfo", "-F", "version", str(stock_drm_ko)).strip()
+
     stock_nv_def, _ = parse_elf_symbols(stock_nv_ko)
     stock_ms_def, stock_ms_und = parse_elf_symbols(stock_modeset_ko)
     _, stock_drm_und = parse_elf_symbols(stock_drm_ko)
@@ -90,6 +93,11 @@ def main() -> int:
 
     stock_ms_crcs = parse_modversions(stock_modeset_ko)
     stock_drm_crcs = parse_modversions(stock_drm_ko)
+    stock_ms_exports = parse_modversions(stock_modeset_ko, "--show-exports")
+    drm_crc_mismatches = [
+        symbol for symbol in drm_from_modeset
+        if symbol not in stock_ms_exports or stock_ms_exports[symbol] != stock_drm_crcs.get(symbol)
+    ]
     stock_required_crcs = {**stock_drm_crcs, **stock_ms_crcs}
 
     bridge_symvers = parse_symvers(BRIDGE_SYMVERS)
@@ -124,6 +132,12 @@ def main() -> int:
     ]
 
     bridge_nv_rs_imports = sorted(s for s in bridge_und if s.startswith("nv_rs_modeset_"))
+    suffix = "_615" if bridge_version == "615.71.09" else ""
+    expected_imports = {
+        "nv_rs_modeset_" + function
+        for function in ("get_rm_ops", "alloc_stack", "free_stack", "enumerate_gpus",
+                         "open_gpu" + suffix, "close_gpu" + suffix, "op", "set_callbacks")
+    }
     missing_rust_defs = [s for s in bridge_nv_rs_imports if s not in rust_def]
     missing_nv_rs_exports = [s for s in bridge_nv_rs_imports if s not in nv_rs_symvers]
     bridge_to_nv_rs_crc_mismatches = [
@@ -134,11 +148,13 @@ def main() -> int:
     nv_rs_direct_collisions = sorted(s for s in nv_rs_symvers if s in required_from_nvidia)
 
     checks = {
+        "stock_display_versions_match_bridge": stock_modeset_version == stock_drm_version == bridge_version,
+        "stock_drm_to_modeset_crcs_match": bool(drm_from_modeset) and not drm_crc_mismatches,
         "stock_required_nvidia_symbol_count_nonzero": len(required_from_nvidia) > 0,
         "all_stock_modeset_drm_nvidia_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
         "all_stock_modeset_drm_modversions_crcs_match": len(crc_mismatches) == 0,
         "all_bridge_rust_ffi_handlers_linked_and_exported": (
-            len(bridge_nv_rs_imports) == 8
+            set(bridge_nv_rs_imports) == expected_imports
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
@@ -149,6 +165,11 @@ def main() -> int:
 
     report = {
         "passed": passed,
+        "bridge_version": bridge_version,
+        "stock_modeset_version": stock_modeset_version,
+        "stock_drm_version": stock_drm_version,
+        "drm_to_modeset_crc_mismatches": drm_crc_mismatches,
+        "bridge_ffi_imports": bridge_nv_rs_imports,
         "stock_modeset_ko": str(stock_modeset_ko),
         "stock_drm_ko": str(stock_drm_ko),
         "stock_nvidia_ko": str(stock_nv_ko),

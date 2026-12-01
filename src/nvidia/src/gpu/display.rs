@@ -435,6 +435,8 @@ pub struct NvGpuInfo {
     pub gpu_id: u32,
     pub pci_info: NvGpuPciInfo,
     pub needs_numa_setup: u8,
+    /// 615 uses this byte of the 580 padding to identify an SoC display device.
+    pub is_soc_disp: u8,
     pub os_device_ptr: usize,
 }
 
@@ -455,6 +457,7 @@ impl NvGpuInfo {
                 function: 0,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
             os_device_ptr: 0,
         }
     }
@@ -497,6 +500,7 @@ const _: () = {
     assert!(core::mem::offset_of!(NvGpuInfo, gpu_id) == 0);
     assert!(core::mem::offset_of!(NvGpuInfo, pci_info) == 4);
     assert!(core::mem::offset_of!(NvGpuInfo, needs_numa_setup) == 12);
+    assert!(core::mem::offset_of!(NvGpuInfo, is_soc_disp) == 13);
     assert!(core::mem::offset_of!(NvGpuInfo, os_device_ptr) == 16);
     assert!(core::mem::size_of::<NvModesetCallbacks>() == 32);
     assert!(core::mem::size_of::<NvModesetRmOps>() == 72);
@@ -718,6 +722,7 @@ mod tests {
                 function: 0,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
             os_device_ptr: 0x1000,
         };
         assert!(reg.register_gpu(gpu));

@@ -15,6 +15,8 @@ extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
+extern int nv_rs_modeset_open_gpu_615(u32 gpu_id, u8 reset_aware);
+extern void nv_rs_modeset_close_gpu_615(u32 gpu_id, u8 reset_aware);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 
@@ -24,5 +26,7 @@ EXPORT_SYMBOL(nv_rs_modeset_free_stack);
 EXPORT_SYMBOL(nv_rs_modeset_enumerate_gpus);
 EXPORT_SYMBOL(nv_rs_modeset_open_gpu);
 EXPORT_SYMBOL(nv_rs_modeset_close_gpu);
+EXPORT_SYMBOL(nv_rs_modeset_open_gpu_615);
+EXPORT_SYMBOL(nv_rs_modeset_close_gpu_615);
 EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);

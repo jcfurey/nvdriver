@@ -1390,6 +1390,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             facts
         }),
         opens: 0,
+        external_kernel_clients: 0,
     }) {
         Ok(_) => minor as i32,
         Err(error) => error,
@@ -1569,13 +1570,44 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
 /// against the live `ControlNode` (caller holds `nv_rs_rmapi_lock`).
 ///
 /// `ops_cmd` layout (`nv-kernel.o_binary` `rm_kernel_rmapi_op`):
-/// - `+0x00`: `u32` NVOS opcode (`0x00`=NVOS00/RM_FREE, `0x15`=NVOS21/RM_ALLOC,
+/// - `+0x00`: `u32` NVOS opcode (`0x00`=NVOS00/RM_FREE, `0x15`=NVOS64/RM_ALLOC,
 ///   `0x36`=NVOS54/RM_CONTROL, `0x37`=NVOS55/RM_DUP_OBJECT)
 /// - `+0x08`: `NVOSxx_PARAMETERS` struct (with kernel virtual pointers for nested params)
 #[inline(never)]
 pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
     if ops_cmd.is_null() {
         return;
+    }
+    use nv_rs_core::gpu::display::display_channels::RmKernelOp;
+    use nv_rs_core::rmapi::{escape, node::status_offset, status};
+    let Some(op) = RmKernelOp::from_u32(*(ops_cmd as *const u32)) else {
+        return;
+    };
+    // nv-kernel-rmapi-ops.h embeds all parameter blocks except pVidHeapControl.
+    let body = (ops_cmd as *mut u8).add(8);
+    let unsupported = |base: *mut u8, offset: usize| {
+        if !base.is_null() {
+            *base.add(offset).cast::<u32>() = status::NOT_SUPPORTED.0;
+        }
+    };
+    let (escape, top_len) = match op {
+        RmKernelOp::Free => (escape::RM_FREE, 0x10),
+        RmKernelOp::Alloc => (escape::RM_ALLOC, core::mem::size_of::<nv_rs_abi::RmAlloc>()),
+        RmKernelOp::Control => (escape::RM_CONTROL, 0x20),
+        RmKernelOp::DupObject => (escape::RM_DUP_OBJECT, 0x1c),
+        RmKernelOp::AllocMemory | RmKernelOp::MapMemory | RmKernelOp::UnmapMemoryDma => {
+            return unsupported(body, 40);
+        }
+        RmKernelOp::VidHeapControl => return unsupported(*body.cast::<*mut u8>(), 20),
+        RmKernelOp::UnmapMemory => return unsupported(body, 24),
+        RmKernelOp::AllocContextDma2 => return unsupported(body, 48),
+        RmKernelOp::MapMemoryDma => return unsupported(body, 56),
+        RmKernelOp::BindContextDma => return unsupported(body, 12),
+        RmKernelOp::Nvos61 => return unsupported(body, 52),
+        RmKernelOp::Nvos62 => return unsupported(body, 20), // NV04_SHARE uses NVOS57
+    };
+    if let Some(offset) = status_offset(escape, top_len) {
+        unsupported(body, offset);
     }
     #[cfg(not(nv_rs_edu_guest))]
     let node = RMAPI_NODE_PTR;
@@ -1584,15 +1616,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
     if !valid(node) {
         return;
     }
-    let op = *(ops_cmd as *const u32);
-    let (escape, top_len) = match op {
-        0x00 => (0x29u32, 0x10usize), // NVOS00 -> NV_ESC_RM_FREE
-        0x15 => (0x2bu32, 0x20usize), // NVOS21 -> NV_ESC_RM_ALLOC
-        0x36 => (0x2au32, 0x20usize), // NVOS54 -> NV_ESC_RM_CONTROL
-        0x37 => (0x34u32, 0x1cusize), // NVOS55 -> NV_ESC_RM_DUP_OBJECT
-        _ => return,
-    };
-    let top = slice::from_raw_parts_mut((ops_cmd as *mut u8).add(8), top_len);
+    let top = slice::from_raw_parts_mut(body, top_len);
     let call = Call {
         caller: Caller {
             owner: 0x4d4f_4445_5345_5400, // "MODESET\0"
@@ -1854,14 +1878,24 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex.
 #[no_mangle]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i32 {
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(
+    node: *mut Node,
+    minor: u32,
+    external_kernel_client: bool,
+) -> i32 {
     if !valid(node) {
         return EINVAL;
     }
-    match (&mut *node).gpu_open(minor) {
-        Ok(()) => 0,
-        Err(error) => error,
+    if let Err(error) = (&mut *node).gpu_open(minor) {
+        return error;
     }
+    if external_kernel_client {
+        if let Err(error) = (&mut *node).gpus.set_external_kernel_client(minor, true) {
+            nv_rs_rmapi_gpu_release(node, minor, false);
+            return error;
+        }
+    }
+    0
 }
 
 /// Number of BAR0 registers the first open of a GV100's device node reads
@@ -2027,9 +2061,18 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
 /// # Safety
 /// As for `nv_rs_rmapi_gpu_open`.
 #[no_mangle]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) -> i32 {
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(
+    node: *mut Node,
+    minor: u32,
+    external_kernel_client: bool,
+) -> i32 {
     if !valid(node) {
         return EINVAL;
+    }
+    if external_kernel_client {
+        if let Err(error) = (&mut *node).gpus.set_external_kernel_client(minor, false) {
+            return error;
+        }
     }
     #[cfg(not(nv_rs_edu_guest))]
     let freed = (&mut *node).gpu_release_full(

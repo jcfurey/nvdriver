@@ -36,6 +36,8 @@ pub struct Gpu {
     pub facts: Option<GpuFacts>,
     /// Open files of the GPU's device node.
     pub opens: u32,
+    /// Non-reset-aware kernel clients with an open device reference (R615).
+    pub external_kernel_clients: u32,
 }
 
 /// The driver's GPUs in probe order, which is the order of both the original's device list
@@ -151,6 +153,7 @@ impl GpuTable {
         let free_instance = self.lowest_free(|attached| attached.gpu_instance);
         let free_device = self.lowest_free(|attached| attached.device_instance);
         let gpu = self.by_minor(minor).ok_or(ENOENT)?;
+        let opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
         if gpu.attached.is_none() {
             gpu.attached = Some(AttachedGpu {
                 gpu_id: gpu.card.gpu_id,
@@ -163,14 +166,27 @@ impl GpuTable {
                 flags: IdFlags::default(),
             });
         }
-        gpu.opens += 1;
+        gpu.opens = opens;
+        Ok(())
+    }
+    /// Called under the node lock after a successful open or just before its close.
+    pub fn set_external_kernel_client(&mut self, minor: u32, acquire: bool) -> Result<(), i32> {
+        let gpu = self.by_minor(minor).ok_or(ENOENT)?;
+        match acquire {
+            true if gpu.external_kernel_clients < gpu.opens => gpu.external_kernel_clients += 1,
+            false if gpu.external_kernel_clients > 0 => gpu.external_kernel_clients -= 1,
+            _ => return Err(EINVAL),
+        }
         Ok(())
     }
     /// A file of the device node was released. Returns the GPU id when it was the last
     /// one: the GPU is detached and the caller frees the devices bound to it.
     pub fn release(&mut self, minor: u32) -> Option<u32> {
         let gpu = self.by_minor(minor)?;
-        gpu.opens = gpu.opens.saturating_sub(1);
+        if gpu.opens == gpu.external_kernel_clients {
+            return None;
+        }
+        gpu.opens -= 1;
         if gpu.opens != 0 {
             return None;
         }
@@ -305,7 +321,11 @@ impl SystemView for GpuTable {
                 .gpus
                 .iter()
                 .flatten()
-                .filter_map(|gpu| gpu.attached)
+                .filter_map(|gpu| {
+                    let mut attached = gpu.attached?;
+                    attached.flags.in_use |= gpu.external_kernel_clients != 0;
+                    Some(attached)
+                })
                 .filter(|gpu| floor.is_none_or(|floor| gpu.gpu_instance > floor))
                 .min_by_key(|gpu| gpu.gpu_instance);
             floor = Some(found?.gpu_instance);
@@ -457,6 +477,7 @@ mod tests {
                 attached: None,
                 facts: None,
                 opens: 0,
+                external_kernel_clients: 0,
             };
             assert_eq!(table.add(gpu), Ok(index));
             assert_eq!(table.add(gpu), Err(EBUSY));
@@ -472,6 +493,47 @@ mod tests {
         assert_eq!(bytes[0], 1);
         assert_eq!(bytes[8], 0xb3);
         assert_eq!(bytes[72 + 8], 0x3d);
+    }
+    #[test]
+    fn modeset_reset_awareness_and_device_lifetime_are_independent() {
+        let mut table = GpuTable::new();
+        let gpu = Gpu {
+            card: card(0x21, 0),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+            external_kernel_clients: 0,
+        };
+        table.add(gpu).unwrap();
+        let in_use = |table: &GpuTable| {
+            let mut params = [0u8; 32];
+            params[..4].copy_from_slice(&gpu.card.gpu_id.to_le_bytes());
+            assert_eq!(
+                crate::rmapi::client::id_info_v2(table, &mut params),
+                crate::rmapi::status::OK
+            );
+            params[4] & 1 != 0
+        };
+
+        assert_eq!(table.set_external_kernel_client(0, true), Err(EINVAL));
+        table.open(0).unwrap(); // reset-aware client
+        assert!(!in_use(&table));
+        for _ in 0..2 {
+            table.open(0).unwrap();
+            table.set_external_kernel_client(0, true).unwrap();
+        }
+        assert!(in_use(&table));
+        table.set_external_kernel_client(0, false).unwrap();
+        assert_eq!(table.release(0), None);
+        assert!(in_use(&table));
+        table.set_external_kernel_client(0, false).unwrap();
+        assert_eq!(table.release(0), None);
+        assert!(!in_use(&table));
+        assert_eq!(table.set_external_kernel_client(0, false), Err(EINVAL));
+        assert_eq!(table.release(0), Some(gpu.card.gpu_id));
+        assert!(table.attached(0).is_none());
     }
     #[test]
     fn memory_block_size_is_latched() {

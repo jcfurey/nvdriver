@@ -229,6 +229,7 @@ fn v100() -> Gpu {
         attached: None,
         facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1)),
         opens: 0,
+        external_kernel_clients: 0,
     }
 }
 

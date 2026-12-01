@@ -1,4 +1,4 @@
-//! Kernel C-ABI FFI bridge for `nvidia-modeset` (`nv-modeset-interface.h`, 580.178.04).
+//! Kernel C-ABI FFI bridge for `nvidia-modeset` (`nv-modeset-interface.h`, 580.178.04 and 615.71.09).
 //!
 //! Exposes `nv_rs_modeset_*` entry points backed by `nv_rs_core::gpu::display::ModesetRegistry`,
 //! synchronized via `nv_rs_rm_api_lock`/`unlock`. Prefixed `nv_rs_modeset_*` so `nvidia_rs.ko`
@@ -6,7 +6,7 @@
 //! colliding on Linux's global `EXPORT_SYMBOL(nvidia_get_rm_ops)` namespace.
 
 use core::{ptr, slice};
-use nv_rs_abi::NvStatus;
+use nv_rs_abi::{NvStatus, RmAlloc};
 use nv_rs_core::gpu::display::display_channels::{
     DispIrqCallback, DispIrqEventKind, DispIrqRegistry, DisplayEngineState, RmKernelOp, NV_OK,
 };
@@ -18,8 +18,10 @@ use nv_rs_core::gpu::display::{
 extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
-    fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
-    fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
+    fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, external_kernel_client: bool) -> i32;
+    fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32, external_kernel_client: bool);
 }
 
 static mut MODESET_REG: ModesetRegistry = ModesetRegistry::new();
@@ -102,6 +104,7 @@ pub(crate) unsafe fn register_live_gpu(gpu_id: u32) {
             function: 0,
         },
         needs_numa_setup: 0,
+        is_soc_disp: 0,
         os_device_ptr: 0,
     };
     let _ = reg_mut().register_gpu(info);
@@ -125,6 +128,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
             function,
         },
         needs_numa_setup: 0,
+        is_soc_disp: 0,
         os_device_ptr: os_device_ptr as usize,
     };
     let (ok, probe_fn) = {
@@ -286,7 +290,7 @@ pub unsafe extern "C" fn nv_rs_modeset_enumerate_gpus(gpu_info: *mut NvGpuInfo) 
 
 #[no_mangle]
 pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) -> i32 {
-    let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id);
+    let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id, false);
     if rc != 0 {
         return rc;
     }
@@ -303,7 +307,19 @@ pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ff
         let _guard = LockGuard::acquire();
         let _ = reg_mut().close_gpu(gpu_id);
     }
-    nv_rs_rmapi_kernel_close_gpu(gpu_id);
+    nv_rs_rmapi_kernel_close_gpu(gpu_id, false);
+}
+
+// Stock 615 nvidia_dev_get/put always hold a device reference. Only callers
+// that cannot handle a reset contribute to gpuIsInUse's external client count.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_modeset_open_gpu_615(gpu_id: u32, reset_aware: u8) -> i32 {
+    nv_rs_rmapi_kernel_open_gpu(gpu_id, reset_aware == 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_modeset_close_gpu_615(gpu_id: u32, reset_aware: u8) {
+    nv_rs_rmapi_kernel_close_gpu(gpu_id, reset_aware == 0);
 }
 
 /// Handles `NV0073` (`DispCommon`) RM control commands directly when invoked via
@@ -323,22 +339,17 @@ unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) 
 /// Handles Display RM class allocation (`DispCommon`, `DispSfUser`, Core/Window/WindowImm/
 /// Cursor/Overlay channels) via `nv_rs_modeset_op` (`RM_ALLOC` = `0x15`).
 #[inline(never)]
-unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
-    // NVOS21_PARAMETERS at ops_cmd + 8:
-    // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectNew, +0x0c hClass,
-    // +0x10 pAllocParms (u64), +0x18 status (u32)
-    let h_object_new = *(nvos21.add(0x08) as *const u32);
-    let h_class = *(nvos21.add(0x0c) as *const u32);
-    if !DisplayProfile::is_display_rm_class(h_class) {
+unsafe fn try_handle_disp_alloc(alloc: &RmAlloc) -> Option<u32> {
+    if !DisplayProfile::is_display_rm_class(alloc.class) {
         return None;
     }
-    let alloc_parms = *(nvos21.add(0x10) as *const u64) as *const u32;
+    let alloc_parms = alloc.params as *const u32;
     let instance = if alloc_parms.is_null() {
         0
     } else {
         ptr::read_unaligned(alloc_parms)
     };
-    let status = match disp_mut().alloc_object(h_object_new, h_class, instance, 0) {
+    let status = match disp_mut().alloc_object(alloc.h_new, alloc.class, instance, 0) {
         Ok(_) => NV_OK,
         Err(e) => e,
     };
@@ -370,9 +381,10 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
             }
         }
         Some(RmKernelOp::Alloc) => {
-            let nvos21 = (ops_cmd as *mut u8).add(8);
-            if let Some(status) = try_handle_disp_alloc(nvos21) {
-                *(nvos21.add(0x18) as *mut u32) = status;
+            // nv-kernel-rmapi-ops.h embeds NVOS64_PARAMETERS for NV04_ALLOC.
+            let alloc = &mut *((ops_cmd as *mut u8).add(8).cast::<RmAlloc>());
+            if let Some(status) = try_handle_disp_alloc(alloc) {
+                alloc.status = status;
                 return;
             }
         }
@@ -388,7 +400,11 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         }
         _ => {}
     }
+    // Display state and the shared control node have different mutexes.
+    drop(_guard);
+    nv_rs_rmapi_node_lock();
     crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+    nv_rs_rmapi_node_unlock();
 }
 
 #[no_mangle]

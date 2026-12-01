@@ -96,6 +96,7 @@ fn v100(minor: u32) -> Gpu {
         attached: None,
         facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1)),
         opens: 0,
+        external_kernel_clients: 0,
     }
 }
 
@@ -1271,6 +1272,7 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
                 attached: None,
                 facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1)),
                 opens: 0,
+                external_kernel_clients: 0,
             })
             .unwrap();
         node.gpu_open(minor).unwrap();

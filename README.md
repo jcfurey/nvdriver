@@ -87,13 +87,20 @@ make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 
 ### NVIDIA 615.71.09 port
 
-For the 615.71.09 stock unified-memory module, build the bridge with
-`make uvm-bridge NV_RS_UVM_VERSION=615.71.09`. The target checks the installed
-module’s required symbols and version CRCs. The default bridge still targets
-580.178.04. This check covers the module interface. The 615 bridge returns
-`NV_ERR_NOT_SUPPORTED` for `RetainChannel` until the backend can supply
-the channel registers required for Ampere fault recovery. GA102 firmware boot,
-CUDA, and display operation on 615 remain under development.
+Build and check both bridges against the installed 615.71.09 modules with
+
+```sh
+make uvm-bridge modeset-bridge NV_RS_UVM_VERSION=615.71.09 NV_RS_MODESET_VERSION=615.71.09
+```
+
+Both bridges default to 580.178.04. The 615 modeset interface passes the reset-awareness
+flag on GPU open and close. Its version handshake requires the core's
+`driver_version=615.71.09`. The build checks the exported symbols and their CRCs
+against stock UVM, modeset, and DRM modules.
+
+The 615 UVM bridge returns `NV_ERR_NOT_SUPPORTED` for `RetainChannel` until the
+backend supplies the channel registers required for Ampere fault recovery.
+GA102 firmware boot, CUDA, and display operation on 615 remain under development.
 
 ### Install & Useful Module Options
 Use `./install.sh` (supports Secure Boot MOK signing; on Volta `GV100` / Tesla V100 GPUs it also installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility — pass `SKIP_VOLTA_FOREVER=1` to opt out) or configure `/etc/modprobe.d/nvidia_rs.conf`:
