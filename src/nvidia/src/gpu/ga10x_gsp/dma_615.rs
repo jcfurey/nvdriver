@@ -330,6 +330,38 @@ impl<D: CoherentDma, R: RegisterIo> MappedQueues<'_, D, R> {
         tx.submit(self, pages)
     }
 
+    /// A partial record, unexpected event or malformed NVKV stream must never
+    /// advance the consumer index or report a successful GSP_INIT.
+    pub fn try_init_reply(
+        &mut self,
+        rx: &mut StatusQueue,
+        scratch: &mut [u8],
+        sequence: u64,
+    ) -> Result<crate::gpu::gsp_rpc::GmcApiHeader, i32> {
+        let page = GSP_PAGE as usize;
+        let first = scratch.get_mut(..page).ok_or(-22)?;
+        self.peek_status(rx, 0, first)?;
+        let (pages, reply) = super::boot_615::reply_pages(first, sequence).map_err(|e| {
+            if e == super::Error::Unsupported {
+                -95
+            } else {
+                -71
+            }
+        })?;
+        let frame = scratch.get_mut(..pages * page).ok_or(-22)?;
+        if rx.available(self)? < pages as u32 {
+            return Err(-11);
+        }
+        for (n, dst) in frame.chunks_exact_mut(page).enumerate().skip(1) {
+            self.peek_status(rx, n as u32, dst)?;
+        }
+        if reply.param == 0 {
+            super::boot_615::check_static_info(frame, reply.size as usize).map_err(|_| -71)?;
+        }
+        rx.consume(self, pages as u32)?;
+        Ok(reply)
+    }
+
     /// Read a page without releasing it. The caller checks the framing and
     /// calls StatusQueue::consume only after reading the whole element.
     pub fn peek_status(

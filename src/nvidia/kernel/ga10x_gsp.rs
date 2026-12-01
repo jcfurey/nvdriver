@@ -373,7 +373,7 @@ pub(crate) struct Ga10xGsp {
     image_len: u64,
     wpr_meta: DmaBuf,
     libos: DmaBuf,
-    logs: [DmaBuf; 3],
+    logs: [DmaBuf; fw::boot_615::LOGS.len()],
     rmargs: DmaBuf,
     shm: DmaBuf,
     /// One element's worth of scratch, for building and for receiving.
@@ -652,9 +652,15 @@ impl Ga10xGsp {
         }
         self.vbios = p;
         let mut c50 = 0u32;
-        unsafe { nv_rs_ga10x_cfg_read32(self.pci, 0x50, &mut c50) };
+        let rc = unsafe { nv_rs_ga10x_cfg_read32(self.pci, 0x50, &mut c50) };
+        if rc != 0 {
+            return Err(rc);
+        }
         if c50 & 1 != 0 {
-            unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50 & !1) }; // PROM readable (ROM shadow off)
+            let rc = unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50 & !1) }; // ROM shadow off
+            if rc != 0 {
+                return Err(rc);
+            }
         }
         let rom = unsafe { core::slice::from_raw_parts_mut(p, VBIOS_BYTES) };
         let mut i = 0usize;
@@ -667,7 +673,10 @@ impl Ga10xGsp {
             i += 4;
         }
         if c50 & 1 != 0 {
-            unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50) };
+            let rc = unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50) };
+            if rc != 0 {
+                return Err(rc);
+            }
         }
         let rom: &[u8] = rom;
         self.vb = fw::find_fwsec(rom).map_err(|e| {
@@ -1409,7 +1418,7 @@ impl Ga10xGsp {
 
     // ---- boot ----
     #[inline(never)]
-    fn fwsec_frts(&mut self) -> Result<(), i32> {
+    fn prepare_frts(&mut self) -> Result<(), i32> {
         if self.rd(0x1f_a828) != 0 {
             self.error(
                 b"WPR2 already up: not running FWSEC-FRTS (lo, hi)\0",
@@ -1421,8 +1430,13 @@ impl Ga10xGsp {
             return Err(EBUSY);
         }
         self.fwsec_build(fw::FWSEC_CMD_FRTS, 3)?;
+        self.hs_patch(3)
+    }
+
+    #[inline(never)]
+    fn fwsec_frts(&mut self) -> Result<(), i32> {
         let r = (|| -> Result<(), i32> {
-            let (m0, m1) = self.run(3, GSP, 0, None)?;
+            let (m0, m1) = self.hs_run(GSP, 3, 0, None)?;
             if m0 != 0 {
                 self.error(
                     b"fwsec-frts: mailbox (mbox0, mbox1)\0",
@@ -1435,8 +1449,12 @@ impl Ga10xGsp {
             }
             Ok(())
         })();
-        let (h, dma) = self.hs_and_dma(3);
-        h.buf.free(dma);
+        // A timed-out falcon may still be fetching FRTS. Teardown owns the
+        // buffer until both engines are quiescent in that case.
+        if r.is_ok() {
+            let (h, dma) = self.hs_and_dma(3);
+            h.buf.free(dma);
+        }
         let err = self.rd(0x1438) >> 16;
         let wpr2_lo = self.rd(0x1f_a824);
         let wpr2_hi = self.rd(0x1f_a828);
@@ -1497,12 +1515,12 @@ impl Ga10xGsp {
         Ok(())
     }
     #[inline(never)]
-    fn system_info(&mut self) -> Result<(), i32> {
+    fn pci_system_info(&self) -> Result<fw::SystemInfo, i32> {
         let mut info = PciInfo::default();
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut info) } != 0 {
             return Err(ENODEV);
         }
-        let s = fw::SystemInfo {
+        Ok(fw::SystemInfo {
             bar0: info.bar[0],
             bar1: info.bar[1],
             bar3: info.bar[3],
@@ -1519,7 +1537,11 @@ impl Ga10xGsp {
             subsystem_device: info.subsystem_device,
             revision: info.revision,
             host_page_size: info.page_size,
-        };
+        })
+    }
+    #[inline(never)]
+    fn system_info(&mut self) -> Result<(), i32> {
+        let s = self.pci_system_info()?;
         let mut b = Bytes::zeroed(fw::SYSTEM_INFO_BYTES)?;
         fw::write_system_info(b.get(), &s).map_err(fw_errno)?;
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
@@ -1571,32 +1593,8 @@ impl Ga10xGsp {
         self.wpr_meta.alloc_into(&mut self.dma, GSP_PAGE)?;
         self.wpr_meta.write(&mut self.dma, 0, bytes)?;
 
-        self.fwsec_frts()?;
-        self.reset_riscv().map_err(|e| {
-            self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
-            e
-        })?;
-        self.fwr(GSP, 0x040, self.libos.addr() as u32);
-        self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
-        let t0 = now_ns();
-        let meta_dma = self.wpr_meta.addr();
-        let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
-        if m0 != 0 {
-            self.error(
-                b"booter-load: mailbox (mbox0, mbox1)\0",
-                u64::from(m0),
-                u64::from(m1),
-                0,
-                0,
-            );
-            self.dump(b"booter-load failed\0");
-            return Err(EIO);
-        }
-        self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
-        if self.frd(GSP, RV + 0x388) & 0x80 == 0 {
-            self.dump(b"RISC-V not active after booter-load\0");
-            return Err(EIO);
-        }
+        self.prepare_frts()?;
+        let t0 = self.launch_signed(false)?;
         self.running = true;
         let seq = u32::MAX; // GSP_INIT_DONE is an event; it carries no sequence of ours
         let mut none = [0u8; 0];
@@ -1626,6 +1624,41 @@ impl Ga10xGsp {
             self.vbios = ptr::null_mut();
         }
         Ok(())
+    }
+    /// Both releases use the same GA102 signed Booter Load and mailbox handoff.
+    #[inline(never)]
+    fn launch_signed(&mut self, allow_suspended: bool) -> Result<u64, i32> {
+        self.fwsec_frts()?;
+        self.reset_riscv().map_err(|e| {
+            self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
+            e
+        })?;
+        self.fwr(GSP, 0x040, self.libos.addr() as u32);
+        self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
+        let t0 = now_ns();
+        let meta_dma = self.wpr_meta.addr();
+        let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
+        if m0 != 0 {
+            self.error(
+                b"booter-load: mailbox (mbox0, mbox1)\0",
+                u64::from(m0),
+                u64::from(m1),
+                0,
+                0,
+            );
+            self.dump(b"booter-load failed\0");
+            return Err(EIO);
+        }
+        self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
+        let active = self.frd(GSP, RV + 0x388);
+        if active == u32::MAX
+            || (active & 0x80 == 0
+                && !(allow_suspended && self.frd(GSP, 0x040) & 0x8000_0000 != 0))
+        {
+            self.dump(b"RISC-V not active after booter-load\0");
+            return Err(EIO);
+        }
+        Ok(t0)
     }
     #[inline(never)]
     fn dump(&self, when: &'static [u8]) {
@@ -1671,6 +1704,11 @@ impl Ga10xGsp {
             }
             self.running = false;
         }
+        self.stop_falcons()
+    }
+
+    #[inline(never)]
+    fn stop_falcons(&mut self) -> bool {
         if self.rd(0x1f_a828) != 0 && self.booter_unload.buf.live {
             let _ = self.flcn_reset(GSP);
             if self.fwsec_sb.buf.live {

@@ -14,6 +14,7 @@
 //! `g_rpc-structures.h`, `nvfw/hs.h`). The sequence was checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090.
 
+pub mod boot_615;
 pub mod dma_615;
 pub mod firmware_615;
 pub mod msgq_615;
@@ -583,6 +584,9 @@ pub fn fb_layout(usable_fb_mb: u32, vga_workspace: u32) -> Result<FbLayout> {
             a
         }
     };
+    if vga_addr > fb_size {
+        return Err(Error::BadLayout);
+    }
     let frts_size = 0x10_0000;
     Ok(FbLayout {
         fb_size,
@@ -594,16 +598,20 @@ pub fn fb_layout(usable_fb_mb: u32, vga_workspace: u32) -> Result<FbLayout> {
     })
 }
 
+fn ga102_heap_size(fb_size: u64) -> u64 {
+    let gb = fb_size.div_ceil(1 << 30);
+    ((22u64 << 20)
+        + (8u64 << 20)
+        + align_up((96u64 << 10) * gb, 1 << 20)
+        + align_up((48u64 << 10) * 2048, 1 << 20))
+    .max(88 << 20)
+}
+
 impl FbLayout {
     /// The WPR2 contents below FRTS for a bootloader of `boot_size` and a GSP-RM image of `elf_size` bytes
     /// (LibOS3 bare-metal heap: r570 `ga102` sizing, as nouveau).
     pub fn place_wpr2(&mut self, boot_size: u64, elf_size: u64) -> Result<()> {
-        let gb = self.fb_size.div_ceil(1 << 30);
-        let heap = ((22u64 << 20)
-            + (8u64 << 20)
-            + align_up((96u64 << 10) * gb, 1 << 20)
-            + align_up((48u64 << 10) * 2048, 1 << 20))
-        .max(88 << 20);
+        let heap = ga102_heap_size(self.fb_size);
         self.boot_size = boot_size;
         self.boot_addr = align_down(
             self.frts_addr

@@ -5,7 +5,7 @@ use core::{
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use nv_rs_core::hardware::{self, BootRegisters};
 extern "C" {
@@ -58,6 +58,7 @@ impl PciIdentity {
 pub struct KernelGpu {
     // One base reference belongs to the PCI driver until removal's last action.
     lifetime: AtomicU32,
+    boot_dma_retained: AtomicBool,
     pm: PmState,
     cleanup: Option<Cleanup>,
     pci: NonNull<c_void>,
@@ -392,6 +393,12 @@ impl GpuLease {
             physical,
             bytes,
         })
+    }
+    pub(crate) fn boot_dma_retained(&self) -> bool {
+        unsafe { (*self.raw.as_ptr()).boot_dma_retained.load(Ordering::Acquire) }
+    }
+    pub(crate) fn retain_boot_dma(&self) {
+        unsafe { (*self.raw.as_ptr()).boot_dma_retained.store(true, Ordering::Release) }
     }
     pub fn pci_identity(&self) -> Result<PciIdentity, i32> {
         if self.removed() {
@@ -739,6 +746,7 @@ impl KernelGpu {
         let dma = LinuxDma::from_owned_pci(pci, 32).map_err(|e| e.0)?;
         Ok(Self {
             lifetime: AtomicU32::new(1),
+            boot_dma_retained: AtomicBool::new(false),
             pm: PmState::new(),
             cleanup: None,
             pci: NonNull::new_unchecked(pci),

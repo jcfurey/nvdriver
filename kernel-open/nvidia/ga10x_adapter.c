@@ -137,6 +137,23 @@ int nv_rs_ga10x_cfg_read32(struct nv_rs_pci *pci, u32 offset, u32 *value)
     return pcibios_err_to_errno(pci_read_config_dword(pdev, offset, value));
 }
 
+/* The first-open diagnostic has exclusive use of this driver-owned PF.
+ * Stop new DMA and drain outstanding transactions before returning pages. */
+int nv_rs_ga10x_drain_master(struct nv_rs_pci *pci);
+int nv_rs_ga10x_drain_master(struct nv_rs_pci *pci)
+{
+    struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
+    u16 command;
+
+    if (!pdev || nv_rs_pci_is_removed(pci))
+        return -ENODEV;
+    if (nv_rs_pci_bus_master(pci, false) ||
+        pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+        (command & PCI_COMMAND_MASTER))
+        return -EIO;
+    return pci_wait_for_pending_transaction(pdev) ? 0 : -ETIMEDOUT;
+}
+
 int nv_rs_ga10x_cfg_write32(struct nv_rs_pci *pci, u32 offset, u32 value);
 int nv_rs_ga10x_cfg_write32(struct nv_rs_pci *pci, u32 offset, u32 value)
 {

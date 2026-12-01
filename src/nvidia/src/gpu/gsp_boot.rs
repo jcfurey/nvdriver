@@ -209,6 +209,15 @@ pub struct Tu102WprInputs {
 
 /// Exact Turing/Ampere/Ada top-down WPR2 layout calculation matching `_nv041392rm`.
 pub fn init_wpr_meta_tu102(inp: &Tu102WprInputs) -> Option<GspFwWprMeta> {
+    init_wpr_meta_tu102_with_limit(inp, None)
+}
+
+/// On chips without scrubber firmware the entire allocation must fit in
+/// the pre-scrubbed region at the top of FB (kgspGetFwHeapSize_IMPL).
+pub(crate) fn init_wpr_meta_tu102_with_limit(
+    inp: &Tu102WprInputs,
+    prescrubbed_top: Option<u64>,
+) -> Option<GspFwWprMeta> {
     let mut m = GspFwWprMeta::zeroed();
     m.fb_size = inp.fb_size;
 
@@ -259,7 +268,20 @@ pub fn init_wpr_meta_tu102(inp: &Tu102WprInputs) -> Option<GspFwWprMeta> {
     let non_wpr_sz = inp.non_wpr_heap_size.checked_add(0xf_ffff)? & !0xf_ffff;
     m.non_wpr_heap_size = non_wpr_sz;
 
-    m.gsp_fw_heap_offset = m.gsp_fw_offset.checked_sub(inp.gsp_fw_heap_size)? & !0xf_ffff;
+    let heap = if let Some(limit) = prescrubbed_top {
+        let posterior = inp.fb_size.checked_sub(m.gsp_fw_offset)?.checked_add(0xf_ffff)? & !0xf_ffff;
+        let available = limit
+            .checked_sub(posterior)?
+            .checked_sub(non_wpr_sz)?
+            .checked_sub(WPR2_META_GUARD_SIZE)?;
+        if available < 0x10_0000 {
+            return None;
+        }
+        inp.gsp_fw_heap_size.min(available & !0xf_ffff)
+    } else {
+        inp.gsp_fw_heap_size
+    };
+    m.gsp_fw_heap_offset = m.gsp_fw_offset.checked_sub(heap)? & !0xf_ffff;
     m.gsp_fw_heap_size = m.gsp_fw_offset.checked_sub(m.gsp_fw_heap_offset)? & !0xf_ffff;
 
     m.gsp_fw_wpr_start = m.gsp_fw_heap_offset.checked_sub(WPR2_META_GUARD_SIZE)?;

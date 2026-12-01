@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+// Cold GA102, default heap policy. Use the release's wire types and NVKV encoder.
+#include <stdio.h>
+#include "nvtypes.h"
+#include "nvmisc.h"
+#include "nvstatus.h"
+#include "gsp/gsp_fw_wpr_meta_v1.h"
+#include "libos_init_args.h"
+// The release header also declares unused string/array helpers via NvPort.
+#define PORT_IS_KERNEL_BUILD 0
+#define PORT_IS_CHECKED_BUILD 0
+#define PORT_MODULE_atomic 1
+#define PORT_MODULE_memory 1
+#define PORT_MODULE_string 1
+#define PORT_BREAKPOINT_CHECKED() ((void)0)
+#define PORT_COVERAGE_PUSH_OFF()
+#define PORT_COVERAGE_POP()
+#include "nvkv/nvkv.h"
+#include "gmcapi/gmcapi_base.h"
+#include "gmcapi/gmcapi_system_info.h"
+#include "mctp_format.h"
+#include "nvdm_format.h"
+
+#define MIB (1ULL << 20)
+
+static int wpr(NvU64 reserved)
+{
+    GspFwWprMetaV1 m = {0};
+    m.magic = GSP_FW_WPR_META_MAGIC;
+    m.revision = GSP_FW_WPR_META_REVISION;
+    m.fbSize = 24ULL << 30;
+    m.vgaWorkspaceSize = MIB;
+    m.vgaWorkspaceOffset = m.fbSize - m.vgaWorkspaceSize;
+    m.gspFwWprEnd = NV_ALIGN_DOWN64(m.fbSize - reserved, 0x20000);
+    m.frtsSize = MIB;
+    m.frtsOffset = m.gspFwWprEnd - m.frtsSize;
+    m.sizeOfBootloader = 24576;
+    m.sizeOfRadix3Elf = 26992640;
+    m.sizeOfSignature = 4096;
+    m.bootBinOffset = NV_ALIGN_DOWN64(m.frtsOffset - m.sizeOfBootloader, 4096);
+    m.gspFwOffset = NV_ALIGN_DOWN64(m.bootBinOffset - m.sizeOfRadix3Elf, 65536);
+    m.nonWprHeapSize = MIB;
+    NvU64 maxHeap = 256 * MIB - 2 * MIB - NV_ALIGN_UP64(m.fbSize - m.gspFwOffset, MIB);
+    NvU64 heap = (22 + 8 + 96) * MIB + NV_ALIGN_UP64(24ULL * (96 << 10), MIB);
+    m.gspFwHeapOffset = NV_ALIGN_DOWN64(m.gspFwOffset - NV_MIN(heap, maxHeap), MIB);
+    m.gspFwHeapSize = NV_ALIGN_DOWN64(m.gspFwOffset - m.gspFwHeapOffset, MIB);
+    m.gspFwWprStart = m.gspFwHeapOffset - MIB;
+    m.gspFwRsvdStart = m.nonWprHeapOffset = m.gspFwWprStart - MIB;
+    m.sysmemAddrOfRadix3Elf = 0x1100000000ULL;
+    m.sysmemAddrOfBootloader = 0x1200000000ULL;
+    m.sysmemAddrOfSignature = 0x1300000000ULL;
+    m.bootloaderCodeOffset = 0x1800;
+    m.bootloaderDataOffset = 0x800;
+    m.bootloaderManifestOffset = 0;
+    m.flags = GSP_FW_FLAGS_CLOCK_BOOST;
+    return fwrite(&m, sizeof(m), 1, stdout) == 1;
+}
+
+static int libos(void)
+{
+    LibosMemoryRegionInitArgument args[4096 / sizeof(LibosMemoryRegionInitArgument)] = {0};
+    const char *names[] = {"LOGINIT", "LOGINTR", "LOGRM", "LOGMNOC",
+                           "LOGDBG", "LOGROOT", "LOGRMON", "RMARGS"};
+    for (size_t i = 0; i < NV_ARRAY_ELEMENTS(names); ++i) {
+        for (const char *c = names[i]; *c; ++c)
+            args[i].id8 = (args[i].id8 << 8) | (unsigned char)*c;
+        args[i].pa = 0x1800000000ULL + i * 65536;
+        args[i].size = i < 5 ? 65536 : 4096;
+        args[i].kind = LIBOS_MEMORY_REGION_CONTIGUOUS;
+        args[i].loc = LIBOS_MEMORY_REGION_LOC_SYSMEM;
+    }
+    return fwrite(args, sizeof(args), 1, stdout);
+}
+
+int main(void)
+{
+    NvU64 words[64] = {0};
+    NVKVContext kv = NVKV_BEGIN(words, 0, NV_ARRAY_ELEMENTS(words));
+    nvkvSetSeq32_4U(&kv, 0, NVGMC_SI_PCI_DEVICE_ID, 0x220410de, 0x123410de, 0xa1, 0, 3);
+    nvkvSetSeq64_4U(&kv, 0, NVGMC_SI_GPU_PHYS_ADDR, 1ULL<<32, 2ULL<<32, 3ULL<<32, 0);
+    nvkvSetSeq64_1U(&kv, 0, NVGMC_SI_NV_DOMAIN_BUS_DEVICE_FUNC, 0x900001202ULL);
+    nvkvSetImm32(&kv, 0, NVGMC_SI_HOST_ARCH, NVGMC_SI_HOST_ARCH_X86_64);
+    nvkvSetImm32(&kv, 0, NVGMC_SI_HOST_OS_TYPE, NVGMC_SI_HOST_OS_TYPE_UNIX);
+    nvkvSetSeq32_2U(&kv, 0, NVGMC_SI_PCI_CONFIG_MIRROR_BASE, 0x88000, 0x1000, 2);
+    nvkvSetSeq64_1U(&kv, 0, NVGMC_SI_MAX_USER_VA, 1ULL<<47);
+    nvkvSetImm32(&kv, 0, NVGMC_SI_HOST_PAGE_SIZE, 4096);
+    nvkvSetImm32(&kv, 0, NVGMC_SI_UNSTABLE_INTERFACE_SUPPORT, 0);
+    GMCAPI_HEADER cmd = {0};
+    cmd.command = GMCAPI_CMD_GSP_INIT;
+    cmd.sequence = 0x100000002ULL;
+    cmd.size = NVKV_END(&kv) * sizeof(words[0]);
+    cmd.request.max_response_size = 48 * 1024;
+    NvU32 payload = sizeof(cmd) + cmd.size;
+    NvU32 transport[] = {0x4d435450, 24 + payload, mctpCreateTransportHeader(1, 1, 0, 0, 0),
+                         mctpCreateNvdmHeader(NVDM_TYPE_GMCAPI), payload, 0};
+    return !(wpr(MIB) && wpr(140*MIB) && libos() && fwrite(transport, sizeof(transport), 1, stdout) &&
+             fwrite(&cmd, sizeof(cmd), 1, stdout) && fwrite(words, cmd.size, 1, stdout));
+}

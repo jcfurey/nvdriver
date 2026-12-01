@@ -66,6 +66,8 @@ int main(void)
                 sizeof(kgspBinArchiveGspRmBoot_GA102_BINDATA_LABEL_UCODE_DESC_PROD_data),
                 &desc, offsetof(RM_RISCV_UCODE_DESC, bIsSmp)))
         return 1;
+    if (desc.appVersion != 0)
+        return 1;
     const NvU32 loader_fields[] = {
         desc.version, desc.monitorCodeOffset, desc.monitorDataOffset, desc.manifestOffset
     };

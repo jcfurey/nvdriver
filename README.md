@@ -112,12 +112,25 @@ the cold-boot arguments and production bootloader against the tagged source.
 It also compares queue operations with NVIDIA's `msgq.c` and exercises page
 transfers across the end of the ring. The host C reference needs zlib headers.
 
-On a GA102 already bound to this module, `gsp_abi=615 bringup=1 runtime_engines=0`
-selects a first-open diagnostic on `/dev/nvidia-rs-<PCI BDF>`. Opening that node
-stages both images and the shared queue in Linux coherent DMA, logs the four
-BAR0 queue counters, then releases the allocations. The diagnostic never writes
-a doorbell or starts firmware. Other 615 parameter combinations fail module
-initialization. Live GA10x boot still uses the 580 path.
+On a physical GA102 already bound to this module, `gsp_abi=615 runtime_engines=0`
+selects one of two diagnostics when opening `/dev/nvidia-rs-<PCI BDF>`.
+
+| Module parameter | First-open behavior |
+| --- | --- |
+| `bringup=1` | Stage both firmware images and the queue in coherent DMA, read the four queue counters, then release the buffers. |
+| `bringup=2` | Attempt a cold boot on x86-64 with WPR2 clear. Pass the LibOS arguments to the GSP and the WPR metadata to signed SEC2 Booter Load. Wait for the firmware's status queue, send `GSP_INIT`, and check the reply. |
+
+Level 2 logs the firmware status, sequence and static-info size. A successful
+exchange requires a matching response and a complete NVKV payload. A firmware
+error fails the open. An unimplemented firmware callback also fails it and logs
+the received header. After a successful reply the diagnostic sends
+`GSP_SUSPEND`. Teardown resets both falcons, checks WPR2 and drains PCI DMA
+before releasing the boot allocations. If teardown cannot confirm quiescence,
+the module retains the DMA and refuses another boot on that owner until reboot.
+
+The offline check compares the WPR descriptor, LibOS argument page and `GSP_INIT` request with the
+615.71.09 C headers and exercises a multi-page reply on a simulated queue.
+Hardware boot on the RTX 3090 still needs validation.
 
 The 615 UVM bridge returns `NV_ERR_NOT_SUPPORTED` for `RetainChannel` until the
 backend supplies the channel registers required for Ampere fault recovery.

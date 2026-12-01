@@ -1,24 +1,31 @@
-//! GA102 first-open DMA preparation. No buffer address has been published to
-//! the GSP at this stage, including on failure.
-use super::{fw_errno, note, Bytes, DmaBuf, Heap, LinuxDma, ENOMEM};
-use crate::{gpu::GpuLease, gsp_bringup::LoadedGspFirmware};
-use core::sync::atomic::{AtomicBool, Ordering};
-use nv_rs_core::gpu::ga10x_gsp::{
-    dma_615::{BootBuffers, CoherentDma},
+//! GA102 615.71.09 first-open diagnostics.
+use super::{
+    fw, fw_errno, note, Bytes, DmaBuf, Ga10xGsp, Heap, LinuxDma, EBUSY, EIO, ENOMEM, EOPNOTSUPP,
+    EREMOTEIO, ETIMEDOUT,
+};
+use crate::{
+    gpu::{GpuLease, LockedGpuRegisters},
+    gsp_bringup::LoadedGspFirmware,
+};
+use core::sync::atomic::{AtomicU32, Ordering};
+use fw::{
+    boot_615,
+    dma_615::{BootAddresses, BootBuffers, CoherentDma, MappedQueues},
     firmware_615::{Firmware, QUEUE_BYTES, RMARGS_BYTES},
+    msgq_615::CommandQueue,
     Queues, GSP_PAGE,
 };
 
-static SELECTED: AtomicBool = AtomicBool::new(false);
+static SELECTED: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn select(abi: u32, level: u32, runtime: bool) -> bool {
-    let enabled = abi == 615 && level == 1 && !runtime;
-    SELECTED.store(enabled, Ordering::Relaxed);
+    let enabled = abi == 615 && matches!(level, 1 | 2) && !runtime;
+    SELECTED.store(if enabled { level } else { 0 }, Ordering::Relaxed);
     enabled
 }
 
 pub(crate) fn selected() -> bool {
-    SELECTED.load(Ordering::Relaxed)
+    SELECTED.load(Ordering::Relaxed) != 0
 }
 
 impl CoherentDma for LinuxDma {
@@ -53,6 +60,13 @@ pub(crate) fn first_open(lease: &GpuLease, instance: u32) -> Result<(), i32> {
     // All-zero is valid for DmaBuf (live=false), PageRun, the counts and ready flag.
     let mut storage = unsafe { Heap::<BootBuffers<DmaBuf>>::zeroed() }.ok_or(ENOMEM)?;
     let b = storage.get();
+    if SELECTED.load(Ordering::Relaxed) == 2 {
+        let mut regs = unsafe { lease.lock_register_io() }?;
+        if lease.boot_dma_retained() {
+            return Err(super::EBUSY);
+        }
+        return cold_boot(lease, &mut regs, &fw, instance, b, queue.get(), page.get());
+    }
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
     let prepared = b.prepare(&mut dma, &fw, instance, queue.get(), page.get());
     let result = prepared.and_then(|addresses| {
@@ -80,5 +94,223 @@ pub(crate) fn first_open(lease: &GpuLease, instance: u32) -> Result<(), i32> {
     });
     b.release(&mut dma);
     let closed = dma.close_in_place().map_err(|e| e.0);
+    result.and(closed)
+}
+
+extern "C" {
+    fn nv_rs_ga10x_drain_master(pci: *mut core::ffi::c_void) -> i32;
+}
+
+fn read_register(regs: &mut LockedGpuRegisters, offset: u32) -> Result<u32, i32> {
+    let value = regs.read(offset)?;
+    if value == u32::MAX || value & 0xffff_0000 == 0xbadf_0000 {
+        Err(EIO)
+    } else {
+        Ok(value)
+    }
+}
+
+/// Preserve the PCI command register's original master-enable state.
+fn master_enabled(g: &Ga10xGsp) -> Result<bool, i32> {
+    let mut command = 0;
+    let rc = unsafe { super::nv_rs_ga10x_cfg_read32(g.pci, 4, &mut command) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    if command == u32::MAX {
+        return Err(EIO);
+    }
+    Ok(command & 4 != 0)
+}
+
+#[inline(never)]
+fn boot_arguments(
+    g: &mut Ga10xGsp,
+    regs: &mut LockedGpuRegisters,
+    fw: &Firmware<'_>,
+    dma: &BootAddresses,
+    page: &mut [u8],
+) -> Result<(), i32> {
+    if read_register(regs, 0x1f_a7c8)? & 1 == 0 {
+        return Err(-13);
+    }
+    let lo = read_register(regs, 0x1f_a82c)?;
+    let hi = read_register(regs, 0x1f_a830)?;
+    g.layout.frts_addr = boot_615::write_wpr(page, &g.layout, lo, hi, fw, dma).map_err(fw_errno)?;
+    g.wpr_meta.alloc_into(&mut g.dma, GSP_PAGE)?;
+    g.wpr_meta.write(&g.dma, 0, &page[..256])?;
+
+    g.libos.alloc_into(&mut g.dma, GSP_PAGE)?;
+    let mut addresses = [0; boot_615::LOGS.len()];
+    for (i, &(_, len)) in boot_615::LOGS.iter().enumerate() {
+        let log = &mut g.logs[i];
+        log.alloc_into(&mut g.dma, len)?;
+        // _setupLogBufferBaremetal stores the GPA after the put pointer.
+        addresses[i] = log.addr();
+        log.write(&g.dma, 8, &addresses[i].to_le_bytes())?;
+    }
+    boot_615::write_libos(page, &addresses, dma.rmargs).map_err(fw_errno)?;
+    g.libos.write(&g.dma, 0, page)?;
+    g.dma.fence(&g.libos)
+}
+
+fn retry<T>(
+    timeout_us: u64,
+    retry_errno: i32,
+    mut op: impl FnMut() -> Result<T, i32>,
+) -> Result<T, i32> {
+    let start = super::now_ns();
+    loop {
+        match op() {
+            Err(e) if e == retry_errno => (),
+            result => return result,
+        }
+        if super::now_ns().wrapping_sub(start) >= timeout_us * 1000 {
+            return Err(ETIMEDOUT);
+        }
+        super::sleep_us(1000);
+    }
+}
+
+/// At entry the first scratch page holds the complete command. Stock links
+/// the receive queue only after Booter Load, then polls synchronously for GSP_INIT.
+#[inline(never)]
+fn first_reply(
+    pci: *mut core::ffi::c_void,
+    q: &mut MappedQueues<'_, LinuxDma, LockedGpuRegisters>,
+    tx: &mut CommandQueue,
+    scratch: &mut [u8],
+    sequence: u64,
+) -> Result<(), i32> {
+    let mut rx = retry(4_000_000, -22, || q.link_status(tx))?;
+    let page_bytes = GSP_PAGE as usize;
+    q.try_send(tx, &scratch[..page_bytes])?;
+    let reply = retry(15_000_000, -11, || q.try_init_reply(&mut rx, scratch, sequence))
+        .map_err(|err| {
+            if err == -71 || err == EOPNOTSUPP {
+                note(pci, b"615 unexpected first status (NVDM header, payload word 0, payload word 3, errno)\0",
+                    fw::rd32(scratch, 12).unwrap_or(0).into(), fw::rd32(scratch, 24).unwrap_or(0).into(),
+                    fw::rd32(scratch, 36).unwrap_or(0).into(), err as u64);
+            }
+            err
+        })?;
+    note(
+        pci,
+        b"615 GSP_INIT response (sequence, firmware status, static-info bytes, command)\0",
+        reply.sequence,
+        reply.param.into(),
+        reply.size.into(),
+        reply.command.into(),
+    );
+    if reply.param != 0 {
+        return Err(EREMOTEIO);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn cold_boot(
+    lease: &GpuLease,
+    regs: &mut LockedGpuRegisters,
+    fw: &Firmware<'_>,
+    instance: u32,
+    buffers: &mut BootBuffers<DmaBuf>,
+    queue: &mut [u8],
+    page: &mut [u8],
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    let identity = lease.pci_identity()?;
+    if identity.is_virtfn
+        || !cfg!(target_arch = "x86_64")
+        || (read_register(regs, 0)? >> 20) & 0x1ff != 0x172
+    {
+        return Err(EOPNOTSUPP);
+    }
+    if read_register(regs, 0x1f_a828)? != 0 {
+        return Err(EBUSY);
+    }
+    // This lease can pin the module and owner if device DMA cannot be stopped.
+    let keepalive = lease.try_clone()?;
+    let mut state = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or(ENOMEM)?;
+    let g = state.get();
+    Ga10xGsp::new_into(g, pci);
+    let had_master = master_enabled(g)?;
+    g.dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
+    let mut launched = false;
+    let mut enabled_master = false;
+    let result = (|| {
+        let addresses = buffers.prepare(&mut g.dma, fw, instance, queue, page)?;
+        g.init()?;
+        boot_arguments(g, regs, fw, &addresses, &mut page[..GSP_PAGE as usize])?;
+        let mut facts = g.pci_system_info()?;
+        facts.bdf = identity.domain_bus_device();
+        // Unix osinit supplies no ioPhysAddr in its GPU attach arguments.
+        facts.io = 0;
+        if facts.bar3 == 0 {
+            facts.bar3 = facts.bar0.checked_add(0x70_0000).ok_or(EIO)?;
+        }
+        let sequence = 0;
+        boot_615::init_request(&mut queue[..GSP_PAGE as usize], &facts, sequence)
+            .map_err(fw_errno)?;
+        if !had_master {
+            let rc = unsafe { super::nv_rs_pci_bus_master(pci, true) };
+            if rc != 0 {
+                return Err(rc);
+            }
+            enabled_master = true;
+            if !master_enabled(g)? {
+                return Err(EIO);
+            }
+        }
+        g.prepare_frts()?;
+        let mut tx = CommandQueue::create(&mut buffers.queues(&mut g.dma, regs)?)?;
+        // From the first falcon DMA onward every staging allocation stays live
+        // until signed unload and both resets have completed.
+        launched = true;
+        g.launch_signed(true)?;
+        first_reply(
+            pci,
+            &mut buffers.queues(&mut g.dma, regs)?,
+            &mut tx,
+            queue,
+            sequence,
+        )?;
+        let page = &mut queue[..GSP_PAGE as usize];
+        boot_615::suspend_request(page, sequence + 1).map_err(fw_errno)?;
+        buffers.queues(&mut g.dma, regs)?.try_send(&mut tx, page)?;
+        retry(2_000_000, -11, || {
+            let mailbox = read_register(regs, super::GSP + 0x040)?;
+            if mailbox & 0x8000_0000 != 0 {
+                Ok(())
+            } else {
+                Err(-11)
+            }
+        })
+    })();
+    // After normal suspend or a failed launch, signed teardown releases WPR2.
+    let stopped = !launched
+        || (read_register(regs, 0).is_ok()
+            && g.stop_falcons()
+            && read_register(regs, 0x1f_a828) == Ok(0));
+    g.release_os();
+    let drained = !(launched || enabled_master) || unsafe { nv_rs_ga10x_drain_master(pci) } == 0;
+    if launched && (!stopped || !drained) {
+        lease.retain_boot_dma();
+        core::mem::forget(keepalive);
+        g.error(b"615 teardown could not confirm falcon reset, WPR release or PCI DMA drain; retaining DMA until reboot\0", 0, 0, 0, 0);
+        return Err(EIO);
+    }
+    buffers.release(&mut g.dma);
+    g.free_all();
+    let closed = g.dma.close_in_place().map_err(|e| e.0);
+    if launched && had_master {
+        let rc = unsafe { super::nv_rs_pci_bus_master(pci, true) };
+        if rc != 0 || !master_enabled(g)? {
+            return Err(EIO);
+        }
+    }
+    if !drained {
+        return Err(EIO);
+    }
     result.and(closed)
 }

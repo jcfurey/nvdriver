@@ -374,6 +374,52 @@ fn stage_first_open_dma() {
     );
     assert_eq!(regs.msg_tail, 64);
     assert_eq!(read, element);
+    // A simulated peer publishes a two-page correlated response. Leave the
+    // consumer alone for an unrelated command, partial DMA or malformed KV.
+    use nv_rs_core::gpu::{ga10x_gsp::boot_615, gsp_rpc};
+    let slot = msg_base + 2 * PAGE; // counter 64 modulo 63
+    let mut response = vec![0u8; 2 * PAGE];
+    boot_615::init_request(&mut response[..PAGE], &host_info(), 7).unwrap();
+    let size = PAGE as u32;
+    response[4..8].copy_from_slice(&(64 + size).to_le_bytes());
+    response[16..20].copy_from_slice(&(40 + size).to_le_bytes());
+    gsp_rpc::GmcApiHeader::response(gsp_rpc::gmcapi_cmd::GSP_INIT, size, 7, 0)
+        .encode(&mut response[24..64])
+        .unwrap();
+    response[64..].fill(0);
+    dma.write(&addr.queue, slot as u64, &response).unwrap();
+    regs.msg_head = 65;
+    assert_eq!(
+        b.queues(&mut dma, &mut regs)
+            .unwrap()
+            .try_init_reply(&mut rx, &mut read, 8),
+        Err(-95)
+    );
+    assert_eq!(
+        b.queues(&mut dma, &mut regs)
+            .unwrap()
+            .try_init_reply(&mut rx, &mut read, 7),
+        Err(-11)
+    );
+    regs.msg_head = 66;
+    let bad_count = (u64::from(u32::MAX) << 32) | (5u64 << 28);
+    dma.write(&addr.queue, (slot + 64) as u64, &bad_count.to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        b.queues(&mut dma, &mut regs)
+            .unwrap()
+            .try_init_reply(&mut rx, &mut read, 7),
+        Err(-71)
+    );
+    assert_eq!(regs.msg_tail, 64);
+    dma.write(&addr.queue, (slot + 64) as u64, &0u64.to_le_bytes())
+        .unwrap();
+    let reply = b
+        .queues(&mut dma, &mut regs)
+        .unwrap()
+        .try_init_reply(&mut rx, &mut read, 7)
+        .unwrap();
+    assert_eq!((reply.param, reply.size, regs.msg_tail), (0, size, 66));
     b.release(&mut dma);
     assert!(dma.memory.is_empty());
     for failure in 1..=ops {
@@ -541,4 +587,92 @@ fn compare_register_queue_with_stock() {
         "MSGQ v2: {} operations matched NVIDIA msgq.c",
         results.lines().count()
     );
+}
+
+fn host_info() -> nv_rs_core::gpu::ga10x_gsp::SystemInfo {
+    nv_rs_core::gpu::ga10x_gsp::SystemInfo {
+        bar0: 1 << 32,
+        bar1: 2 << 32,
+        bar3: 3 << 32,
+        io: 0,
+        bdf: 0x900001202,
+        max_user_va: 1 << 47,
+        vendor: 0x10de,
+        device: 0x2204,
+        subsystem_vendor: 0x10de,
+        subsystem_device: 0x1234,
+        revision: 0xa1,
+        host_page_size: 4096,
+    }
+}
+
+#[test]
+#[ignore = "requires the 615 firmware and tagged C reference; use make check-gsp-615"]
+fn compare_boot_handoff_with_stock() {
+    use nv_rs_core::gpu::ga10x_gsp::{boot_615, dma_615::BootAddresses, fb_layout};
+    let dir = PathBuf::from(env::var_os("NV_RS_GSP_615_FIRMWARE_DIR").unwrap());
+    let image = fs::read(dir.join("gsp_ga10x.bin")).unwrap();
+    let ucodes = fs::read(dir.join("ucodes_ga10x.bin")).unwrap();
+    let fw = Firmware::parse(&image, &ucodes).unwrap();
+    let oracle = fs::read(env::var_os("NV_RS_GSP_615_HANDOFF").unwrap()).unwrap();
+    let layout = fb_layout(24 * 1024, 0).unwrap();
+    let dma = BootAddresses {
+        image_radix3: 0x1100000000,
+        loader: 0x1200000000,
+        signature: 0x1300000000,
+        queue: 0x1400000000,
+        rmargs: 0x1500000000,
+        ucodes_radix3: 0x1600000000,
+    };
+    let mut page = [0xa5; PAGE];
+    for (i, reserved) in [0, 140 << 20].into_iter().enumerate() {
+        let lo = if reserved == 0 {
+            0xfffffff0
+        } else {
+            (((layout.fb_size - reserved) >> 12) << 4) as u32
+        };
+        let hi = if reserved == 0 { 0 } else { lo };
+        let frts = boot_615::write_wpr(&mut page, &layout, lo, hi, &fw, &dma).unwrap();
+        let reference = &oracle[i * 256..(i + 1) * 256];
+        assert_eq!(&page[..256], reference);
+        assert_eq!(
+            frts,
+            u64::from_le_bytes(reference[0x98..0xa0].try_into().unwrap())
+        );
+    }
+    assert!(boot_615::write_wpr(&mut page, &layout, 0, 0, &fw, &dma).is_err());
+    let logs = core::array::from_fn(|i| 0x1800000000 + (i as u64) * 65536);
+    boot_615::write_libos(&mut page, &logs, 0x1800070000).unwrap();
+    assert_eq!(&page[..], &oracle[512..512 + PAGE]);
+    boot_615::init_request(&mut page, &host_info(), 0x100000002).unwrap();
+    let command = &oracle[512 + PAGE..];
+    assert_eq!(&page[..command.len()], command);
+    assert!(page[command.len()..].iter().all(|b| *b == 0));
+}
+
+#[test]
+fn init_reply_requires_matching_firmware_frame() {
+    use nv_rs_core::gpu::{ga10x_gsp::boot_615, gsp_rpc};
+    let mut page = [0; PAGE];
+    boot_615::init_request(&mut page, &host_info(), 9).unwrap();
+    assert!(boot_615::reply_pages(&page, 9).is_err());
+    let status = 0x56;
+    page[4..8].copy_from_slice(&64u32.to_le_bytes());
+    page[16..20].copy_from_slice(&40u32.to_le_bytes());
+    gsp_rpc::GmcApiHeader::response(gsp_rpc::gmcapi_cmd::GSP_INIT, 0, 9, status)
+        .encode(&mut page[24..64])
+        .unwrap();
+    let (pages, reply) = boot_615::reply_pages(&page, 9).unwrap();
+    assert_eq!((pages, reply.param), (1, status));
+    assert!(boot_615::reply_pages(&page[..63], 9).is_err());
+    assert!(boot_615::reply_pages(&page, 10).is_err());
+    page[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(boot_615::reply_pages(&page, 9).is_err());
+    boot_615::suspend_request(&mut page, 10).unwrap();
+    let suspend = gsp_rpc::GmcApiHeader::decode(&page[24..64]).unwrap();
+    assert_eq!(
+        suspend,
+        gsp_rpc::GmcApiHeader::request(gsp_rpc::gmcapi_cmd::GSP_SUSPEND, 8, 10, 0)
+    );
+    assert!(page[64..].iter().all(|b| *b == 0));
 }

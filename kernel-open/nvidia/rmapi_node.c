@@ -289,7 +289,7 @@ module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
 static unsigned int gsp_abi = 620;
 module_param(gsp_abi, uint, 0444);
 MODULE_PARM_DESC(gsp_abi,
-                 "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06/620.73.04 MCTP+NVDM default, 580=580.178.04; 615=GA102 DMA staging with bringup=1 runtime_engines=0); independent of driver_version");
+                 "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06/620.73.04 MCTP+NVDM default, 580=580.178.04; 615=GA102 staging/boot diagnostic with bringup=1/2 runtime_engines=0); independent of driver_version");
 
 static char *driver_version = "580.178.04";
 module_param(driver_version, charp, 0444);
@@ -2019,7 +2019,7 @@ int nv_rs_rmapi_node_init(void)
     int result;
     /* Validate before publishing RM state or registering the PCI driver. */
     if (!nv_rs_rmapi_set_gsp_abi(gsp_abi, nv_rs_bringup_level(), nv_rs_runtime_engines())) {
-        pr_err("nvidia_rs: unsupported gsp_abi=%u configuration (runtime: 580 or 620; GA102 staging: 615 with bringup=1 runtime_engines=0)\n",
+        pr_err("nvidia_rs: unsupported gsp_abi=%u configuration (runtime: 580 or 620; GA102 diagnostics: 615 with bringup=1 or 2, runtime_engines=0)\n",
                gsp_abi);
         return -EINVAL;
     }
