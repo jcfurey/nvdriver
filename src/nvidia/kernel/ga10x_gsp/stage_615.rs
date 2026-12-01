@@ -101,6 +101,12 @@ extern "C" {
     fn nv_rs_ga10x_drain_master(pci: *mut core::ffi::c_void) -> i32;
 }
 
+/// Report the first failing operation before teardown. The GA10x error logger
+/// prints its four arguments in hex: errno magnitude, item, and two unused words.
+fn failed(pci: *mut core::ffi::c_void, operation: &'static [u8], item: u64) -> impl FnOnce(&i32) {
+    move |errno| super::error(pci, operation, errno.unsigned_abs().into(), item, 0, 0)
+}
+
 fn read_register(regs: &mut LockedGpuRegisters, offset: u32) -> Result<u32, i32> {
     let value = regs.read(offset)?;
     if value == u32::MAX || value & 0xffff_0000 == 0xbadf_0000 {
@@ -131,27 +137,87 @@ fn boot_arguments(
     dma: &BootAddresses,
     page: &mut [u8],
 ) -> Result<(), i32> {
-    if read_register(regs, 0x1f_a7c8)? & 1 == 0 {
+    let pci = g.pci;
+    let mut read_lock = |offset: u32| {
+        read_register(regs, offset).inspect_err(failed(
+            pci,
+            b"615 MMU lock read failed (errno, offset)\0",
+            offset.into(),
+        ))
+    };
+    let permissions = read_lock(0x1f_a7c8)?;
+    if permissions & 1 == 0 {
+        g.error(
+            b"615 MMU lock read disabled (permission mask)\0",
+            permissions.into(),
+            0,
+            0,
+            0,
+        );
         return Err(-13);
     }
-    let lo = read_register(regs, 0x1f_a82c)?;
-    let hi = read_register(regs, 0x1f_a830)?;
-    g.layout.frts_addr = boot_615::write_wpr(page, &g.layout, lo, hi, fw, dma).map_err(fw_errno)?;
-    g.wpr_meta.alloc_into(&mut g.dma, GSP_PAGE)?;
-    g.wpr_meta.write(&g.dma, 0, &page[..256])?;
+    let lo = read_lock(0x1f_a82c)?;
+    let hi = read_lock(0x1f_a830)?;
+    g.layout.frts_addr = boot_615::write_wpr(page, &g.layout, lo, hi, fw, dma).map_err(|err| {
+        g.error(
+            b"615 WPR metadata rejected (FB bytes, VGA offset, MMU lock low/high raw)\0",
+            g.layout.fb_size,
+            g.layout.vga_addr,
+            lo.into(),
+            hi.into(),
+        );
+        fw_errno(err)
+    })?;
+    g.wpr_meta
+        .alloc_into(&mut g.dma, GSP_PAGE)
+        .inspect_err(failed(
+            pci,
+            b"615 WPR metadata allocation failed (errno)\0",
+            0,
+        ))?;
+    g.wpr_meta
+        .write(&g.dma, 0, &page[..256])
+        .inspect_err(failed(pci, b"615 WPR metadata copy failed (errno)\0", 0))?;
 
-    g.libos.alloc_into(&mut g.dma, GSP_PAGE)?;
+    g.libos
+        .alloc_into(&mut g.dma, GSP_PAGE)
+        .inspect_err(failed(
+            pci,
+            b"615 LibOS argument allocation failed (errno)\0",
+            0,
+        ))?;
     let mut addresses = [0; boot_615::LOGS.len()];
     for (i, &(_, len)) in boot_615::LOGS.iter().enumerate() {
         let log = &mut g.logs[i];
-        log.alloc_into(&mut g.dma, len)?;
+        log.alloc_into(&mut g.dma, len).inspect_err(failed(
+            pci,
+            b"615 LibOS log allocation failed (errno, log index)\0",
+            i as u64,
+        ))?;
         // _setupLogBufferBaremetal stores the GPA after the put pointer.
         addresses[i] = log.addr();
-        log.write(&g.dma, 8, &addresses[i].to_le_bytes())?;
+        log.write(&g.dma, 8, &addresses[i].to_le_bytes())
+            .inspect_err(failed(
+                pci,
+                b"615 LibOS log address copy failed (errno, log index)\0",
+                i as u64,
+            ))?;
     }
-    boot_615::write_libos(page, &addresses, dma.rmargs).map_err(fw_errno)?;
-    g.libos.write(&g.dma, 0, page)?;
-    g.dma.fence(&g.libos)
+    boot_615::write_libos(page, &addresses, dma.rmargs)
+        .map_err(fw_errno)
+        .inspect_err(failed(
+            pci,
+            b"615 LibOS argument encoding failed (errno)\0",
+            0,
+        ))?;
+    g.libos.write(&g.dma, 0, page).inspect_err(failed(
+        pci,
+        b"615 LibOS argument copy failed (errno)\0",
+        0,
+    ))?;
+    g.dma
+        .fence(&g.libos)
+        .inspect_err(failed(pci, b"615 LibOS argument fence failed (errno)\0", 0))
 }
 
 fn retry<T>(
@@ -242,28 +308,70 @@ fn cold_boot(
         let addresses = buffers.prepare(&mut g.dma, fw, instance, queue, page)?;
         g.init()?;
         boot_arguments(g, regs, fw, &addresses, &mut page[..GSP_PAGE as usize])?;
-        let mut facts = g.pci_system_info()?;
+        let mut facts = g.pci_system_info().inspect_err(failed(
+            pci,
+            b"615 PCI system info failed (errno)\0",
+            0,
+        ))?;
         facts.bdf = identity.domain_bus_device();
         // Unix osinit supplies no ioPhysAddr in its GPU attach arguments.
         facts.io = 0;
         if facts.bar3 == 0 {
-            facts.bar3 = facts.bar0.checked_add(0x70_0000).ok_or(EIO)?;
+            facts.bar3 = facts
+                .bar0
+                .checked_add(0x70_0000)
+                .ok_or(EIO)
+                .inspect_err(failed(
+                    pci,
+                    b"615 BAR3 address overflow (errno, BAR0)\0",
+                    facts.bar0,
+                ))?;
         }
         let sequence = 0;
         boot_615::init_request(&mut queue[..GSP_PAGE as usize], &facts, sequence)
-            .map_err(fw_errno)?;
+            .map_err(fw_errno)
+            .inspect_err(failed(
+                pci,
+                b"615 GSP_INIT encoding failed (errno, host page size)\0",
+                facts.host_page_size,
+            ))?;
         if !had_master {
             let rc = unsafe { super::nv_rs_pci_bus_master(pci, true) };
             if rc != 0 {
+                g.error(
+                    b"615 enable PCI bus mastering failed (errno)\0",
+                    rc.unsigned_abs().into(),
+                    0,
+                    0,
+                    0,
+                );
                 return Err(rc);
             }
             enabled_master = true;
-            if !master_enabled(g)? {
+            if !master_enabled(g).inspect_err(failed(
+                pci,
+                b"615 PCI command readback failed (errno)\0",
+                0,
+            ))? {
+                g.error(b"615 PCI bus mastering still disabled\0", 0, 0, 0, 0);
                 return Err(EIO);
             }
         }
-        g.prepare_frts()?;
-        let mut tx = CommandQueue::create(&mut buffers.queues(&mut g.dma, regs)?)?;
+        g.prepare_frts().inspect_err(failed(
+            pci,
+            b"615 FWSEC-FRTS preparation failed (errno)\0",
+            0,
+        ))?;
+        let mut q = buffers.queues(&mut g.dma, regs).inspect_err(failed(
+            pci,
+            b"615 command queue mapping failed (errno)\0",
+            0,
+        ))?;
+        let mut tx = CommandQueue::create(&mut q).inspect_err(failed(
+            pci,
+            b"615 command queue creation failed (errno)\0",
+            0,
+        ))?;
         // From the first falcon DMA onward every staging allocation stays live
         // until signed unload and both resets have completed.
         launched = true;
