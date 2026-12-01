@@ -172,6 +172,11 @@ typedef struct UvmPmaStatistics_tag {
 	volatile NvU64 numPages2mProtected;
 	volatile NvU64 numFreePages64kProtected;
 	volatile NvU64 numFreePages2mProtected;
+#ifdef NV_RS_UVM_615
+	volatile NvU64 numPages2mLocalizable[2];
+	volatile NvU64 numFreePages64kLocalizable[2];
+	volatile NvU64 numFreePages2mLocalizable[2];
+#endif
 } UvmPmaStatistics;
 
 typedef enum {
@@ -194,6 +199,9 @@ typedef struct UvmGpuMemoryInfo_tag {
 	NvU32 kind;
 	NvBool sysmem;
 	NvBool egm;
+#ifdef NV_RS_UVM_615
+	NvBool fabricmem;
+#endif
 	NvBool deviceDescendant;
 	NvU64 pageSize;
 	NvBool contig;
@@ -235,7 +243,12 @@ typedef struct UvmGpuChannelInstanceInfo_tag {
 	NvU32 channelEngineType;
 	NvU32 clearFaultedToken;
 	volatile NvU32 *pChramChannelRegister;
+#ifdef NV_RS_UVM_615
+	volatile NvU32 *workSubmissionOffset;
+	NvU32 workSubmissionToken;
+#else
 	volatile NvU32 *pRunlistPRIBaseRegister;
+#endif
 	NvU32 smcEngineId;
 	NvU32 smcEngineVeIdOffset;
 } UvmGpuChannelInstanceInfo;
@@ -297,6 +310,9 @@ typedef struct {
 	NvBool nvlinkP2p:1;
 	NvBool p2p:1;
 	NvBool secure:1;
+#ifdef NV_RS_UVM_615
+	NvBool scrub:1;
+#endif
 	NvU32 cePceMask;
 } UvmGpuCopyEngineCaps;
 
@@ -374,11 +390,20 @@ typedef struct UvmGpuP2PCapsParams_tag {
 	NvU32 totalLinkLineRateMBps;
 	NvU64 bar1DmaAddress[2];
 	NvU64 bar1DmaSize[2];
+#ifdef NV_RS_UVM_615
+	NvBool bar1PcieAtomics[2];
+#endif
 } UvmGpuP2PCapsParams;
 
 typedef struct UvmPlatformInfo_tag {
 	NvBool atsSupported;
+#ifdef NV_RS_UVM_615
+	NvBool nonAtsDevicePresent;
+#endif
 	NvBool confComputingEnabled;
+#ifdef NV_RS_UVM_615
+	NvBool cdmmEnabled;
+#endif
 } UvmPlatformInfo;
 
 typedef struct UvmGpuClientInfo_tag {
@@ -428,6 +453,16 @@ typedef struct UvmGpuInfo_tag {
 	NvBool cdmmEnabled;
 	NvBool nvlDirectConnect;
 	NvU64 nvlDirectConnectMemoryWindowStart;
+#ifdef NV_RS_UVM_615
+	NvBool gpuArchIsZeroFb;
+	struct {
+		NvBool bSupported;
+		NvU64 flaStart;
+		NvU64 flaSize;
+		NvU64 dmaAddrBase;
+		NvBool bIdentityDmaMap;
+	} flaWindowForCpuMemNode;
+#endif
 } UvmGpuInfo;
 
 typedef struct UvmGpuFbInfo_tag {

@@ -16,6 +16,16 @@
 #include <linux/workqueue.h>
 
 #include "nv_uvm_abi.h"
+#ifdef NV_RS_UVM_615
+#include "../nvidia/pci_driver.h"
+
+/* The Rust FFI writes the 580 prefix of these two output structures.
+ * Keep the exact boundary verified by interface_abi.rs on the Rust side. */
+static_assert(offsetof(UvmGpuInfo, gpuArchIsZeroFb) == 240);
+static_assert(offsetof(UvmGpuP2PCapsParams, bar1PcieAtomics) == 64);
+static_assert(offsetof(UvmGpuCopyEngineCaps, cePceMask) == 4);
+static_assert(sizeof(UvmGpuCopyEngineCaps) == 8);
+#endif
 
 /* Imported from nvidia_rs.ko (all 76 Rust UVM interface handlers). */
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
@@ -536,9 +546,26 @@ NV_STATUS nvUvmInterfaceSessionCreate(uvmGpuSessionHandle *session, UvmPlatformI
 	u64 h = 0;
 	NV_STATUS st;
 
+#ifdef NV_RS_UVM_615
+	/* The internal FFI returns the two-byte 580 layout. The 615 caller
+	 * places nonAtsDevicePresent between ATS and confidential computing. */
+	struct { NvBool ats, cc; } core_info = {};
+#endif
+
 	if (!session || !platformInfo)
 		return NV_ERR_INVALID_ARGUMENT;
+#ifdef NV_RS_UVM_615
+	st = nv_rs_uvm_iface_session_create(&h, &core_info);
+	if (st == NV_OK) {
+		platformInfo->atsSupported = core_info.ats;
+		platformInfo->nonAtsDevicePresent = nv_rs_non_ats_device_present();
+		platformInfo->confComputingEnabled = core_info.cc;
+		/* No coherent GPU memory management in the discrete GA102 backend. */
+		platformInfo->cdmmEnabled = 0;
+	}
+#else
 	st = nv_rs_uvm_iface_session_create(&h, platformInfo);
+#endif
 	if (st == NV_OK)
 		*session = (uvmGpuSessionHandle)u2h(h);
 	return st;
@@ -714,7 +741,13 @@ NV_STATUS nvUvmInterfaceGetP2PCaps(uvmGpuDeviceHandle device1,
 				   uvmGpuDeviceHandle device2,
 				   UvmGpuP2PCapsParams *p2pCapsParams)
 {
-	return nv_rs_uvm_iface_get_p2p_caps(h2u(device1), h2u(device2), p2pCapsParams);
+	NV_STATUS st = nv_rs_uvm_iface_get_p2p_caps(h2u(device1), h2u(device2), p2pCapsParams);
+#ifdef NV_RS_UVM_615
+	/* The RM backend does not negotiate peer PCIe atomics. */
+	if (st == NV_OK)
+		memset(p2pCapsParams->bar1PcieAtomics, 0, sizeof(p2pCapsParams->bar1PcieAtomics));
+#endif
+	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceGetP2PCaps);
 
@@ -948,6 +981,10 @@ NV_STATUS nvUvmInterfaceGetGpuInfo(const NvProcessorUuid *gpuUuid,
 {
 	if (!gpuUuid || !pGpuClientInfo || !pGpuInfo)
 		return NV_ERR_INVALID_ARGUMENT;
+#ifdef NV_RS_UVM_615
+	/* Discrete GA102 has local framebuffer memory and no CPU fabric window. */
+	memset_startat(pGpuInfo, 0, gpuArchIsZeroFb);
+#endif
 	return nv_rs_uvm_iface_get_gpu_info(gpuUuid->uuid, pGpuClientInfo, pGpuInfo);
 }
 EXPORT_SYMBOL(nvUvmInterfaceGetGpuInfo);
@@ -1340,6 +1377,14 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 				      void **retainedChannel,
 				      UvmGpuChannelInstanceInfo *channelInstanceInfo)
 {
+#ifdef NV_RS_UVM_615
+	/* Stock uvm_ampere_host.c dereferences both the CHRAM and submission
+	 * registers during fault recovery. The current retain FFI cannot pin
+	 * and return those mappings. Do not create a partially usable handle. */
+	if (!retainedChannel || !channelInstanceInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	return NV_ERR_NOT_SUPPORTED;
+#else
 	u64 h = 0, inst_base = 0, ctx_vram = 0, ctx_size = 0;
 	u32 runlist = 0, chid = 0, tsg_id = 0, engine_type = 1;
 	u8 uuid[16] = { 0 };
@@ -1384,6 +1429,7 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 	UVM_TRACE("RetainChannel(vas=0x%llx, cli=0x%x, ch=0x%x) -> st=0x%x h=0x%llx inst=0x%llx rl=%u chid=%u ctx=0x%llx/0x%llx",
 		  h2u(vaSpace), hClient, hChannel, st, h, inst_base, runlist, chid, ctx_vram, ctx_size);
 	return st;
+#endif
 }
 EXPORT_SYMBOL(nvUvmInterfaceRetainChannel);
 
@@ -1726,4 +1772,5 @@ module_exit(nv_rs_uvm_bridge_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("nvidia-driver-rs");
-MODULE_DESCRIPTION("RM<->UVM nvUvmInterface* 580.178.04 symbol bridge for nvidia_rs.ko");
+MODULE_VERSION(NV_RS_UVM_VERSION);
+MODULE_DESCRIPTION("RM<->UVM nvUvmInterface* " NV_RS_UVM_VERSION " symbol bridge for nvidia_rs.ko");

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Verify 100% symbol & CONFIG_MODVERSIONS CRC conformance for stock nvidia-uvm.ko.
+"""Compare the selected UVM bridge with the installed stock nvidia-uvm.ko.
 
 Checks:
 1. Every undefined symbol in stock nvidia-uvm.ko that is provided by stock nvidia.ko
-   (all 76 nvUvmInterface* symbols) is exported by kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko.
+   (76 nvUvmInterface* symbols for 580.178.04, 79 for 615.71.09) is exported by kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko.
 2. Every CONFIG_MODVERSIONS CRC in stock nvidia-uvm.ko matches nvidia_rs_uvm_bridge.ko's
-   Module.symvers 76/76 (so stock nvidia-uvm.ko loads cleanly without --force).
+   Module.symvers (so stock nvidia-uvm.ko loads cleanly without --force).
 3. Every nv_rs_uvm_iface_* symbol imported by nvidia_rs_uvm_bridge.ko is defined in
    kernel-open/nvidia/nv-rust.o_binary and exported by kernel-open/nvidia_rs.ko with
-   matching CRC (76/76).
+   matching CRC. The 615 bridge declines RetainChannel before acquiring a handle.
 4. nvidia_rs.ko itself does NOT export nvUvmInterface* directly (preserving side-by-side
    Dual-GPU Parity compatibility with stock nvidia.ko on the host).
 """
@@ -74,6 +74,10 @@ def main() -> int:
     stock_uvm_ko = Path(run("modinfo", "-n", "nvidia-uvm").strip())
     stock_nv_ko = Path(run("modinfo", "-n", "nvidia").strip())
 
+    bridge_version = run("modinfo", "-F", "version", str(BRIDGE_KO)).strip()
+    stock_version = run("modinfo", "-F", "version", str(stock_uvm_ko)).strip()
+    expected_interfaces = {"580.178.04": 76, "615.71.09": 79}.get(bridge_version)
+
     _, stock_uvm_und = parse_elf_symbols(stock_uvm_ko)
     stock_nv_def, _ = parse_elf_symbols(stock_nv_ko)
     required_uvm_syms = sorted(stock_uvm_und & stock_nv_def)
@@ -104,12 +108,15 @@ def main() -> int:
     nv_rs_direct_uvm_collisions = sorted(s for s in nv_rs_symvers if s.startswith("nvUvmInterface"))
     required_uvm_iface_syms = [s for s in required_uvm_syms if s.startswith("nvUvmInterface")]
 
+    expected_handlers = 75 if bridge_version == "615.71.09" else 76
     checks = {
-        "stock_uvm_required_symbol_count_76": len(required_uvm_iface_syms) == 76,
+        "stock_uvm_version_matches_bridge": stock_version == bridge_version,
+        "stock_uvm_required_symbol_count": len(required_uvm_iface_syms) == expected_interfaces,
         "all_stock_uvm_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
         "all_stock_uvm_modversions_crcs_match": len(crc_mismatches) == 0,
-        "all_76_rust_ffi_handlers_linked_and_exported": (
-            len(bridge_nv_rs_imports) == 76
+        "rust_ffi_handlers_linked_and_exported": (
+            len(bridge_nv_rs_imports) == expected_handlers
+            and ("nv_rs_uvm_iface_retain_channel" in bridge_nv_rs_imports) == (bridge_version != "615.71.09")
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
@@ -120,6 +127,8 @@ def main() -> int:
 
     report = {
         "passed": passed,
+        "stock_uvm_version": stock_version,
+        "bridge_version": bridge_version,
         "stock_uvm_ko": str(stock_uvm_ko),
         "stock_nvidia_ko": str(stock_nv_ko),
         "required_symbol_count": len(required_uvm_syms),

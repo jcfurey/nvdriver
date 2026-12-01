@@ -29,6 +29,16 @@ extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
 #define NV_RS_PM_RESUME_RESTART_RUNTIME (1u << 1)
+/* UVM records whether a successful probe has seen a device without ATS.
+ * The Rust UVM backend currently exposes ATS disabled for every GPU. */
+static bool non_ats_device_present;
+
+bool nv_rs_non_ats_device_present(void)
+{
+    return READ_ONCE(non_ats_device_present);
+}
+EXPORT_SYMBOL(nv_rs_non_ats_device_present);
+
 static char *pci_target = "";
 module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or *) for ownership/bring-up; empty acquires no GPUs");
@@ -114,6 +124,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
             nv_rs_pci_put(lease);
         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
     }
+    WRITE_ONCE(non_ats_device_present, true);
     if (nv_rs_hwmon_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     dev_info(&pdev->dev, "Rust PCI/DMA preparation complete; engine initialization and CUDA unavailable\n");

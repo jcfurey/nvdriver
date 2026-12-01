@@ -4,3 +4,11 @@
 # EXPORT_SYMBOL(nvUvmInterface*) namespace.
 obj-m += nvidia_rs_uvm_bridge.o
 nvidia_rs_uvm_bridge-y := uvm_bridge.o
+
+NV_RS_UVM_VERSION ?= 580.178.04
+ifeq ($(NV_RS_UVM_VERSION),615.71.09)
+ccflags-y += -DNV_RS_UVM_615
+else ifneq ($(NV_RS_UVM_VERSION),580.178.04)
+$(error Unsupported NV_RS_UVM_VERSION $(NV_RS_UVM_VERSION))
+endif
+ccflags-y += -DNV_RS_UVM_VERSION='"$(NV_RS_UVM_VERSION)"'
