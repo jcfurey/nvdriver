@@ -12,7 +12,7 @@ use crate::gpu::gsp_ucode::{bootloader_for, GspBootUcode};
 use nv_rs_abi::NvStatus;
 
 pub const RMARGS_BYTES: usize = 184;
-const QUEUE_BYTES: u64 = 0x40000;
+pub const QUEUE_BYTES: u64 = 0x40000;
 
 // BINDATA_UCODES_BIN_HEADER from bin_data_pvt.h. The count and filename-list
 // fingerprint identify the GA10x microcode catalog shipped in this release.

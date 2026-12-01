@@ -164,7 +164,7 @@ impl LinuxDma {
     /// architecture-specific publication protocol proves the transition safe.
     /// Keep backing pinned throughout and complete required TLB work afterward.
     pub unsafe fn write_backing(
-        &mut self,
+        &self,
         b: &Backing,
         offset: u64,
         source: &[u8],

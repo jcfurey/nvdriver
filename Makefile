@@ -54,8 +54,11 @@ check-gsp-615:
 	@mkdir -p "$(ROOT)/target/gsp-615"
 	$(CC) -std=c11 -Wall -Werror $(foreach dir,$(GSP_615_HEADER_DIRS),-I"$(OPEN_GPU_ROOT)/$(dir)") \
 	    "$(ROOT)/tests/oracles/gsp_615/cold_boot.c" -lz -o "$(ROOT)/target/gsp-615/cold_boot"
+	$(CC) -std=c11 -Wall -Werror $(foreach dir,$(GSP_615_HEADER_DIRS),-I"$(OPEN_GPU_ROOT)/$(dir)") \
+	    -I"$(OPEN_GPU_ROOT)/src/nvidia/src/libraries/msgq" "$(ROOT)/tests/oracles/gsp_615/stock_queue.c" -o "$(ROOT)/target/gsp-615/msgq"
 	"$(ROOT)/target/gsp-615/cold_boot" > "$(ROOT)/target/gsp-615/cold_boot.bin"
 	NV_RS_GSP_615_FIRMWARE_DIR="$$(cd "$(GSP_615_FIRMWARE_DIR)" && pwd -P)" \
+	    NV_RS_GSP_615_MSGQ="$(ROOT)/target/gsp-615/msgq" \
 	    NV_RS_GSP_615_ORACLE="$(ROOT)/target/gsp-615/cold_boot.bin" \
 	    $(CARGO) test --offline -p nv-rs-core --test ga102_gsp_615 -- --ignored --nocapture
 

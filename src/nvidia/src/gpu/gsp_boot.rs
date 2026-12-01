@@ -796,7 +796,7 @@ impl GspRadix3Layout {
 /// with the page's own address from `memdescGetPhysAddrs`, so nothing about the layout
 /// requires the buffer to be physically contiguous. A run list is that descriptor's page
 /// addresses collapsed into the contiguous pieces the allocator actually returned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PageRun {
     /// Device address of this run's first byte; 4 KiB aligned.
     pub dma: u64,

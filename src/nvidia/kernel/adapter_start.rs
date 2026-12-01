@@ -1752,7 +1752,8 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
         return -22;
     }
     let result: Result<(), i32> = (|| {
-        let lease = gpu_registry::acquire(key.read())?;
+        let key = key.read();
+        let lease = gpu_registry::acquire(key)?;
         lease.with_open_power(|| {
             // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
             // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
@@ -1760,6 +1761,13 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
             // - Volta (GV100) -> existing pre-GSP faithful first-open path (100% unchanged).
             let boot = lease.boot()?;
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
+            #[cfg(not(nv_rs_edu_guest))]
+            if crate::ga10x_gsp::stage_615::selected() {
+                if boot_id.chip_id != 0x172 {
+                    return Err(-95);
+                }
+                return crate::ga10x_gsp::stage_615::first_open(&lease, key.index());
+            }
             if crate::gsp_bringup::is_gsp_rm_arch(&boot_id) {
                 // A GSP-RM card has no pre-GSP stage path, and that path's entry
                 // is the only cold-open caller of the inventory, so record the

@@ -14,7 +14,9 @@
 //! `g_rpc-structures.h`, `nvfw/hs.h`). The sequence was checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090.
 
+pub mod dma_615;
 pub mod firmware_615;
+pub mod msgq_615;
 
 use crate::gpu::gsp_boot::GspFwWprMeta;
 

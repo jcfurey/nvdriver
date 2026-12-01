@@ -105,14 +105,19 @@ of NVIDIA's `open-gpu-kernel-modules` tag `615.71.09` and run
 make check-gsp-615 OPEN_GPU_ROOT=/path/to/open-gpu-kernel-modules
 ```
 
-This target reads `gsp_ga10x.bin` and `ucodes_ga10x.bin` from
-`/lib/firmware/nvidia/615.71.09` (override with `GSP_615_FIRMWARE_DIR`). It
-checks the release files' SHA-256 digests, builds both firmware page tables in
-host memory, and checks the cold-boot arguments, MSGQ v2 command header and
-production bootloader against the stock source. It requires zlib development
-headers for the host C reference program. Live GA102 boot still uses the 580
-firmware path. An explicit unsupported `gsp_abi`
-now fails module initialization before PCI registration.
+The check reads `gsp_ga10x.bin` and `ucodes_ga10x.bin` from
+`/lib/firmware/nvidia/615.71.09` (override with `GSP_615_FIRMWARE_DIR`).
+It verifies the release hashes, walks both staged DMA page tables, and checks
+the cold-boot arguments and production bootloader against the tagged source.
+It also compares queue operations with NVIDIA's `msgq.c` and exercises page
+transfers across the end of the ring. The host C reference needs zlib headers.
+
+On a GA102 already bound to this module, `gsp_abi=615 bringup=1 runtime_engines=0`
+selects a first-open diagnostic on `/dev/nvidia-rs-<PCI BDF>`. Opening that node
+stages both images and the shared queue in Linux coherent DMA, logs the four
+BAR0 queue counters, then releases the allocations. The diagnostic never writes
+a doorbell or starts firmware. Other 615 parameter combinations fail module
+initialization. Live GA10x boot still uses the 580 path.
 
 The 615 UVM bridge returns `NV_ERR_NOT_SUPPORTED` for `RetainChannel` until the
 backend supplies the channel registers required for Ampere fault recovery.
@@ -137,7 +142,7 @@ Key tunable parameters:
 - `enable_resizable_bar=1` *(default)* — Automatically expands BAR1 to the largest supported ReBAR aperture.
 - `force_p2p=0x11` *(default)* — Enables PCIe P2P Read+Write (`0x211` opts into PCIe P2P Atomics).
 - `gsp_abi=620` *(default)* — Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat); independent of `driver_version=580.178.04` (which sets the userspace NVML/`libcuda` version string — pass e.g. `driver_version=620.73.04` on 620 userspace hosts).
-- `ga10x_gsp=1` *(default)* — GA10x (GA102, RTX 30-series) GPUs boot GSP-RM `580.178.04` through `ga10x_gsp.rs` and run the kernel side of split RM in `ga10x*.rs`, whatever `gsp_abi` says (so userspace must be `580.178.04`); `0` leaves them to `gsp_bringup`'s path.
+- `ga10x_gsp=1` *(default)* — For runtime operation on GA10x (RTX 30-series), this selects the GSP-RM `580.178.04` boot path in `ga10x_gsp.rs` and requires matching userspace. Set it to `0` to select the `gsp_bringup` path.
 - `ga10x_events=1` *(default)* — RM events from the GR / copy-engine non-stall interrupts on GA10x and GV100, so blocking-sync waits wake at once instead of on libcuda's 100 ms timer.
 - `system_memory_pool_retain_mb=0` *(default)* — Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
 

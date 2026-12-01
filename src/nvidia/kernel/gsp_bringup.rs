@@ -169,7 +169,7 @@ fn wr_u64_le(buf: &mut [u8], off: usize, val: u64) {
     }
 }
 
-struct LoadedGspFirmware {
+pub(crate) struct LoadedGspFirmware {
     handle: NonNull<c_void>,
     data: NonNull<u8>,
     size: usize,
@@ -186,27 +186,29 @@ impl LoadedGspFirmware {
             else {
                 continue;
             };
-            let mut data = ptr::null();
-            let mut size = 0usize;
-            let mut handle = ptr::null_mut();
-            let err = nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
-            if err != 0 {
-                last = err;
-                continue;
+            match Self::request_named(pci, name) {
+                Ok(file) => return Ok(file),
+                Err(err) => last = err,
             }
-            let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
-            else {
-                if !handle.is_null() {
-                    nv_rs_firmware_release(handle);
-                }
-                return Err(-5);
-            };
-            return Ok(Self { handle, data, size });
         }
         Err(last)
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) unsafe fn request_named(pci: *mut c_void, name: &'static [u8]) -> Result<Self, i32> {
+        if name.last() != Some(&0) {
+            return Err(-22);
+        }
+        let (mut data, mut size, mut handle) = (ptr::null(), 0, ptr::null_mut());
+        let err = nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
+        let handle = NonNull::new(handle).ok_or(if err != 0 { err } else { -5 })?;
+        if err != 0 || data.is_null() || size > isize::MAX as usize {
+            nv_rs_firmware_release(handle.as_ptr());
+            return Err(if err != 0 { err } else { -5 });
+        }
+        Ok(Self { handle, data: NonNull::new_unchecked(data.cast_mut()), size })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
     }
 }

@@ -31,6 +31,7 @@
 #endif
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
+#include "gpu_bridge.h"
 #include "ioctl_policy.h"
 #include "pci_adapter.h"
 #include "rmapi_node.h"
@@ -69,7 +70,7 @@ extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
 extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *values, u32 count);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
-extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
+extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver, u32 level, bool runtime);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor, bool external_kernel_client);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
@@ -288,7 +289,7 @@ module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
 static unsigned int gsp_abi = 620;
 module_param(gsp_abi, uint, 0444);
 MODULE_PARM_DESC(gsp_abi,
-                 "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06/620.73.04 MCTP+NVDM default, 580=580.178.04); independent of driver_version");
+                 "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06/620.73.04 MCTP+NVDM default, 580=580.178.04; 615=GA102 DMA staging with bringup=1 runtime_engines=0); independent of driver_version");
 
 static char *driver_version = "580.178.04";
 module_param(driver_version, charp, 0444);
@@ -2017,8 +2018,8 @@ int nv_rs_rmapi_node_init(void)
     void *state;
     int result;
     /* Validate before publishing RM state or registering the PCI driver. */
-    if (!nv_rs_rmapi_set_gsp_abi(gsp_abi)) {
-        pr_err("nvidia_rs: unsupported runtime gsp_abi=%u (available: 580, 620)\n",
+    if (!nv_rs_rmapi_set_gsp_abi(gsp_abi, nv_rs_bringup_level(), nv_rs_runtime_engines())) {
+        pr_err("nvidia_rs: unsupported gsp_abi=%u configuration (runtime: 580 or 620; GA102 staging: 615 with bringup=1 runtime_engines=0)\n",
                gsp_abi);
         return -EINVAL;
     }

@@ -2030,14 +2030,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
     DRIVER_VERSION_Z_LEN = out_len;
 }
 
-/// Sets the GSP-RM wire protocol ABI version (`620` = 620.70.06 MCTP+NVDM default,
-/// `580` = 580.178.04 legacy).
-///
-/// Returns `false` when `gsp_abi_ver` is neither `580` nor `620`; the active ABI is
-/// then left unchanged, so an out-of-range `gsp_abi` module parameter keeps the
-/// default framing instead of silently selecting the 620 wire protocol.
+/// Configure the wire ABI or the GA102 firmware-staging diagnostic before PCI registration.
 #[no_mangle]
-pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
+pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32, _level: u32, _runtime: bool) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        use crate::ga10x_gsp::stage_615;
+        let staging = stage_615::select(gsp_abi_ver, _level, _runtime);
+        if gsp_abi_ver == 615 {
+            return staging;
+        }
+    }
     let Some(_abi) = nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) else {
         return false;
     };

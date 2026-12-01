@@ -10,6 +10,8 @@
 //!
 //! The parsing and layouts are in `nv_rs_core::gpu::ga10x_gsp`; this file holds the register sequences and the
 //! memory. Every caller after boot holds the RM API node's lock (rmapi_node.c), which serializes the RPCs.
+pub(crate) mod stage_615;
+
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
@@ -257,7 +259,7 @@ impl Drop for Bytes {
 
 /// One coherent system-memory buffer of a [`LinuxDma`] context; `live` false = none (valid all-zero).
 #[derive(Clone, Copy)]
-pub(crate) struct DmaBuf {
+pub struct DmaBuf {
     pub backing: Backing,
     pub mapping: DeviceMapping,
     pub live: bool,
@@ -296,7 +298,7 @@ impl DmaBuf {
         }
     }
 
-    pub fn write(&self, dma: &mut LinuxDma, off: u64, src: &[u8]) -> Result<(), i32> {
+    pub fn write(&self, dma: &LinuxDma, off: u64, src: &[u8]) -> Result<(), i32> {
         unsafe { dma.write_backing(&self.backing, off, src) }.map_err(|e| e.0)
     }
 

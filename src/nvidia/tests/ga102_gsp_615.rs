@@ -167,3 +167,378 @@ fn stage_installed_firmware() {
     println!("GA102 615.71.09: {} firmware bytes, {} external microcode bytes, {} signature bytes, {} bootloader bytes, {} stock RMARGS bytes and a 32-byte MSGQ v2 header",
              fw.image.len(), ucodes.len(), image.signature.len(), image.bootloader.len(), RMARGS_BYTES);
 }
+
+use nv_rs_core::gpu::ga10x_gsp::{
+    dma_615::{BootBuffers, CoherentDma},
+    msgq_615::{CommandQueue, QueueRegisters},
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    io::Write,
+    process::{Command, Stdio},
+};
+
+#[derive(Default)]
+struct TestDma {
+    // A gap between allocations forces the DMA writer to honor every page table entry.
+    memory: BTreeMap<u64, RefCell<Vec<u8>>>,
+    next: u64,
+    operations: Cell<usize>,
+    fail_at: usize,
+}
+
+impl TestDma {
+    fn operation(&self) -> Result<(), i32> {
+        let n = self.operations.get() + 1;
+        self.operations.set(n);
+        if n == self.fail_at {
+            Err(-12)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn address_bytes(&self, addr: u64, bytes: usize) -> Vec<u8> {
+        let (base, buf) = self.memory.range(..=addr).next_back().unwrap();
+        let offset = (addr - base) as usize;
+        buf.borrow()[offset..offset + bytes].to_vec()
+    }
+
+    fn pte(&self, table: u64, entry: usize) -> u64 {
+        u64::from_le_bytes(
+            self.address_bytes(table + 8 * entry as u64, 8)
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    fn check_image(&self, root: u64, payload: &[u8]) {
+        for (i, chunk) in payload.chunks(PAGE).enumerate() {
+            let middle = self.pte(root, i >> 18);
+            let bottom = self.pte(middle, (i >> 9) & 511);
+            let data = self.address_bytes(self.pte(bottom, i & 511), PAGE);
+            assert_eq!(&data[..chunk.len()], chunk);
+            assert!(data[chunk.len()..].iter().all(|b| *b == 0));
+        }
+    }
+}
+
+impl CoherentDma for TestDma {
+    type Buffer = u64;
+    fn allocate(&mut self, slot: &mut u64, bytes: u64) -> Result<u64, i32> {
+        self.operation()?;
+        assert_eq!(*slot, 0);
+        self.next += 2 * RUN as u64;
+        *slot = self.next;
+        // For failure injection the allocation ledger alone is sufficient.
+        let len = if self.fail_at == 0 {
+            bytes.next_multiple_of(PAGE as u64) as usize
+        } else {
+            0
+        };
+        self.memory.insert(*slot, RefCell::new(vec![0; len]));
+        Ok(*slot)
+    }
+    fn write(&self, slot: &u64, off: u64, data: &[u8]) -> Result<(), i32> {
+        self.operation()?;
+        let mut buf = self.memory[slot].borrow_mut();
+        if !buf.is_empty() {
+            buf[off as usize..off as usize + data.len()].copy_from_slice(data);
+        }
+        Ok(())
+    }
+    fn read(&mut self, slot: &u64, off: u64, bytes: &mut [u8]) -> Result<(), i32> {
+        self.operation()?;
+        bytes
+            .copy_from_slice(&self.memory[slot].borrow()[off as usize..off as usize + bytes.len()]);
+        Ok(())
+    }
+    fn fence(&self, slot: &u64) -> Result<(), i32> {
+        assert!(self.memory.contains_key(slot));
+        self.operation()
+    }
+    fn release(&mut self, slot: &mut u64) {
+        if *slot != 0 {
+            assert!(self.memory.remove(slot).is_some());
+            *slot = 0;
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the stock firmware; use make check-gsp-615"]
+fn stage_first_open_dma() {
+    let dir = PathBuf::from(env::var_os("NV_RS_GSP_615_FIRMWARE_DIR").unwrap());
+    let elf = fs::read(dir.join("gsp_ga10x.bin")).unwrap();
+    let ucodes = fs::read(dir.join("ucodes_ga10x.bin")).unwrap();
+    let fw = Firmware::parse(&elf, &ucodes).unwrap();
+    let mut dma = TestDma::default();
+    let mut b = BootBuffers::default();
+    let mut queue = vec![0xa5; 129 * PAGE];
+    let mut scratch = [0xa5; PAGE + RMARGS_BYTES];
+    let addr = b
+        .prepare(&mut dma, &fw, 3, &mut queue, &mut scratch)
+        .unwrap();
+    assert_eq!(
+        b.prepare(&mut dma, &fw, 3, &mut queue, &mut scratch),
+        Err(-16)
+    );
+    dma.check_image(addr.image_radix3, fw.image);
+    dma.check_image(addr.ucodes_radix3, fw.ucodes);
+    assert_eq!(
+        dma.address_bytes(addr.loader, fw.bootloader.image.len()),
+        fw.bootloader.image
+    );
+    assert_eq!(
+        dma.address_bytes(addr.signature, fw.signature.len()),
+        fw.signature
+    );
+    assert_eq!(dma.address_bytes(addr.queue, queue.len()), queue);
+    let oracle = fs::read(env::var_os("NV_RS_GSP_615_ORACLE").unwrap()).unwrap();
+    let mut args = oracle[..RMARGS_BYTES].to_vec();
+    args[24..32].copy_from_slice(&addr.queue.to_le_bytes());
+    args[152..160].copy_from_slice(&addr.ucodes_radix3.to_le_bytes());
+    assert_eq!(dma.address_bytes(addr.rmargs, args.len()), args);
+    let allocations = dma.memory.len();
+    let ops = dma.operations.get();
+    // Simulated peer. Use the real mapped queue code to cross the last slot in
+    // both directions. Only the device writes the status header and status head.
+    let mut regs = Registers::default();
+    let mut tx = CommandQueue::create(&mut b.queues(&mut dma, &mut regs).unwrap()).unwrap();
+    assert!(b
+        .queues(&mut dma, &mut regs)
+        .unwrap()
+        .link_status(&mut tx)
+        .is_err());
+    let msg_base = PAGE + 0x40000;
+    dma.write(&addr.queue, msg_base as u64, &queue[PAGE..PAGE + 32])
+        .unwrap();
+    let mut rx = b
+        .queues(&mut dma, &mut regs)
+        .unwrap()
+        .link_status(&mut tx)
+        .unwrap();
+    for _ in 0..62 {
+        b.queues(&mut dma, &mut regs)
+            .unwrap()
+            .try_send(&mut tx, &queue[..PAGE])
+            .unwrap();
+    }
+    regs.cmd_tail = 62;
+    let mut element = vec![0xee; PAGE * 2];
+    element[..PAGE].fill(0x17);
+    // The first call stages page 0 and fails copying page 1. Retry must still
+    // target slot 62 and slot 0, and publish both with one write of head=64.
+    tx.free_slots(&mut regs).unwrap();
+    dma.fail_at = dma.operations.get() + 2;
+    assert_eq!(
+        b.queues(&mut dma, &mut regs)
+            .unwrap()
+            .try_send(&mut tx, &element),
+        Err(-12)
+    );
+    assert_eq!(regs.cmd_head, 62);
+    dma.fail_at = 0;
+    b.queues(&mut dma, &mut regs)
+        .unwrap()
+        .try_send(&mut tx, &element)
+        .unwrap();
+    assert_eq!(regs.cmd_head, 64);
+    let last_slot = PAGE * 63;
+    assert_eq!(
+        dma.address_bytes(addr.queue + (PAGE + last_slot) as u64, PAGE),
+        &element[..PAGE]
+    );
+    assert_eq!(
+        dma.address_bytes(addr.queue + (2 * PAGE) as u64, PAGE),
+        &element[PAGE..]
+    );
+    regs.msg_head = 62;
+    rx.consume(&mut b.queues(&mut dma, &mut regs).unwrap(), 62)
+        .unwrap();
+    dma.write(&addr.queue, (msg_base + last_slot) as u64, &element[..PAGE])
+        .unwrap();
+    dma.write(&addr.queue, (msg_base + PAGE) as u64, &element[PAGE..])
+        .unwrap();
+    regs.msg_head = 64;
+    let mut read = vec![0; PAGE * 2];
+    let mut mapped = b.queues(&mut dma, &mut regs).unwrap();
+    for (n, page) in read.chunks_mut(PAGE).enumerate() {
+        mapped.peek_status(&mut rx, n as u32, page).unwrap();
+    }
+    rx.consume(&mut mapped, 2).unwrap();
+    assert_eq!(
+        b.queues(&mut dma, &mut regs).unwrap().counters().unwrap(),
+        [64, 62, 64, 64]
+    );
+    assert_eq!(regs.msg_tail, 64);
+    assert_eq!(read, element);
+    b.release(&mut dma);
+    assert!(dma.memory.is_empty());
+    for failure in 1..=ops {
+        dma.fail_at = failure;
+        dma.operations.set(0);
+        assert_eq!(
+            b.prepare(&mut dma, &fw, 3, &mut queue, &mut scratch),
+            Err(-12),
+            "operation {failure}"
+        );
+        assert!(
+            dma.memory.is_empty(),
+            "leaked allocation at operation {failure}"
+        );
+    }
+    println!("GA102 first-open DMA: {allocations} allocations, both firmware page tables walked, all {ops} allocation/write/fence failure positions unwound");
+}
+
+#[derive(Default)]
+struct Registers {
+    cmd_head: u32,
+    cmd_tail: u32,
+    msg_head: u32,
+    msg_tail: u32,
+    fences: usize,
+}
+impl QueueRegisters for Registers {
+    fn read_acquire(&mut self, register: u32) -> Result<u32, i32> {
+        match register {
+            0x110c00 => Ok(self.cmd_head),
+            0x110c84 => Ok(self.msg_tail),
+            0x110c04 => Ok(self.cmd_tail),
+            0x110c80 => Ok(self.msg_head),
+            _ => panic!("read {register:x}"),
+        }
+    }
+    fn write_release(&mut self, register: u32, counter: u32) -> Result<(), i32> {
+        match register {
+            0x110c00 => self.cmd_head = counter,
+            0x110c84 => self.msg_tail = counter,
+            _ => panic!("write {register:x}"),
+        }
+        Ok(())
+    }
+    fn full_fence(&mut self) -> Result<(), i32> {
+        self.fences += 1;
+        Ok(())
+    }
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for Registers {
+    fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+        self.read_acquire(reg)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)
+    }
+    fn write32(&mut self, reg: u32, val: u32) -> Result<(), NvStatus> {
+        self.write_release(reg, val)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)
+    }
+}
+
+#[test]
+#[ignore = "requires the tagged C queue library; use make check-gsp-615"]
+fn compare_register_queue_with_stock() {
+    let mut regs = Registers::default();
+    let mut tx = CommandQueue::create(&mut regs).unwrap();
+    assert_eq!(regs.fences, 1);
+    let mut rx = None;
+    let oracle = fs::read(env::var_os("NV_RS_GSP_615_ORACLE").unwrap()).unwrap();
+    let mut header = oracle[RMARGS_BYTES..RMARGS_BYTES + 32].to_vec();
+    let mut requests = String::new();
+    let mut results = String::new();
+    // Link retry, exact ring full, split packet wrapping, impossible peer counter,
+    // register reset with a cached full queue, then several laps in each direction.
+    let mut actions = vec![
+        ('L', 0),
+        ('L', 2),
+        ('L', 2),
+        ('W', 62),
+        ('W', 63),
+        ('S', 64),
+        ('S', 63),
+        ('F', 0),
+        ('T', 61),
+        ('F', 0),
+        ('W', 1),
+        ('S', 61),
+        ('T', 10000),
+        ('F', 0),
+        ('T', 0),
+        ('F', 0),
+        ('H', 63),
+        ('A', 0),
+        ('R', 62),
+        ('C', 64),
+        ('C', 62),
+        ('H', 125),
+        ('A', 0),
+        ('R', 1),
+        ('H', 600),
+        ('A', 0),
+        ('H', 0),
+        ('A', 0),
+        ('R', 0),
+    ];
+    let (mut head, mut tail) = (124u32, 62u32);
+    for n in 1..=90u32 {
+        let pages = n % 16 + 1;
+        actions.extend([('T', head), ('F', 0), ('W', pages - 1), ('S', pages)]);
+        head += pages;
+        tail += pages;
+        actions.extend([('H', tail), ('A', 0), ('R', pages - 1), ('C', pages)]);
+    }
+    for (op, n) in actions {
+        let value: i64 = match op {
+            'L' => {
+                header[..2].copy_from_slice(&(n as u16).to_le_bytes());
+                match tx.link_status(&mut regs, &header) {
+                    Ok(queue) => {
+                        rx = Some(queue);
+                        1
+                    }
+                    Err(_) => 0,
+                }
+            }
+            'T' => {
+                regs.cmd_tail = n;
+                0
+            }
+            'H' => {
+                regs.msg_head = n;
+                0
+            }
+            'F' => tx.free_slots(&mut regs).unwrap() as i64,
+            'A' => rx.as_mut().unwrap().available(&mut regs).unwrap() as i64,
+            'W' => tx.slot(&mut regs, n).unwrap().map_or(-1, |x| x as i64),
+            'R' => rx
+                .as_mut()
+                .unwrap()
+                .slot(&mut regs, n)
+                .unwrap()
+                .map_or(-1, |x| x as i64),
+            'S' => tx.submit(&mut regs, n).is_ok() as i64,
+            'C' => rx.as_mut().unwrap().consume(&mut regs, n).is_ok() as i64,
+            _ => unreachable!(),
+        };
+        requests.push_str(&format!("{op} {n}\n"));
+        results.push_str(&format!("{value} {} {}\n", regs.cmd_head, regs.msg_tail));
+    }
+    let mut reference = Command::new(env::var_os("NV_RS_GSP_615_MSGQ").unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    reference
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(requests.as_bytes())
+        .unwrap();
+    let output = reference.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), results);
+    println!(
+        "MSGQ v2: {} operations matched NVIDIA msgq.c",
+        results.lines().count()
+    );
+}
