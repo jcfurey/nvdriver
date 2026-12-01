@@ -164,7 +164,9 @@ impl ColdBoot<'_> {
         zero(self.queue_memory);
         let (table, command) = self.queue_memory.split_at_mut(queues.cmdq as usize);
         for (page, pte) in table
-            .chunks_exact_mut(8)
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
             .take(queues.ptes as usize)
             .enumerate()
         {

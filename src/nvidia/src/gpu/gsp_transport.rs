@@ -8,8 +8,9 @@
 use crate::gpu::chip_arch::{ArchFamily, BootId, ChipProfile};
 use crate::gpu::gsp_boot::{
     bootstrap_riscv_os_early, calculate_wpr_heap_size, checked_page_run_bytes, init_wpr_meta_gb10b,
-    init_wpr_meta_gh100, init_wpr_meta_tu102, Gh100WprInputs, GspBootstrapClass, GspFirmwareChipFamily,
-    GspFwWprMeta, GspRadix3Layout, GspRiscvBootstrapArgs, PageRun, Tu102WprInputs,
+    init_wpr_meta_gh100, init_wpr_meta_tu102, Gh100WprInputs, GspBootstrapClass,
+    GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, GspRiscvBootstrapArgs, PageRun,
+    Tu102WprInputs,
 };
 use crate::gpu::gsp_image::{accepted_fw_versions, GspFirmware};
 use crate::gpu::gsp_rpc::{
@@ -671,9 +672,16 @@ pub(crate) fn write_boot_signature(
     sink: &mut impl GspPayloadSink,
 ) -> Result<(), NvStatus> {
     sink.write(GspPayloadBuffer::Signature, 0, signature)?;
-    let pad = signature.len().next_multiple_of(GSP_SIGNATURE_DMA_ALIGN as usize) - signature.len();
+    let pad = signature
+        .len()
+        .next_multiple_of(GSP_SIGNATURE_DMA_ALIGN as usize)
+        - signature.len();
     if pad != 0 {
-        sink.write(GspPayloadBuffer::Signature, signature.len() as u64, &[0; 256][..pad])?;
+        sink.write(
+            GspPayloadBuffer::Signature,
+            signature.len() as u64,
+            &[0; 256][..pad],
+        )?;
     }
     Ok(())
 }

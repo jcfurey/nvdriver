@@ -12,7 +12,9 @@ cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
 if [ -n "${NV_RS_VMLINUZ:-}" ]; then cat "$NV_RS_VMLINUZ" > "$OUT/vmlinuz"
 elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then cat "/usr/lib/modules/$(uname -r)/vmlinuz" > "$OUT/vmlinuz"
 else sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"; fi
-if [ ! -e "$FS/dev/console" ]; then sudo -n mknod "$FS/dev/console" c 5 1; fi
+if [ -z "${GEN_INIT_CPIO:-}" ] && [ ! -e "$FS/dev/console" ]; then
+    sudo -n mknod "$FS/dev/console" c 5 1
+fi
 cat > "$FS/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
@@ -42,12 +44,19 @@ chmod +x "$FS/init"
 # Check each writer before publishing the archive. A POSIX pipeline only
 # returns the last command's status, so gzip can hide a failed archive build.
 stage=$(mktemp -d "$OUT/.initramfs.XXXXXXXX")
-trap 'rm -f "$stage/files" "$stage/archive" "$stage/archive.gz"; rmdir "$stage"' 0
+trap 'rm -f "$stage/files" "$stage/archive" "$stage/archive.gz" "$stage/console.list" "$stage/console.cpio"; rmdir "$stage"' 0
 trap 'exit 1' HUP INT TERM
 (
     cd "$FS"
     find . -print0 > "$stage/files"
     cpio --null -o -H newc < "$stage/files" > "$stage/archive"
 )
+# Linux accepts concatenated newc archives. The kernel's generator can describe
+# the console in the archive without creating a privileged node on the host.
+if [ -n "${GEN_INIT_CPIO:-}" ] && [ ! -e "$FS/dev/console" ]; then
+    echo 'nod /dev/console 0600 0 0 c 5 1' > "$stage/console.list"
+    "$GEN_INIT_CPIO" "$stage/console.list" > "$stage/console.cpio"
+    cat "$stage/console.cpio" >> "$stage/archive"
+fi
 gzip -n -1 < "$stage/archive" > "$stage/archive.gz"
 mv "$stage/archive.gz" "$OUT/initramfs.cpio.gz"

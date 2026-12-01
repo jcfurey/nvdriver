@@ -176,7 +176,7 @@ pub fn reply_pages(first: &[u8], sequence: u64) -> Result<(usize, GmcApiHeader)>
     }
     let size = reply.size as usize;
     if size > MAX_STATIC_INFO
-        || (reply.param == 0 && (size == 0 || size % 8 != 0))
+        || (reply.param == 0 && (size == 0 || !size.is_multiple_of(8)))
         || rd32(first, 4)? as usize != PAYLOAD + size
         || rd32(first, 16)? as usize != rpc::GMCAPI_HEADER_BYTES + size
     {

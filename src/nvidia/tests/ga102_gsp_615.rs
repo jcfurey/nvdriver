@@ -136,13 +136,13 @@ fn stage_installed_firmware() {
     let oracle = fs::read(env::var_os("NV_RS_GSP_615_ORACLE").unwrap()).unwrap();
     let header_end = RMARGS_BYTES + 32;
     let (loader_fields, loader_image) = oracle[header_end..].split_at(16);
-    for (expected, field) in loader_fields.chunks_exact(4).zip([
+    for (expected, field) in loader_fields.as_chunks::<4>().0.iter().zip([
         fw.bootloader.version,
         fw.bootloader.code_offset,
         fw.bootloader.data_offset,
         fw.bootloader.manifest_offset,
     ]) {
-        assert_eq!(u32::from_le_bytes(expected.try_into().unwrap()), field);
+        assert_eq!(u32::from_le_bytes(*expected), field);
     }
     assert_eq!(image.bootloader.as_slice(), loader_image);
     assert_eq!(args[..RMARGS_BYTES], oracle[..RMARGS_BYTES]);
@@ -150,13 +150,18 @@ fn stage_installed_firmware() {
         queue_memory[PAGE..PAGE + 32],
         oracle[RMARGS_BYTES..header_end]
     );
-    for (i, entry) in queue_memory[..129 * 8].chunks_exact(8).enumerate() {
+    for (i, entry) in queue_memory[..129 * 8]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let expected = if i == 0 {
             queue_pages[0].dma
         } else {
             queue_pages[1].dma + ((i - 1) * PAGE) as u64
         };
-        assert_eq!(u64::from_le_bytes(entry.try_into().unwrap()), expected);
+        assert_eq!(u64::from_le_bytes(*entry), expected);
     }
     assert!(queue_memory[129 * 8..PAGE].iter().all(|&b| b == 0));
     assert!(queue_memory[PAGE + 32..].iter().all(|&b| b == 0));

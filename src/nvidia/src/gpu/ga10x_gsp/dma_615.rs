@@ -323,7 +323,7 @@ impl<D: CoherentDma, R: RegisterIo> MappedQueues<'_, D, R> {
         if tx.slot(self, pages - 1)?.is_none() {
             return Err(-11);
         }
-        for (n, page) in element.chunks_exact(GSP_PAGE as usize).enumerate() {
+        for (n, page) in element.chunks(GSP_PAGE as usize).enumerate() {
             let offset = tx.slot(self, n as u32)?.ok_or(-11)?;
             self.dma.write(self.queue, offset, page)?;
         }

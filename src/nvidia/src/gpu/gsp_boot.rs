@@ -269,7 +269,11 @@ pub(crate) fn init_wpr_meta_tu102_with_limit(
     m.non_wpr_heap_size = non_wpr_sz;
 
     let heap = if let Some(limit) = prescrubbed_top {
-        let posterior = inp.fb_size.checked_sub(m.gsp_fw_offset)?.checked_add(0xf_ffff)? & !0xf_ffff;
+        let posterior = inp
+            .fb_size
+            .checked_sub(m.gsp_fw_offset)?
+            .checked_add(0xf_ffff)?
+            & !0xf_ffff;
         let available = limit
             .checked_sub(posterior)?
             .checked_sub(non_wpr_sz)?

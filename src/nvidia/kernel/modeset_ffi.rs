@@ -215,7 +215,14 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
         _ => return -22,
     };
     let _guard = LockGuard::acquire();
-    match irqs_mut().register(ev, gpu_id, head_or_dpy_mask, rg_line_num, callback_fn, user_data) {
+    match irqs_mut().register(
+        ev,
+        gpu_id,
+        head_or_dpy_mask,
+        rg_line_num,
+        callback_fn,
+        user_data,
+    ) {
         Ok(slot) => slot as i32,
         Err(_) => -22,
     }
