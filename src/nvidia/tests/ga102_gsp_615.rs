@@ -620,7 +620,6 @@ fn compare_boot_handoff_with_stock() {
     let ucodes = fs::read(dir.join("ucodes_ga10x.bin")).unwrap();
     let fw = Firmware::parse(&image, &ucodes).unwrap();
     let oracle = fs::read(env::var_os("NV_RS_GSP_615_HANDOFF").unwrap()).unwrap();
-    let layout = fb_layout(24 * 1024, 0).unwrap();
     let dma = BootAddresses {
         image_radix3: 0x1100000000,
         loader: 0x1200000000,
@@ -630,14 +629,15 @@ fn compare_boot_handoff_with_stock() {
         ucodes_radix3: 0x1600000000,
     };
     let mut page = [0xa5; PAGE];
-    for (i, reserved) in [0, 140 << 20].into_iter().enumerate() {
-        let lo = if reserved == 0 {
-            0xfffffff0
-        } else {
-            (((layout.fb_size - reserved) >> 12) << 4) as u32
-        };
-        let hi = if reserved == 0 { 0 } else { lo };
-        let frts = boot_615::write_wpr(&mut page, &layout, lo, hi, &fw, &dma).unwrap();
+    // Default 1 MiB VGA workspace, then the RTX 3090's observed 128 KiB workspace.
+    // Its raw MMU lock words were 0x00100000 / 0x05cffff0.
+    for (i, (vga_reg, expected_base)) in [(0, 0x5_fff0_0000), (8, 0x5_fffe_0000)]
+        .into_iter()
+        .enumerate()
+    {
+        let layout = fb_layout(24 * 1024, vga_reg).unwrap();
+        assert_eq!(layout.vga_addr, expected_base);
+        let frts = boot_615::write_wpr(&mut page, &layout, &fw, &dma).unwrap();
         let reference = &oracle[i * 256..(i + 1) * 256];
         assert_eq!(&page[..256], reference);
         assert_eq!(
@@ -645,7 +645,6 @@ fn compare_boot_handoff_with_stock() {
             u64::from_le_bytes(reference[0x98..0xa0].try_into().unwrap())
         );
     }
-    assert!(boot_615::write_wpr(&mut page, &layout, 0, 0, &fw, &dma).is_err());
     let logs = core::array::from_fn(|i| 0x1800000000 + (i as u64) * 65536);
     boot_615::write_libos(&mut page, &logs, 0x1800070000).unwrap();
     assert_eq!(&page[..], &oracle[512..512 + PAGE]);

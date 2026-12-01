@@ -34,18 +34,17 @@ pub fn write_libos(page: &mut [u8], logs: &[u64; LOGS.len()], rmargs: u64) -> Re
 pub fn write_wpr(
     page: &mut [u8],
     layout: &FbLayout,
-    lock_lo: u32,
-    lock_hi: u32,
     fw: &Firmware<'_>,
     dma: &BootAddresses,
 ) -> Result<u64> {
     let mib = 1 << 20;
-    let cap = (lock_hi >> 4 >= lock_lo >> 4).then_some(u64::from(lock_lo >> 4) << 12);
     let meta = init_wpr_meta_tu102_with_limit(
         &Tu102WprInputs {
             fb_size: layout.fb_size,
             vga_workspace_offset: Some(layout.vga_addr),
-            fb_cap_offset: cap,
+            // In R615 memmgrReadMmuLock_HAL reports no lock on GA102.
+            // Only GA100 selects the implementation that reads the lock registers.
+            fb_cap_offset: None,
             top_reserved_size: 0,
             frts_size: mib,
             sysmem_addr_of_radix3_elf: dma.image_radix3,

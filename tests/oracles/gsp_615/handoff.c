@@ -23,15 +23,16 @@
 
 #define MIB (1ULL << 20)
 
-static int wpr(NvU64 reserved)
+static int wpr(NvU64 vgaWorkspaceSize)
 {
     GspFwWprMetaV1 m = {0};
     m.magic = GSP_FW_WPR_META_MAGIC;
     m.revision = GSP_FW_WPR_META_REVISION;
     m.fbSize = 24ULL << 30;
-    m.vgaWorkspaceSize = MIB;
+    m.vgaWorkspaceSize = vgaWorkspaceSize;
     m.vgaWorkspaceOffset = m.fbSize - m.vgaWorkspaceSize;
-    m.gspFwWprEnd = NV_ALIGN_DOWN64(m.fbSize - reserved, 0x20000);
+    // R615 g_mem_mgr_nvoc.c selects the no-lock HAL on GA102.
+    m.gspFwWprEnd = NV_ALIGN_DOWN64(m.vgaWorkspaceOffset, 0x20000);
     m.frtsSize = MIB;
     m.frtsOffset = m.gspFwWprEnd - m.frtsSize;
     m.sizeOfBootloader = 24576;
@@ -93,6 +94,6 @@ int main(void)
     NvU32 payload = sizeof(cmd) + cmd.size;
     NvU32 transport[] = {0x4d435450, 24 + payload, mctpCreateTransportHeader(1, 1, 0, 0, 0),
                          mctpCreateNvdmHeader(NVDM_TYPE_GMCAPI), payload, 0};
-    return !(wpr(MIB) && wpr(140*MIB) && libos() && fwrite(transport, sizeof(transport), 1, stdout) &&
+    return !(wpr(MIB) && wpr(0x20000) && libos() && fwrite(transport, sizeof(transport), 1, stdout) &&
              fwrite(&cmd, sizeof(cmd), 1, stdout) && fwrite(words, cmd.size, 1, stdout));
 }

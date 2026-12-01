@@ -981,6 +981,17 @@ mod tests {
         assert_eq!(m.gsp_fw_rsvd_start, m.gsp_fw_wpr_start - 0x20_0000);
         assert_eq!(m.flags, GSP_FW_WPR_META_FLAG_BOOST_CLOCKS);
         assert!(!m.is_verified());
+
+        // A chip that reports a cap must still fit below it and in pre-scrubbed FB.
+        let mib = 1 << 20;
+        let capped = Tu102WprInputs {
+            fb_cap_offset: Some(fb - 140 * mib),
+            ..inp
+        };
+        let m = init_wpr_meta_tu102_with_limit(&capped, Some(256 * mib)).unwrap();
+        assert_eq!(m.gsp_fw_wpr_end, fb - 140 * mib);
+        assert_eq!(m.gsp_fw_heap_size, 73 * mib);
+        assert!(init_wpr_meta_tu102_with_limit(&capped, Some(180 * mib)).is_none());
     }
 
     #[test]

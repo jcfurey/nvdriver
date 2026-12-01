@@ -132,39 +132,18 @@ fn master_enabled(g: &Ga10xGsp) -> Result<bool, i32> {
 #[inline(never)]
 fn boot_arguments(
     g: &mut Ga10xGsp,
-    regs: &mut LockedGpuRegisters,
     fw: &Firmware<'_>,
     dma: &BootAddresses,
     page: &mut [u8],
 ) -> Result<(), i32> {
     let pci = g.pci;
-    let mut read_lock = |offset: u32| {
-        read_register(regs, offset).inspect_err(failed(
-            pci,
-            b"615 MMU lock read failed (errno, offset)\0",
-            offset.into(),
-        ))
-    };
-    let permissions = read_lock(0x1f_a7c8)?;
-    if permissions & 1 == 0 {
+    g.layout.frts_addr = boot_615::write_wpr(page, &g.layout, fw, dma).map_err(|err| {
         g.error(
-            b"615 MMU lock read disabled (permission mask)\0",
-            permissions.into(),
-            0,
-            0,
-            0,
-        );
-        return Err(-13);
-    }
-    let lo = read_lock(0x1f_a82c)?;
-    let hi = read_lock(0x1f_a830)?;
-    g.layout.frts_addr = boot_615::write_wpr(page, &g.layout, lo, hi, fw, dma).map_err(|err| {
-        g.error(
-            b"615 WPR metadata rejected (FB bytes, VGA offset, MMU lock low/high raw)\0",
+            b"615 WPR metadata rejected (FB bytes, VGA offset, GSP image bytes, bootloader bytes)\0",
             g.layout.fb_size,
             g.layout.vga_addr,
-            lo.into(),
-            hi.into(),
+            fw.image.len() as u64,
+            fw.bootloader.image.len() as u64,
         );
         fw_errno(err)
     })?;
@@ -307,7 +286,7 @@ fn cold_boot(
     let result = (|| {
         let addresses = buffers.prepare(&mut g.dma, fw, instance, queue, page)?;
         g.init()?;
-        boot_arguments(g, regs, fw, &addresses, &mut page[..GSP_PAGE as usize])?;
+        boot_arguments(g, fw, &addresses, &mut page[..GSP_PAGE as usize])?;
         let mut facts = g.pci_system_info().inspect_err(failed(
             pci,
             b"615 PCI system info failed (errno)\0",
