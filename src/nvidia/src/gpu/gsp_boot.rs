@@ -810,6 +810,17 @@ impl PageRun {
     }
 }
 
+/// Number of addressable bytes in a DMA page list, or None for a malformed run.
+pub(crate) fn checked_page_run_bytes(runs: &[PageRun]) -> Option<u64> {
+    runs.iter().try_fold(0u64, |total, run| {
+        if (run.dma | run.bytes) & 0xfff != 0 {
+            return None;
+        }
+        run.dma.checked_add(run.bytes)?;
+        total.checked_add(run.bytes)
+    })
+}
+
 /// Total bytes covered by `runs`.
 pub fn page_run_bytes(runs: &[PageRun]) -> u64 {
     runs.iter()

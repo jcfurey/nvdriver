@@ -7,8 +7,8 @@
 
 use crate::gpu::chip_arch::{ArchFamily, BootId, ChipProfile};
 use crate::gpu::gsp_boot::{
-    bootstrap_riscv_os_early, calculate_wpr_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100,
-    init_wpr_meta_tu102, page_run_bytes, Gh100WprInputs, GspBootstrapClass, GspFirmwareChipFamily,
+    bootstrap_riscv_os_early, calculate_wpr_heap_size, checked_page_run_bytes, init_wpr_meta_gb10b,
+    init_wpr_meta_gh100, init_wpr_meta_tu102, Gh100WprInputs, GspBootstrapClass, GspFirmwareChipFamily,
     GspFwWprMeta, GspRadix3Layout, GspRiscvBootstrapArgs, PageRun, Tu102WprInputs,
 };
 use crate::gpu::gsp_image::{accepted_fw_versions, GspFirmware};
@@ -614,6 +614,70 @@ pub trait GspPayloadSink {
     ) -> Result<(), NvStatus>;
 }
 
+/// Write one stock `kgspCreateRadix3` payload. R615 calls this once for the
+/// firmware image and once for the complete external microcode file, with
+/// separately allocated directory pages and data runs for each.
+pub fn write_radix3_payload(
+    payload: &[u8],
+    radix3_pt_dma: u64,
+    radix3_data_runs: &[PageRun],
+    scratch: &mut [u8],
+    sink: &mut impl GspPayloadSink,
+) -> Result<(), NvStatus> {
+    if scratch.len() < 0x1000 || radix3_pt_dma & 0xfff != 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let available = checked_page_run_bytes(radix3_data_runs).ok_or(NvStatus::INVALID_ARGUMENT)?;
+    let layout = GspRadix3Layout::compute(payload.len() as u64).ok_or(NvStatus(0x5b))?;
+    if available < layout.num_pages * 0x1000 {
+        return Err(NvStatus(0x5b));
+    }
+
+    for level in 0..3usize {
+        for page in 0..layout.level_pages(level) {
+            layout
+                .pte_page_paged(
+                    level,
+                    page,
+                    radix3_pt_dma,
+                    radix3_data_runs,
+                    &mut scratch[..0x1000],
+                )
+                .ok_or(NvStatus(0x5b))?;
+            sink.write(
+                GspPayloadBuffer::Radix3,
+                layout.level_offset(level) + page * 0x1000,
+                &scratch[..0x1000],
+            )?;
+        }
+    }
+
+    sink.write(GspPayloadBuffer::Radix3Data, 0, payload)?;
+    let tail = layout.num_pages * 0x1000 - payload.len() as u64;
+    if tail != 0 {
+        zero_words(&mut scratch[..0x1000]);
+        sink.write(
+            GspPayloadBuffer::Radix3Data,
+            payload.len() as u64,
+            &scratch[..tail as usize],
+        )?;
+    }
+    Ok(())
+}
+
+/// Booter DMA reads the chip signature from its own 256-byte-aligned buffer.
+pub(crate) fn write_boot_signature(
+    signature: &[u8],
+    sink: &mut impl GspPayloadSink,
+) -> Result<(), NvStatus> {
+    sink.write(GspPayloadBuffer::Signature, 0, signature)?;
+    let pad = signature.len().next_multiple_of(GSP_SIGNATURE_DMA_ALIGN as usize) - signature.len();
+    if pad != 0 {
+        sink.write(GspPayloadBuffer::Signature, signature.len() as u64, &[0; 256][..pad])?;
+    }
+    Ok(())
+}
+
 /// Writes the three boot payload buffers exactly as 580.178.04 does:
 ///
 /// - radix3: page tables from [`GspRadix3Layout::pte_page_paged`] into [`GspPayloadBuffer::Radix3`],
@@ -647,50 +711,10 @@ pub fn write_boot_payloads(
     let signature_src = fw
         .signature_for(&profile, confidential_compute)
         .ok_or(NvStatus(0x25))?;
-    let layout = GspRadix3Layout::compute(sizes.fwimage_bytes).ok_or(NvStatus(0x5b))?;
-    if page_run_bytes(radix3_data_runs) < layout.num_pages.saturating_mul(0x1000) {
-        return Err(NvStatus(0x5b));
-    }
-
-    for level in 0..3usize {
-        for page in 0..layout.level_pages(level) {
-            layout
-                .pte_page_paged(
-                    level,
-                    page,
-                    radix3_pt_dma,
-                    radix3_data_runs,
-                    &mut scratch[..0x1000],
-                )
-                .ok_or(NvStatus(0x5b))?;
-            sink.write(
-                GspPayloadBuffer::Radix3,
-                layout.level_offset(level) + page * 0x1000,
-                &scratch[..0x1000],
-            )?;
-        }
-    }
-
-    sink.write(GspPayloadBuffer::Radix3Data, 0, fwimage)?;
-    let tail = sizes.radix3_total_bytes - layout.data_offset() - sizes.fwimage_bytes;
+    write_radix3_payload(fwimage, radix3_pt_dma, radix3_data_runs, scratch, sink)?;
     zero_words(&mut scratch[..0x1000]);
-    if tail != 0 {
-        sink.write(
-            GspPayloadBuffer::Radix3Data,
-            sizes.fwimage_bytes,
-            &scratch[..tail as usize],
-        )?;
-    }
 
-    sink.write(GspPayloadBuffer::Signature, 0, signature_src)?;
-    let pad = sizes.signature_alloc_bytes - sizes.signature_bytes;
-    if pad != 0 {
-        sink.write(
-            GspPayloadBuffer::Signature,
-            sizes.signature_bytes,
-            &scratch[..pad as usize],
-        )?;
-    }
+    write_boot_signature(signature_src, sink)?;
 
     sink.write(
         GspPayloadBuffer::CrashReport,

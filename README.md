@@ -98,6 +98,22 @@ flag on GPU open and close. Its version handshake requires the core's
 `driver_version=615.71.09`. The build checks the exported symbols and their CRCs
 against stock UVM, modeset, and DRM modules.
 
+To check GA102 cold-boot preparation on a CPU, set `OPEN_GPU_ROOT` to a checkout
+of NVIDIA's `open-gpu-kernel-modules` tag `615.71.09` and run
+
+```sh
+make check-gsp-615 OPEN_GPU_ROOT=/path/to/open-gpu-kernel-modules
+```
+
+This target reads `gsp_ga10x.bin` and `ucodes_ga10x.bin` from
+`/lib/firmware/nvidia/615.71.09` (override with `GSP_615_FIRMWARE_DIR`). It
+checks the release files' SHA-256 digests, builds both firmware page tables in
+host memory, and checks the cold-boot arguments, MSGQ v2 command header and
+production bootloader against the stock source. It requires zlib development
+headers for the host C reference program. Live GA102 boot still uses the 580
+firmware path. An explicit unsupported `gsp_abi`
+now fails module initialization before PCI registration.
+
 The 615 UVM bridge returns `NV_ERR_NOT_SUPPORTED` for `RetainChannel` until the
 backend supplies the channel registers required for Ampere fault recovery.
 GA102 firmware boot, CUDA, and display operation on 615 remain under development.

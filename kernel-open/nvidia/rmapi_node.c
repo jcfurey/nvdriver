@@ -2016,6 +2016,12 @@ int nv_rs_rmapi_node_init(void)
 {
     void *state;
     int result;
+    /* Validate before publishing RM state or registering the PCI driver. */
+    if (!nv_rs_rmapi_set_gsp_abi(gsp_abi)) {
+        pr_err("nvidia_rs: unsupported runtime gsp_abi=%u (available: 580, 620)\n",
+               gsp_abi);
+        return -EINVAL;
+    }
     if (nv_rs_rmapi_state_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_rmapi_state_size() > 8 * 1024 * 1024)
         return -EINVAL;
@@ -2036,9 +2042,6 @@ int nv_rs_rmapi_node_init(void)
             pci_dev_put(bridge);
         }
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
-        if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
-            pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
-                    gsp_abi);
         if (driver_version && *driver_version)
             nv_rs_rmapi_set_driver_version(driver_version, strlen(driver_version));
     }

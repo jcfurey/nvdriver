@@ -2038,21 +2038,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
 /// default framing instead of silently selecting the 620 wire protocol.
 #[no_mangle]
 pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
+    let Some(_abi) = nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) else {
+        return false;
+    };
     #[cfg(not(nv_rs_edu_guest))]
-    {
-        match nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) {
-            Some(abi) => {
-                crate::gsp_bringup::set_gsp_abi(abi);
-                true
-            }
-            None => false,
-        }
-    }
-    #[cfg(nv_rs_edu_guest)]
-    {
-        let _ = gsp_abi_ver;
-        true
-    }
+    crate::gsp_bringup::set_gsp_abi(_abi);
+    true
 }
 
 /// A file of the device node `minor` was released; with the last one the GPU is detached

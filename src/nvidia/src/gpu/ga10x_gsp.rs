@@ -14,6 +14,8 @@
 //! `g_rpc-structures.h`, `nvfw/hs.h`). The sequence was checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090.
 
+pub mod firmware_615;
+
 use crate::gpu::gsp_boot::GspFwWprMeta;
 
 /// Why a firmware image, the VBIOS or a GSP-RM message was refused.

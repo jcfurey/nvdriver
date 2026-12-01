@@ -43,6 +43,22 @@ RMAPI_CAPTURES ?= $(RMAPI_CAPTURE_DIR)/cuda-compute-exact-allocation-ioctl-paylo
 # Run from repository root so rustup selects the pinned toolchain.
 test:
 	cd $(ROOT) && $(CARGO) test --workspace
+# Compare the CPU-side GA102 boot inputs with the R615 firmware and stock C ABI.
+GSP_615_FIRMWARE_DIR ?= /lib/firmware/nvidia/615.71.09
+GSP_615_HEADER_DIRS := src/nvidia/inc/kernel src/nvidia/inc/libraries src/common/sdk/nvidia/inc \
+                       src/common/inc src/nvidia/generated src/nvidia/arch/nvalloc/common/inc
+.PHONY: check-gsp-615
+check-gsp-615:
+	@test -f "$(OPEN_GPU_ROOT)/version.mk" && grep -Fqx 'NVIDIA_VERSION = 615.71.09' "$(OPEN_GPU_ROOT)/version.mk" || { echo 'Set OPEN_GPU_ROOT to the NVIDIA 615.71.09 source tree' >&2; exit 2; }
+	cd "$(GSP_615_FIRMWARE_DIR)" && sha256sum --check "$(ROOT)/tests/oracles/gsp_615/firmware.sha256"
+	@mkdir -p "$(ROOT)/target/gsp-615"
+	$(CC) -std=c11 -Wall -Werror $(foreach dir,$(GSP_615_HEADER_DIRS),-I"$(OPEN_GPU_ROOT)/$(dir)") \
+	    "$(ROOT)/tests/oracles/gsp_615/cold_boot.c" -lz -o "$(ROOT)/target/gsp-615/cold_boot"
+	"$(ROOT)/target/gsp-615/cold_boot" > "$(ROOT)/target/gsp-615/cold_boot.bin"
+	NV_RS_GSP_615_FIRMWARE_DIR="$$(cd "$(GSP_615_FIRMWARE_DIR)" && pwd -P)" \
+	    NV_RS_GSP_615_ORACLE="$(ROOT)/target/gsp-615/cold_boot.bin" \
+	    $(CARGO) test --offline -p nv-rs-core --test ga102_gsp_615 -- --ignored --nocapture
+
 .PHONY: native-hello test-native-hello
 native-hello: $(ROOT)/target/hardware-hello/native-hello $(ROOT)/target/hardware-hello/native_hello.sm70.cubin
 $(ROOT)/target/hardware-hello/native-hello: $(ROOT)/tests/hardware/native_hello.rs
