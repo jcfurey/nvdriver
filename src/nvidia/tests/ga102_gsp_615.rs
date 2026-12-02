@@ -659,9 +659,36 @@ fn compare_boot_handoff_with_stock() {
     boot_615::write_libos(&mut page, &logs, 0x1800080000).unwrap();
     assert_eq!(&page[..], &oracle[512..512 + PAGE]);
     boot_615::init_request(&mut page, &host_info(), 0x100000002).unwrap();
-    let command = &oracle[512 + PAGE..];
+    let (ring, command) = oracle[512 + PAGE..].split_at(16 * 8);
     assert_eq!(&page[..command.len()], command);
     assert!(page[command.len()..].iter().all(|b| *b == 0));
+
+    use nv_rs_core::gpu::ga10x_gsp::{log_615, rd32, rd64};
+    let (put, mut tail) = log_615::snapshot(
+        ring.len() as u64,
+        &mut page,
+        |off| Ok(rd32(ring, off as usize).unwrap()),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(put, (1 << 32) + 3);
+    for (ts, metadata, args) in [
+        (
+            300,
+            0x0206_1234_5678_9abc,
+            &[0xffff_ffff_0000_0001, 0, 7, 0x40][..],
+        ),
+        (200, 0x0207_0000_0000_0030, &[1, 2, 3, 4, 5][..]),
+        (100, 0x0202_0000_0000_0018, &[][..]),
+    ] {
+        let record = log_615::pop_record(&mut tail).unwrap();
+        assert_eq!((record.timestamp, record.metadata), (ts, metadata));
+        assert_eq!(record.args.len(), args.len() * 8);
+        for (word, &expected) in record.args.as_chunks::<8>().0.iter().zip(args) {
+            assert_eq!(rd64(word, 0).unwrap(), expected);
+        }
+    }
+    assert!(tail.is_empty());
 }
 
 #[test]

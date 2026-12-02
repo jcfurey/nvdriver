@@ -6,6 +6,8 @@
 #include "nvstatus.h"
 #include "gsp/gsp_fw_wpr_meta_v1.h"
 #include "libos_init_args.h"
+#define LIBOS_LOG_OFFLINE_DECODER 1
+#include "libos_log.h"
 #include "nv-firmware-chip-family-select.h"
 // The release header also declares unused string/array helpers via NvPort.
 #define PORT_IS_KERNEL_BUILD 0
@@ -81,6 +83,29 @@ static int libos(void)
     return fwrite(args, sizeof(args), 1, stdout);
 }
 
+// libosExtractLog_ReadRecord walks arguments, packed metadata, and timestamp
+// backwards from PUT. Put the newest record across the physical ring boundary.
+static NvU64 log_meta(NvU32 words, NvU64 offset)
+{
+    return REF_NUM64(LIBOS_LOG_METADATA_VA, offset) |
+           REF_NUM64(LIBOS_LOG_METADATA_TOTAL_ARGS, words) |
+           REF_NUM64(LIBOS_LOG_METADATA_TASK_ID, LIBOS_LOG_TASK_GSP_INIT);
+}
+
+static int log_ring(void)
+{
+    NvU64 ring[16] = {(1ULL << 32) + 3};
+    NvU64 words[] = {
+        log_meta(2, 0x18), 100,
+        1, 2, 3, 4, 5, log_meta(7, 0x30), 200,
+        0xffffffff00000001ULL, 0, 7, 0x40, log_meta(6, 0x123456789abcULL), 300
+    };
+    const size_t entries = NV_ARRAY_ELEMENTS(ring) - 1;
+    for (size_t i = 0; i < NV_ARRAY_ELEMENTS(words); ++i)
+        ring[1 + ((ring[0] - NV_ARRAY_ELEMENTS(words) + i) % entries)] = words[i];
+    return fwrite(ring, sizeof(ring), 1, stdout) == 1;
+}
+
 int main(void)
 {
     NvU64 words[64] = {0};
@@ -102,6 +127,6 @@ int main(void)
     NvU32 payload = sizeof(cmd) + cmd.size;
     NvU32 transport[] = {0x4d435450, 24 + payload, mctpCreateTransportHeader(1, 1, 0, 0, 0),
                          mctpCreateNvdmHeader(NVDM_TYPE_GMCAPI), payload, 0};
-    return !(wpr(MIB) && wpr(0x20000) && libos() && fwrite(transport, sizeof(transport), 1, stdout) &&
+    return !(wpr(MIB) && wpr(0x20000) && libos() && log_ring() && fwrite(transport, sizeof(transport), 1, stdout) &&
              fwrite(&cmd, sizeof(cmd), 1, stdout) && fwrite(words, cmd.size, 1, stdout));
 }

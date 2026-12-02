@@ -17,6 +17,7 @@
 pub mod boot_615;
 pub mod dma_615;
 pub mod firmware_615;
+pub mod log_615;
 pub mod msgq_615;
 
 use crate::gpu::gsp_boot::GspFwWprMeta;

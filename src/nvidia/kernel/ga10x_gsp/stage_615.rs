@@ -12,6 +12,7 @@ use fw::{
     boot_615,
     dma_615::{BootAddresses, BootBuffers, CoherentDma, MappedQueues},
     firmware_615::{Firmware, QUEUE_BYTES, RMARGS_BYTES},
+    log_615,
     msgq_615::CommandQueue,
     Queues, GSP_PAGE,
 };
@@ -266,6 +267,93 @@ fn first_reply(
     Ok(())
 }
 
+fn log_words(g: &Ga10xGsp, label: &'static [u8], first: u64, data: &[u8]) {
+    for (group, words) in data.chunks(24).enumerate() {
+        g.note(
+            label,
+            first + (group * 3) as u64,
+            fw::rd64(words, 0).unwrap_or(0),
+            fw::rd64(words, 8).unwrap_or(0),
+            fw::rd64(words, 16).unwrap_or(0),
+        );
+    }
+}
+
+// Capture while the log buffers are still mapped, before attempting signed unload.
+// The scratch page is CPU-owned. Only the individual shared reads touch live DMA.
+#[inline(never)]
+fn capture_logs(g: &Ga10xGsp, scratch: &mut [u8]) {
+    for (&(name, bytes), log) in boot_615::LOGS.iter().zip(&g.logs) {
+        if !matches!(name, b"LOGINIT" | b"LOGRM" | b"LOGKRNL") {
+            continue;
+        }
+        let region = fw::libos_id8(name);
+        let snapshot = log_615::snapshot(
+            bytes,
+            scratch,
+            |offset| {
+                unsafe { g.dma.read_shared_word(&log.backing, &log.mapping, offset) }
+                    .map_err(|e| e.0)
+            },
+            || g.dma.flush_backing(&log.backing).map_err(|e| e.0),
+        );
+        let (mut end, mut tail) = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(errno) => {
+                g.note(
+                    b"615 LibOS snapshot unavailable (region ID8, errno)\0",
+                    region,
+                    errno.unsigned_abs().into(),
+                    0,
+                    0,
+                );
+                continue;
+            }
+        };
+        g.note(
+            b"615 LibOS tail (region ID8, put, captured words)\0",
+            region,
+            end,
+            (tail.len() / 8) as u64,
+            0,
+        );
+        for _ in 0..log_615::MAX_RECORDS {
+            if tail.is_empty() {
+                break;
+            }
+            let record = match log_615::pop_record(&mut tail) {
+                Ok(record) => record,
+                Err(_) => {
+                    let raw = &tail[tail.len().saturating_sub(log_615::MAX_RECORD_WORDS * 8)..];
+                    g.note(b"615 LibOS incomplete or unsupported record (region ID8, end word, raw words)\0",
+                        region, end, (raw.len() / 8) as u64, 0);
+                    log_words(
+                        g,
+                        b"615 LibOS raw (word index, up to 3 values, zero padded)\0",
+                        end - (raw.len() / 8) as u64,
+                        raw,
+                    );
+                    break;
+                }
+            };
+            g.note(
+                b"615 LibOS record (region ID8, end word, packed metadata, timestamp)\0",
+                region,
+                end,
+                record.metadata,
+                record.timestamp,
+            );
+            log_words(
+                g,
+                b"615 LibOS args (first index, up to 3 values, zero padded)\0",
+                0,
+                record.args,
+            );
+            end -= (record.args.len() / 8 + 2) as u64;
+        }
+    }
+}
+
 #[inline(never)]
 fn cold_boot(
     lease: &GpuLease,
@@ -376,23 +464,7 @@ fn cold_boot(
             sequence,
         );
         if let Err(errno) = reply {
-            // Read only the low word of each live producer counter. No log payload is consumed.
-            for ((name, _), log) in boot_615::LOGS.iter().zip(&g.logs) {
-                if *name == b"LOGINIT" || *name == b"LOGKRNL" {
-                    if let Ok(put) =
-                        unsafe { g.dma.read_shared_word(&log.backing, &log.mapping, 0) }
-                    {
-                        note(
-                            pci,
-                            b"615 LibOS progress (region ID8, put low word)\0",
-                            fw::libos_id8(name),
-                            put.into(),
-                            0,
-                            0,
-                        );
-                    }
-                }
-            }
+            capture_logs(g, page);
             return Err(errno);
         }
         let page = &mut queue[..GSP_PAGE as usize];

@@ -131,11 +131,15 @@ the module retains the DMA and refuses another boot on that owner until reboot.
 The offline check compares the WPR descriptor, LibOS argument page and `GSP_INIT` request with the
 615.71.09 C headers and exercises a multi-page reply on a simulated queue.
 
-On an RTX 3090 with Linux `7.0.0-44-generic`, commit `46fbe83` completed PCI/DMA
-preparation and FWSEC-SB signature selection. The first open returned `EINVAL`
-before a `GSP_INIT` reply was observed. For a failure in this part of boot, check
-the GPU's kernel journal for the operation name. The numeric fields are hexadecimal.
-Hardware boot on the RTX 3090 still needs validation.
+On an RTX 3090 with Linux `7.0.0-44-generic`, commit `edb5659` received a
+`GSP_INIT` reply with status `0x40` (`NV_ERR_INVALID_STATE`) and zero static-info
+bytes on two boots. On a first-reply failure, the diagnostic now snapshots
+`LOGINIT`, `LOGRM` and `LOGKRNL` before teardown. Look for `615 LibOS` in the
+kernel journal. Each ring reports up to four records, newest first. The packed
+metadata holds the task ID in bits 63–56, total record words in bits 55–48,
+and the firmware logging metadata offset in bits 47–0. Resolving offsets to
+message text requires matching firmware log symbols. All fields are hexadecimal.
+An unsupported or incomplete record yields up to 22 raw words for inspection.
 
 The 615 UVM bridge returns `NV_ERR_NOT_SUPPORTED` for `RetainChannel` until the
 backend supplies the channel registers required for Ampere fault recovery.
