@@ -75,6 +75,36 @@ const TRANSPORT: usize = rpc::MSG_ELEM_HDR_620_NO_ENC;
 const PAYLOAD: usize = TRANSPORT + rpc::GMCAPI_HEADER_BYTES;
 pub const MAX_STATIC_INFO: usize = 48 * 1024;
 
+/// GA102 uses DMA bits 46:8. Preserve the reserved upper bits of the high
+/// register as in kmemsysProgramSysmemFlushBuffer_GA100. A partial write
+/// may expose the allocation even when this function returns an error.
+pub fn set_flush_target(
+    io: &mut impl crate::gpu::registers::RegisterIo,
+    target: Option<u64>,
+    observe: impl FnOnce(u32, u32),
+) -> core::result::Result<(), nv_rs_abi::NvStatus> {
+    let addr = target.unwrap_or(0);
+    if target.is_some() && (addr == 0 || addr >= 1 << 47 || !addr.is_multiple_of(GSP_PAGE)) {
+        return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    const HIGH_FIELD: u32 = 0x00ff_ffff;
+    let prior = io.read32(NISO_FLUSH_SYSMEM_ADDR_HI)?;
+    if prior == u32::MAX || prior & 0xffff_0000 == 0xbadf_0000 {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
+    let hi = (addr >> 40) as u32;
+    let lo = (addr >> 8) as u32;
+    io.write32(NISO_FLUSH_SYSMEM_ADDR_HI, (prior & !HIGH_FIELD) | hi)?;
+    io.write32(NISO_FLUSH_SYSMEM_ADDR, lo)?;
+    let read_hi = io.read32(NISO_FLUSH_SYSMEM_ADDR_HI)?;
+    let read_lo = io.read32(NISO_FLUSH_SYSMEM_ADDR)?;
+    observe(read_hi, read_lo);
+    if read_hi & HIGH_FIELD != hi || read_lo != lo {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
+    Ok(())
+}
+
 // NVKV keys have index zero for this physical GPU. Encode only host facts
 // available to this diagnostic. Runtime capabilities are opt-in in GMCAPI.
 const fn kv(opcode: u64, key: u16, count_or_immediate: u32) -> u64 {

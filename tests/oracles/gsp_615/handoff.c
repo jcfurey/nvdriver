@@ -23,6 +23,7 @@
 #include "gmcapi/gmcapi_system_info.h"
 #include "mctp_format.h"
 #include "nvdm_format.h"
+#include "published/ampere/ga100/dev_fb.h"
 
 #define MIB (1ULL << 20)
 
@@ -108,6 +109,14 @@ static int log_ring(void)
 
 int main(void)
 {
+    // kmemsysProgramSysmemFlushBuffer_GA100, with both address fields in use.
+    NvU64 aligned = 0x53abcdef1000ULL >> 8;
+    NvU32 flush[] = {
+        NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, NV_PFB_NISO_FLUSH_SYSMEM_ADDR,
+        FLD_SET_DRF_NUM(_PFB, _NISO_FLUSH_SYSMEM_ADDR_HI, _ADR_63_40,
+                        NvU64_HI32(aligned) & NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI_MASK, 0xa5000000U),
+        DRF_NUM(_PFB, _NISO_FLUSH_SYSMEM_ADDR, _ADR_39_08, NvU64_LO32(aligned)),
+    };
     NvU64 words[64] = {0};
     NVKVContext kv = NVKV_BEGIN(words, 0, NV_ARRAY_ELEMENTS(words));
     nvkvSetSeq32_4U(&kv, 0, NVGMC_SI_PCI_DEVICE_ID, 0x220410de, 0x123410de, 0xa1, 0, 3);
@@ -127,6 +136,6 @@ int main(void)
     NvU32 payload = sizeof(cmd) + cmd.size;
     NvU32 transport[] = {0x4d435450, 24 + payload, mctpCreateTransportHeader(1, 1, 0, 0, 0),
                          mctpCreateNvdmHeader(NVDM_TYPE_GMCAPI), payload, 0};
-    return !(wpr(MIB) && wpr(0x20000) && libos() && log_ring() && fwrite(transport, sizeof(transport), 1, stdout) &&
+    return !(wpr(MIB) && wpr(0x20000) && libos() && log_ring() && fwrite(flush, sizeof(flush), 1, stdout) && fwrite(transport, sizeof(transport), 1, stdout) &&
              fwrite(&cmd, sizeof(cmd), 1, stdout) && fwrite(words, cmd.size, 1, stdout));
 }

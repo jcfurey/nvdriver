@@ -1778,8 +1778,8 @@ impl Ga10xGsp {
     fn program_sysmem_flush(&mut self) -> Result<(), i32> {
         self.sysmem_flush.alloc_into(&mut self.dma, GSP_PAGE)?;
         let addr = self.sysmem_flush.addr();
-        self.wr(0x10_0c40, (addr >> 40) as u32);
-        self.wr(0x10_0c10, (addr >> 8) as u32);
+        self.wr(fw::NISO_FLUSH_SYSMEM_ADDR_HI, (addr >> 40) as u32);
+        self.wr(fw::NISO_FLUSH_SYSMEM_ADDR, (addr >> 8) as u32);
         self.note(
             b"sysmem flush buffer programmed (dma, hi, lo)\0",
             addr,
@@ -2012,6 +2012,7 @@ impl Ga10xGsp {
         } else {
             self.run_ad10x_scrubber_if_needed()?;
             self.prepare_frts()?;
+            self.fwsec_frts()?;
             self.launch_signed(false)?;
         }
         self.running = true;
@@ -2055,7 +2056,6 @@ impl Ga10xGsp {
     /// Both releases use the same GA102 signed Booter Load and mailbox handoff.
     #[inline(never)]
     fn launch_signed(&mut self, allow_suspended: bool) -> Result<u64, i32> {
-        self.fwsec_frts()?;
         self.reset_riscv().map_err(|e| {
             self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
             e
@@ -2131,22 +2131,29 @@ impl Ga10xGsp {
             }
             self.running = false;
         }
-        self.stop_falcons()
+        self.stop_falcons().0
     }
 
     #[inline(never)]
-    fn stop_falcons(&mut self) -> bool {
+    fn stop_falcons(&mut self) -> (bool, Result<(), i32>) {
+        // A signed command can fail even if the subsequent engine resets succeed.
+        let mut signed = Ok(());
         if !self.is_fmc_boot() && (self.rd(0x1f_a828) >> 4) != 0 && self.booter_unload.buf.live {
-            let _ = self.flcn_reset(GSP);
+            signed = self.flcn_reset(GSP);
             if self.fwsec_sb.buf.live {
                 let r = self.run(2, GSP, 0, None);
+                let sb_error = self.rd(0x1400 + 0x15 * 4) & 0xffff;
                 self.note(
                     b"fwsec-sb: result, status\0",
                     r.err().unwrap_or(0) as u64,
-                    u64::from(self.rd(0x1400 + 0x15 * 4) & 0xffff),
+                    u64::from(sb_error),
                     0,
                     0,
                 );
+                signed = signed.and(r.map(|_| ()));
+                if sb_error != 0 {
+                    signed = Err(EIO);
+                }
             }
             let r = self.run(1, SEC2, 0xff, Some(0xff));
             let (result, mailbox) = match r {
@@ -2160,6 +2167,9 @@ impl Ga10xGsp {
                 u64::from(self.rd(0x1f_a828)),
                 mailbox.into(),
             );
+            if result != 0 {
+                signed = Err(result);
+            }
         }
         if self.is_fmc_boot() {
             // Wait for GSP RISC-V core to halt/idle after UNLOADING_GUEST_DRIVER before resetting falcon.
@@ -2167,7 +2177,8 @@ impl Ga10xGsp {
                 self.frd(GSP, RV + 0x388) & 0x80 == 0 || self.frd(GSP, 0x040) == 0x8000_0000
             });
             let mut io = PciRegIo(self.pci);
-            return nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok();
+            let reset = nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io);
+            return (reset.is_ok(), signed);
         }
         // the falcons must not touch system memory any more: both reset and their state checked
         let gsp = self.flcn_reset(GSP);
@@ -2180,9 +2191,9 @@ impl Ga10xGsp {
                 0,
                 0,
             );
-            return false;
+            return (false, signed);
         }
-        true
+        (true, signed)
     }
     #[inline(never)]
     fn free_all(&mut self) {
@@ -2239,8 +2250,8 @@ impl Ga10xGsp {
             // the falcons are stopped: point the flush registers away from the page before it is freed, so no stale
             // IOVA is left for a later flush (a fault under a translating IOMMU)
             if self.sysmem_flush.live && self.rd(0) != u32::MAX {
-                self.wr(0x10_0c10, 0);
-                self.wr(0x10_0c40, 0);
+                self.wr(fw::NISO_FLUSH_SYSMEM_ADDR, 0);
+                self.wr(fw::NISO_FLUSH_SYSMEM_ADDR_HI, 0);
             }
             self.free_all();
             if self.dma_open && self.dma.close_in_place().is_ok() {

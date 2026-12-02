@@ -130,6 +130,32 @@ fn master_enabled(g: &Ga10xGsp) -> Result<bool, i32> {
     Ok(command & 4 != 0)
 }
 
+fn set_flush_target(
+    g: &Ga10xGsp,
+    regs: &mut LockedGpuRegisters,
+    target: Option<u64>,
+) -> Result<(), i32> {
+    boot_615::set_flush_target(regs, target, |hi, lo| {
+        g.note(
+            b"615 sysmem flush readback (expected DMA, high register, low register)\0",
+            target.unwrap_or(0),
+            hi.into(),
+            lo.into(),
+            0,
+        )
+    })
+    .map_err(|status| {
+        g.error(
+            b"615 sysmem flush target verification failed (expected DMA, status)\0",
+            target.unwrap_or(0),
+            status.0.into(),
+            0,
+            0,
+        );
+        EIO
+    })
+}
+
 #[inline(never)]
 fn boot_arguments(
     g: &mut Ga10xGsp,
@@ -238,6 +264,14 @@ fn first_reply(
         }
     })?;
     let page_bytes = GSP_PAGE as usize;
+    let frame_bytes = fw::rd32(scratch, 4).map_err(fw_errno)? as usize;
+    let command = scratch[..page_bytes].get(..frame_bytes).ok_or(EIO)?;
+    log_words(
+        pci,
+        b"615 GSP_INIT transmit (word index, up to 3 words, zero padded)\0",
+        0,
+        command,
+    );
     q.try_send(tx, &scratch[..page_bytes]).inspect_err(failed(
         pci,
         b"615 GSP_INIT submission failed (errno)\0",
@@ -267,9 +301,10 @@ fn first_reply(
     Ok(())
 }
 
-fn log_words(g: &Ga10xGsp, label: &'static [u8], first: u64, data: &[u8]) {
+fn log_words(pci: *mut core::ffi::c_void, label: &'static [u8], first: u64, data: &[u8]) {
     for (group, words) in data.chunks(24).enumerate() {
-        g.note(
+        note(
+            pci,
             label,
             first + (group * 3) as u64,
             fw::rd64(words, 0).unwrap_or(0),
@@ -328,7 +363,7 @@ fn capture_logs(g: &Ga10xGsp, scratch: &mut [u8]) {
                     g.note(b"615 LibOS incomplete or unsupported record (region ID8, end word, raw words)\0",
                         region, end, (raw.len() / 8) as u64, 0);
                     log_words(
-                        g,
+                        g.pci,
                         b"615 LibOS raw (word index, up to 3 values, zero padded)\0",
                         end - (raw.len() / 8) as u64,
                         raw,
@@ -344,7 +379,7 @@ fn capture_logs(g: &Ga10xGsp, scratch: &mut [u8]) {
                 record.timestamp,
             );
             log_words(
-                g,
+                g.pci,
                 b"615 LibOS args (first index, up to 3 values, zero padded)\0",
                 0,
                 record.args,
@@ -452,9 +487,30 @@ fn cold_boot(
             b"615 command queue creation failed (errno)\0",
             0,
         ))?;
-        // From the first falcon DMA onward every staging allocation stays live
-        // until signed unload and both resets have completed.
+        // SYS_MEMBAR may read the target before GSP_INIT. From the first
+        // register write it must stay mapped, including on a readback error.
+        g.sysmem_flush
+            .alloc_into(&mut g.dma, GSP_PAGE)
+            .inspect_err(failed(
+                pci,
+                b"615 sysmem flush allocation failed (errno)\0",
+                0,
+            ))?;
+        set_flush_target(g, regs, Some(g.sysmem_flush.addr()))?;
         launched = true;
+        g.fwsec_frts()?;
+        // kgspExecuteFwsec_TU102 checks FRTS against the live WPR2 lower bound.
+        let wpr = read_register(regs, 0x1f_a824)?;
+        if u64::from(wpr >> 4) != g.layout.frts_addr >> 12 {
+            g.error(
+                b"615 FRTS offset mismatch (metadata byte offset, WPR2 lower register)\0",
+                g.layout.frts_addr,
+                wpr.into(),
+                0,
+                0,
+            );
+            return Err(EIO);
+        }
         g.launch_signed(true)?;
         let reply = first_reply(
             pci,
@@ -463,10 +519,8 @@ fn cold_boot(
             queue,
             sequence,
         );
-        if let Err(errno) = reply {
-            capture_logs(g, page);
-            return Err(errno);
-        }
+        capture_logs(g, page);
+        reply?;
         let page = &mut queue[..GSP_PAGE as usize];
         boot_615::suspend_request(page, sequence + 1).map_err(fw_errno)?;
         buffers.queues(&mut g.dma, regs)?.try_send(&mut tx, page)?;
@@ -478,24 +532,34 @@ fn cold_boot(
                 Err(-11)
             }
         })
+        .inspect_err(failed(
+            pci,
+            b"615 GSP_SUSPEND acknowledgement failed (errno)\0",
+            0,
+        ))
     })();
     // After normal suspend or a failed launch, signed teardown releases WPR2.
-    let stopped = !launched
-        || (read_register(regs, 0).is_ok()
-            && g.stop_falcons()
-            && read_register(regs, 0x1f_a828) == Ok(0));
+    let (stopped, signed_teardown) = if !launched {
+        (true, Ok(()))
+    } else if read_register(regs, 0).is_err() {
+        (false, Err(EIO))
+    } else {
+        let (reset, signed) = g.stop_falcons();
+        (reset && read_register(regs, 0x1f_a828) == Ok(0), signed)
+    };
     g.release_os();
-    let drained = !(launched || enabled_master) || unsafe { nv_rs_ga10x_drain_master(pci) } == 0;
-    if launched && (!stopped || !drained) {
+    let flush_live = g.sysmem_flush.live;
+    let drained = !(flush_live || enabled_master) || unsafe { nv_rs_ga10x_drain_master(pci) } == 0;
+    if flush_live && !(stopped && drained && set_flush_target(g, regs, None).is_ok()) {
         lease.retain_boot_dma();
         core::mem::forget(keepalive);
-        g.error(b"615 teardown could not confirm falcon reset, WPR release or PCI DMA drain; retaining DMA until reboot\0", 0, 0, 0, 0);
+        g.error(b"615 teardown could not confirm DMA quiescence and flush target removal; retaining DMA until reboot (falcons/WPR stopped, PCI drained)\0", stopped.into(), drained.into(), 0, 0);
         return Err(EIO);
     }
     buffers.release(&mut g.dma);
     g.free_all();
     let closed = g.dma.close_in_place().map_err(|e| e.0);
-    if launched && had_master {
+    if flush_live && had_master {
         let rc = unsafe { super::nv_rs_pci_bus_master(pci, true) };
         if rc != 0 || !master_enabled(g)? {
             return Err(EIO);
@@ -504,5 +568,5 @@ fn cold_boot(
     if !drained {
         return Err(EIO);
     }
-    result.and(closed)
+    result.and(signed_teardown).and(closed)
 }

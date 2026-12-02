@@ -662,7 +662,12 @@ fn compare_boot_handoff_with_stock() {
     boot_615::write_libos(&mut page, &logs, 0x1800080000).unwrap();
     assert_eq!(&page[..], &oracle[512..512 + PAGE]);
     boot_615::init_request(&mut page, &host_info(), 0x100000002).unwrap();
-    let (ring, command) = oracle[512 + PAGE..].split_at(16 * 8);
+    let (ring, tail) = oracle[512 + PAGE..].split_at(16 * 8);
+    let (registers, command) = tail.split_at(16);
+    let fields = core::array::from_fn(|i| {
+        u32::from_le_bytes(registers[4 * i..4 * i + 4].try_into().unwrap())
+    });
+    check_flush_target(fields);
     assert_eq!(&page[..command.len()], command);
     assert!(page[command.len()..].iter().all(|b| *b == 0));
 
@@ -692,6 +697,65 @@ fn compare_boot_handoff_with_stock() {
         }
     }
     assert!(tail.is_empty());
+}
+
+// Each element is a register access. Dropped writes and inaccessible MMIO must
+// fail both initial publication and revocation before the page can be reused.
+fn check_flush_target([high, low, high_value, low_value]: [u32; 4]) {
+    use nv_rs_core::gpu::{ga10x_gsp::boot_615::set_flush_target, registers::RegisterIo};
+    use std::collections::VecDeque;
+
+    struct Io(VecDeque<(u32, bool, u32)>, Option<usize>);
+    impl Io {
+        fn access(&mut self, reg: u32, write: Option<u32>) -> Result<u32, NvStatus> {
+            let (expected, is_write, value) = self.0.pop_front().unwrap();
+            assert_eq!((reg, write.is_some()), (expected, is_write));
+            if let Some(v) = write {
+                assert_eq!(v, value);
+            }
+            if self.1 == Some(self.0.len()) {
+                return Err(NvStatus(0xffff));
+            }
+            Ok(value)
+        }
+    }
+    impl RegisterIo for Io {
+        fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+            self.access(reg, None)
+        }
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
+            self.access(reg, Some(value)).map(|_| ())
+        }
+    }
+    for (target, old, hi, lo) in [
+        (Some(0x53ab_cdef_1000), 0xa5000000, high_value, low_value),
+        (None, high_value, 0xa5000000, 0),
+    ] {
+        let trace = [
+            (high, false, old),
+            (high, true, hi),
+            (low, true, lo),
+            (high, false, hi),
+            (low, false, lo),
+        ];
+        let mut good = Io(trace.into(), None);
+        set_flush_target(&mut good, target, |h, l| assert_eq!((h, l), (hi, lo))).unwrap();
+        assert!(good.0.is_empty());
+        for fault in 0..trace.len() {
+            assert_eq!(
+                set_flush_target(&mut Io(trace.into(), Some(fault)), target, |_, _| {}),
+                Err(NvStatus(0xffff))
+            );
+        }
+        for index in [3, 4] {
+            let mut stale = trace;
+            stale[index].2 ^= 1;
+            assert!(set_flush_target(&mut Io(stale.into(), None), target, |_, _| {}).is_err());
+        }
+    }
+    for addr in [0, 1, 1 << 47] {
+        assert!(set_flush_target(&mut Io(VecDeque::new(), None), Some(addr), |_, _| {}).is_err());
+    }
 }
 
 #[test]

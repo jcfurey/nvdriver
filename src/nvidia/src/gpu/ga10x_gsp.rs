@@ -40,6 +40,8 @@ pub enum Error {
 pub type Result<T> = core::result::Result<T, Error>;
 
 pub const GSP_PAGE: u64 = 0x1000;
+pub const NISO_FLUSH_SYSMEM_ADDR: u32 = crate::gpu::acr_inputs::FLUSH_ADDRESS_REGISTER;
+pub const NISO_FLUSH_SYSMEM_ADDR_HI: u32 = 0x10_0c40;
 
 // ---- bounds-checked little-endian access ----
 

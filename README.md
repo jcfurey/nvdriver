@@ -120,12 +120,15 @@ selects one of two diagnostics when opening `/dev/nvidia-rs-<PCI BDF>`.
 | `bringup=1` | Stage both firmware images and the queue in coherent DMA, read the four queue counters, then release the buffers. |
 | `bringup=2` | Attempt a cold boot on x86-64 with WPR2 clear. Pass the LibOS arguments to the GSP and the WPR metadata to signed SEC2 Booter Load. Wait for the firmware's status queue, send `GSP_INIT`, and check the reply. |
 
-Level 2 logs the firmware status, sequence and static-info size. A successful
+Before Falcon launch, level 2 programs a coherent system-memory flush page and
+reads both address registers back. It checks the WPR2 lower bound established
+by FWSEC-FRTS against the offset in the boot metadata. The journal records the
+outgoing `GSP_INIT` frame, firmware status, sequence and static-info size. A successful
 exchange requires a matching response and a complete NVKV payload. A firmware
 error fails the open. An unimplemented firmware callback also fails it and logs
 the received header. After a successful reply the diagnostic sends
-`GSP_SUSPEND`. Teardown resets both falcons, checks WPR2 and drains PCI DMA
-before releasing the boot allocations. If teardown cannot confirm quiescence,
+`GSP_SUSPEND`. Teardown resets both falcons, checks WPR2, drains PCI DMA and
+verifies the flush target has been cleared before freeing its page. If teardown cannot confirm quiescence,
 the module retains the DMA and refuses another boot on that owner until reboot.
 
 The offline check compares the WPR descriptor, LibOS argument page and `GSP_INIT` request with the
@@ -133,7 +136,7 @@ The offline check compares the WPR descriptor, LibOS argument page and `GSP_INIT
 
 On an RTX 3090 with Linux `7.0.0-44-generic`, commit `edb5659` received a
 `GSP_INIT` reply with status `0x40` (`NV_ERR_INVALID_STATE`) and zero static-info
-bytes on two boots. On a first-reply failure, the diagnostic now snapshots
+bytes on two boots. After waiting for the first reply, the diagnostic snapshots
 `LOGINIT`, `LOGRM` and `LOGKRNL` before teardown. Look for `615 LibOS` in the
 kernel journal. Each ring reports up to four records, newest first. The packed
 metadata holds the task ID in bits 63–56, total record words in bits 55–48,
