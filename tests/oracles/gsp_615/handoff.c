@@ -6,6 +6,7 @@
 #include "nvstatus.h"
 #include "gsp/gsp_fw_wpr_meta_v1.h"
 #include "libos_init_args.h"
+#include "nv-firmware-chip-family-select.h"
 // The release header also declares unused string/array helpers via NvPort.
 #define PORT_IS_KERNEL_BUILD 0
 #define PORT_IS_CHECKED_BUILD 0
@@ -60,13 +61,20 @@ static int wpr(NvU64 vgaWorkspaceSize)
 static int libos(void)
 {
     LibosMemoryRegionInitArgument args[4096 / sizeof(LibosMemoryRegionInitArgument)] = {0};
-    const char *names[] = {"LOGINIT", "LOGINTR", "LOGRM", "LOGMNOC",
-                           "LOGDBG", "LOGROOT", "LOGRMON", "RMARGS"};
-    for (size_t i = 0; i < NV_ARRAY_ELEMENTS(names); ++i) {
-        for (const char *c = names[i]; *c; ++c)
+    const nv_firmware_kernel_log_info_t *kernel =
+        nv_firmware_kernel_log_info_for_gpu(GPU_ARCHITECTURE_AMPERE, GPU_IMPLEMENTATION_GA102);
+    if (kernel == NULL || kernel->elf_section_name == NULL)
+        return 0;
+    const struct { const char *name; NvU64 size; } regions[] = {
+        {"LOGINIT", 65536}, {"LOGINTR", 65536}, {"LOGRM", 65536}, {"LOGMNOC", 65536},
+        {"LOGDBG", 65536}, {"LOGROOT", 4096}, {"LOGRMON", 4096},
+        {NV_FIRMWARE_KERNEL_LOG_MEMORY_ID, 65536}, {"RMARGS", 4096}
+    };
+    for (size_t i = 0; i < NV_ARRAY_ELEMENTS(regions); ++i) {
+        for (const char *c = regions[i].name; *c; ++c)
             args[i].id8 = (args[i].id8 << 8) | (unsigned char)*c;
         args[i].pa = 0x1800000000ULL + i * 65536;
-        args[i].size = i < 5 ? 65536 : 4096;
+        args[i].size = regions[i].size;
         args[i].kind = LIBOS_MEMORY_REGION_CONTIGUOUS;
         args[i].loc = LIBOS_MEMORY_REGION_LOC_SYSMEM;
     }

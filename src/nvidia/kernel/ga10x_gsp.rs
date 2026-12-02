@@ -1722,12 +1722,16 @@ impl Ga10xGsp {
                 );
             }
             let r = self.run(1, SEC2, 0xff, Some(0xff));
+            let (result, mailbox) = match r {
+                Ok((mailbox, _)) => (if mailbox == 0 { 0 } else { EIO }, mailbox),
+                Err(errno) => (errno, 0),
+            };
             self.note(
-                b"booter-unload: result, WPR2 lo, hi\0",
-                r.err().unwrap_or(0) as u64,
+                b"booter-unload: errno magnitude, WPR2 lo, hi, firmware mailbox0\0",
+                result.unsigned_abs().into(),
                 u64::from(self.rd(0x1f_a824)),
                 u64::from(self.rd(0x1f_a828)),
-                0,
+                mailbox.into(),
             );
         }
         // the falcons must not touch system memory any more: both reset and their state checked

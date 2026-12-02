@@ -47,6 +47,8 @@ int main(void)
     q->queueElementAlign = RM_PAGE_SHIFT;
     q->pageTableEntryCount = ptes;
     args.gpuInstance = 3;
+    args.rmStateMonitorBufferArgs.pa = 0x1900000000ULL;
+    args.rmStateMonitorBufferArgs.size = RM_PAGE_SIZE;
     args.bindataArgs.radix3 = 0x1500000000ULL;
     args.bindataArgs.size = 58215936;
     msgqTxHeader tx = {0};

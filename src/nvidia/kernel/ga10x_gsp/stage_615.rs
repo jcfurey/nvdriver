@@ -227,17 +227,30 @@ fn first_reply(
     scratch: &mut [u8],
     sequence: u64,
 ) -> Result<(), i32> {
-    let mut rx = retry(4_000_000, -22, || q.link_status(tx))?;
+    let mut rx = retry(4_000_000, -22, || q.link_status(tx)).inspect_err(|err| {
+        super::error(pci, b"615 status queue link failed before GSP_INIT (errno)\0",
+            err.unsigned_abs().into(), 0, 0, 0);
+        if let Ok(header) = q.status_header() {
+            note(pci, b"615 status header after link failure (version, queue bytes, entry count, entry offset)\0",
+                fw::rd32(&header, 0).unwrap_or(0).into(), fw::rd32(&header, 4).unwrap_or(0).into(),
+                fw::rd32(&header, 12).unwrap_or(0).into(), fw::rd32(&header, 16).unwrap_or(0).into());
+        }
+    })?;
     let page_bytes = GSP_PAGE as usize;
-    q.try_send(tx, &scratch[..page_bytes])?;
+    q.try_send(tx, &scratch[..page_bytes]).inspect_err(failed(
+        pci,
+        b"615 GSP_INIT submission failed (errno)\0",
+        0,
+    ))?;
     let reply = retry(15_000_000, -11, || q.try_init_reply(&mut rx, scratch, sequence))
-        .map_err(|err| {
+        .inspect_err(|&err| {
+            super::error(pci, b"615 reply failed after GSP_INIT submission (errno)\0",
+                err.unsigned_abs().into(), 0, 0, 0);
             if err == -71 || err == EOPNOTSUPP {
                 note(pci, b"615 unexpected first status (NVDM header, payload word 0, payload word 3, errno)\0",
                     fw::rd32(scratch, 12).unwrap_or(0).into(), fw::rd32(scratch, 24).unwrap_or(0).into(),
                     fw::rd32(scratch, 36).unwrap_or(0).into(), err as u64);
             }
-            err
         })?;
     note(
         pci,
@@ -355,13 +368,33 @@ fn cold_boot(
         // until signed unload and both resets have completed.
         launched = true;
         g.launch_signed(true)?;
-        first_reply(
+        let reply = first_reply(
             pci,
             &mut buffers.queues(&mut g.dma, regs)?,
             &mut tx,
             queue,
             sequence,
-        )?;
+        );
+        if let Err(errno) = reply {
+            // Read only the low word of each live producer counter. No log payload is consumed.
+            for ((name, _), log) in boot_615::LOGS.iter().zip(&g.logs) {
+                if *name == b"LOGINIT" || *name == b"LOGKRNL" {
+                    if let Ok(put) =
+                        unsafe { g.dma.read_shared_word(&log.backing, &log.mapping, 0) }
+                    {
+                        note(
+                            pci,
+                            b"615 LibOS progress (region ID8, put low word)\0",
+                            fw::libos_id8(name),
+                            put.into(),
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+            return Err(errno);
+        }
         let page = &mut queue[..GSP_PAGE as usize];
         boot_615::suspend_request(page, sequence + 1).map_err(fw_errno)?;
         buffers.queues(&mut g.dma, regs)?.try_send(&mut tx, page)?;

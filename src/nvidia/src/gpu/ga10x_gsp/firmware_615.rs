@@ -32,6 +32,8 @@ pub struct ColdBoot<'a> {
     pub queue_pages: &'a [PageRun],
     pub gpu_instance: u32,
     pub stack_in_dmem: bool,
+    /// One zeroed RM state-monitor page, when its best-effort allocation succeeded.
+    pub rm_state_monitor: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -119,7 +121,7 @@ impl<'a> Firmware<'a> {
     }
 
     /// Stock discrete-GPU cold boot, default silicon queues, no optional
-    /// profiler or monitor buffers. bindataArgs.size is the file length.
+    /// profiler. bindataArgs.size is the file length.
     fn write_rmargs(
         &self,
         dest: &mut [u8],
@@ -144,6 +146,10 @@ impl<'a> Firmware<'a> {
         wr32(args, 64, 12)?;
         wr32(args, 68, queues.ptes as u32)?;
         wr32(args, 100, config.gpu_instance)?;
+        if let Some(address) = config.rm_state_monitor {
+            wr64(args, 136, address)?;
+            wr64(args, 144, GSP_PAGE)?;
+        }
         wr64(args, 152, ucodes_root_dma)?;
         wr64(args, 160, self.ucodes.len() as u64)
     }
@@ -204,6 +210,7 @@ mod tests {
                 queue_pages: &[bad],
                 gpu_instance: 0,
                 stack_in_dmem: false,
+                rm_state_monitor: None,
             };
             assert_eq!(boot.init_queues(&layout), Err(NvStatus::INVALID_ARGUMENT));
             assert!(mem.iter().all(|&v| v == 0xa5));
@@ -253,6 +260,7 @@ mod tests {
                 queue_pages: &[],
                 gpu_instance: 0,
                 stack_in_dmem: false,
+                rm_state_monitor: None,
             },
             &mut [0; 4096],
             &mut args,

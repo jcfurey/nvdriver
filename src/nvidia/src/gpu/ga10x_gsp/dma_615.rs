@@ -12,7 +12,7 @@ use nv_rs_abi::NvStatus;
 const RUN_BYTES: u64 = 2 << 20;
 const MAX_RUNS: usize = 32;
 
-/// Device-coherent memory, with one token per live allocation. An allocation
+/// Zeroed device-coherent memory, with one token per live allocation. An allocation
 /// failure leaves its slot empty. Releasing an empty slot is a no-op.
 pub trait CoherentDma {
     type Buffer;
@@ -120,6 +120,7 @@ pub struct BootBuffers<B> {
     signature: B,
     queue: B,
     rmargs: B,
+    rm_state_monitor: B,
     ready: bool,
 }
 
@@ -177,6 +178,8 @@ impl<B> BootBuffers<B> {
         )?;
         let queue = dma.allocate(&mut self.queue, qsize)?;
         let rmargs = dma.allocate(&mut self.rmargs, GSP_PAGE)?;
+        // kgspAllocRmStateMonitorBuffer is best-effort during a normal R615 boot.
+        let rm_state_monitor = dma.allocate(&mut self.rm_state_monitor, GSP_PAGE).ok();
         let mut image = Sink {
             dma,
             mapping: &self.image,
@@ -206,6 +209,7 @@ impl<B> BootBuffers<B> {
                 queue_pages: &[PageRun::new(queue, qsize)],
                 gpu_instance,
                 stack_in_dmem: true,
+                rm_state_monitor,
             },
             page,
             args,
@@ -257,6 +261,7 @@ impl<B> BootBuffers<B> {
             &mut self.signature,
             &mut self.queue,
             &mut self.rmargs,
+            &mut self.rm_state_monitor,
         ] {
             dma.release(slot);
         }
@@ -302,11 +307,16 @@ impl<D: CoherentDma, R: RegisterIo> MappedQueues<'_, D, R> {
         ])
     }
 
-    pub fn link_status(&mut self, tx: &mut CommandQueue) -> Result<StatusQueue, i32> {
+    pub fn status_header(&mut self) -> Result<[u8; 32], i32> {
         let mut header = [0u8; 32];
         let q = Queues::new(QUEUE_BYTES);
         self.dma.fence(self.queue)?;
         self.dma.read(self.queue, q.msgq, &mut header)?;
+        Ok(header)
+    }
+
+    pub fn link_status(&mut self, tx: &mut CommandQueue) -> Result<StatusQueue, i32> {
+        let header = self.status_header()?;
         tx.link_status(self, &header)
     }
 

@@ -6,7 +6,7 @@ use crate::gpu::{
     gsp_rpc::{self as rpc, GmcApiHeader},
 };
 
-pub const LOGS: [(&[u8], u64); 7] = [
+pub const LOGS: [(&[u8], u64); 8] = [
     (b"LOGINIT", 65536),
     (b"LOGINTR", 65536),
     (b"LOGRM", 65536),
@@ -14,6 +14,7 @@ pub const LOGS: [(&[u8], u64); 7] = [
     (b"LOGDBG", 65536),
     (b"LOGROOT", 4096),
     (b"LOGRMON", 4096),
+    (b"LOGKRNL", 65536),
 ];
 
 /// Stock release log regions in registration order, followed by the RM arguments.

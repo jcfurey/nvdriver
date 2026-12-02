@@ -58,6 +58,7 @@ check-gsp-615:
 	    -I"$(OPEN_GPU_ROOT)/src/nvidia/src/libraries/msgq" "$(ROOT)/tests/oracles/gsp_615/stock_queue.c" -o "$(ROOT)/target/gsp-615/msgq"
 	$(CC) -std=c11 -Wall -Werror $(foreach dir,$(GSP_615_HEADER_DIRS),-I"$(OPEN_GPU_ROOT)/$(dir)") \
 	    -I"$(OPEN_GPU_ROOT)/src/nvidia/interface" -I"$(OPEN_GPU_ROOT)/src/common/uproc/os/common/include" \
+	    -I"$(OPEN_GPU_ROOT)/src/common/inc/swref" \
 	    "$(ROOT)/tests/oracles/gsp_615/handoff.c" -o "$(ROOT)/target/gsp-615/handoff"
 	"$(ROOT)/target/gsp-615/handoff" > "$(ROOT)/target/gsp-615/handoff.bin"
 	"$(ROOT)/target/gsp-615/cold_boot" > "$(ROOT)/target/gsp-615/cold_boot.bin"

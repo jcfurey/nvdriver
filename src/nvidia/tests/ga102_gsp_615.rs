@@ -114,6 +114,7 @@ fn stage_installed_firmware() {
         queue_pages: &queue_pages,
         gpu_instance: 3,
         stack_in_dmem: true,
+        rm_state_monitor: Some(0x1900000000),
     };
     let mut args = [0xa5; RMARGS_BYTES + 8];
     fw.stage(
@@ -303,6 +304,10 @@ fn stage_first_open_dma() {
     let oracle = fs::read(env::var_os("NV_RS_GSP_615_ORACLE").unwrap()).unwrap();
     let mut args = oracle[..RMARGS_BYTES].to_vec();
     args[24..32].copy_from_slice(&addr.queue.to_le_bytes());
+    // The monitor is a separate, zeroed DMA allocation named in RMARGS.
+    let monitor = dma.pte(addr.rmargs, 136 / 8);
+    assert_eq!(dma.memory[&monitor].borrow().as_slice(), &[0; PAGE]);
+    args[136..144].copy_from_slice(&monitor.to_le_bytes());
     args[152..160].copy_from_slice(&addr.ucodes_radix3.to_le_bytes());
     assert_eq!(dma.address_bytes(addr.rmargs, args.len()), args);
     let allocations = dma.memory.len();
@@ -430,11 +435,16 @@ fn stage_first_open_dma() {
     for failure in 1..=ops {
         dma.fail_at = failure;
         dma.operations.set(0);
-        assert_eq!(
-            b.prepare(&mut dma, &fw, 3, &mut queue, &mut scratch),
-            Err(-12),
-            "operation {failure}"
-        );
+        let result = b.prepare(&mut dma, &fw, 3, &mut queue, &mut scratch);
+        if failure == allocations {
+            // The final allocation is the optional monitor. Its absent PA and size
+            // must both be cleared, even when reusing the previous RMARGS scratch.
+            result.unwrap();
+            assert_eq!(&scratch[PAGE + 136..PAGE + 152], &[0; 16]);
+            b.release(&mut dma);
+        } else {
+            assert_eq!(result, Err(-12), "operation {failure}");
+        }
         assert!(
             dma.memory.is_empty(),
             "leaked allocation at operation {failure}"
@@ -646,7 +656,7 @@ fn compare_boot_handoff_with_stock() {
         );
     }
     let logs = core::array::from_fn(|i| 0x1800000000 + (i as u64) * 65536);
-    boot_615::write_libos(&mut page, &logs, 0x1800070000).unwrap();
+    boot_615::write_libos(&mut page, &logs, 0x1800080000).unwrap();
     assert_eq!(&page[..], &oracle[512..512 + PAGE]);
     boot_615::init_request(&mut page, &host_info(), 0x100000002).unwrap();
     let command = &oracle[512 + PAGE..];
