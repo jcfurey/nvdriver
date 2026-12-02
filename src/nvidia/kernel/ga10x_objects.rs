@@ -14,7 +14,7 @@ use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
     fn nv_rs_os_capable_admin() -> bool;
@@ -80,6 +80,7 @@ struct Tsg {
     mthd: [u64; 2],
     ctx_promoted: bool,
     ctx: [u64; 3],
+    ctx_size: [u64; 3],
     /// The 64 subcontext ids in use.
     subctx: u64,
 }
@@ -366,13 +367,17 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     }
     if t.ctx_promoted {
         for k in 0..3 {
-            g.mem.free(t.ctx[k], CTX_SIZE[k]);
+            if t.ctx[k] != 0 && t.ctx_size[k] != 0 {
+                g.mem.free(t.ctx[k], t.ctx_size[k]);
+            }
         }
     }
     let t = &mut g.objs.tsg[i];
     t.handle = 0;
     t.client = 0;
     t.ctx_promoted = false;
+    t.ctx = [0; 3];
+    t.ctx_size = [0; 3];
     t.subctx = 0;
     t.mthd = [0; 2];
 }
@@ -548,6 +553,7 @@ pub(crate) fn channel_alloc(
     client: u32,
     parent: u32,
     object: u32,
+    class: u32,
     user: &mut [u8],
     userd_pa: u64,
     err_pa: u64,
@@ -594,7 +600,7 @@ pub(crate) fn channel_alloc(
     let notifier = if err_pa != 0 { 3u32 } else { 1 };
     fw::wr32(p, 0xf4, u32::from(admin) | notifier << 2 | 1 << 4).map_err(e)?;
     fw::wr32(p, 0x128, unsafe { nv_rs_os_tgid() }).map_err(e)?;
-    let st = match g.rm_alloc(client, parent, object, 0xc56f, p) {
+    let st = match g.rm_alloc(client, parent, object, class, p) {
         Ok(st) => st,
         Err(err) => {
             g.mem.free(inst, 0x1000);
@@ -644,6 +650,7 @@ const GOLD_GR: u32 = 0xbaba_0046;
 pub(crate) struct GoldenTemps {
     held: bool,
     vid: [u64; 4],
+    vid_size: [u64; 4],
     mthd: u64,
     mthd_size: u64,
 }
@@ -683,8 +690,9 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     if g.golden_done {
         return Ok(());
     }
-    let main = g.mem.alloc(CTX_SIZE[0], 0x1000);
-    let patch = g.mem.alloc(CTX_SIZE[2], 0x1000);
+    let ctx = g.ctx_sizes();
+    let main = g.mem.alloc(ctx[0], 0x1000);
+    let patch = g.mem.alloc(ctx[2], 0x1000);
     let inst = g.mem.alloc(0x1000, 0x1000);
     let userd = g.mem.alloc(0x1000, 0x1000);
     let chid = g.objs.free_chid(1).filter(|&c| c < CHID_MIN);
@@ -701,7 +709,18 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     let mut client = false;
     let r = match (main, patch, inst, userd, chid, st, mthd) {
         (Some(main), Some(patch), Some(inst), Some(userd), Some(chid), Ok(0), Some(mthd)) => {
-            golden_run(g, main, patch, inst, userd, chid as u32, mthd, size, &mut client)
+            golden_run(
+                g,
+                main,
+                patch,
+                ctx,
+                inst,
+                userd,
+                chid as u32,
+                mthd,
+                size,
+                &mut client,
+            )
         }
         _ => {
             ga10x_gsp::error(
@@ -723,6 +742,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
             inst.unwrap_or(0),
             userd.unwrap_or(0),
         ],
+        vid_size: [ctx[0], ctx[2], 0x1000, 0x1000],
         mthd: mthd.unwrap_or(0),
         mthd_size: size,
     };
@@ -760,8 +780,8 @@ fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
     {
         vas_release(g, i);
     }
-    for (pa, sz) in t.vid.into_iter().zip([CTX_SIZE[0], CTX_SIZE[2], 0x1000, 0x1000]) {
-        if pa != 0 {
+    for (pa, sz) in t.vid.into_iter().zip(t.vid_size) {
+        if pa != 0 && sz != 0 {
             g.mem.free(pa, sz);
         }
     }
@@ -776,6 +796,7 @@ fn golden_run(
     g: &mut Ga10xGpu,
     main: u64,
     patch: u64,
+    ctx: [u64; 3],
     inst: u64,
     userd: u64,
     chid: u32,
@@ -783,6 +804,7 @@ fn golden_run(
     mthd_size: u64,
     client: &mut bool,
 ) -> Result<(), i32> {
+    let (chan_class, gr_class) = g.golden_classes();
     // VAs as NVIDIA's kernel side used: main, patch, bundle CB, pagepool, attribute CB, RTV, FECS event, priv access
     // map (not mapped), unrestricted priv access map
     const GID: [u16; 9] = [0, 2, 3, 4, 5, 6, 9, 10, 11];
@@ -797,6 +819,13 @@ fn golden_run(
         0,
         0x1_201c_0000,
     ];
+    let mut gva = GVA;
+    if ctx[0] > GVA[1] - GVA[0] {
+        gva[0] = 0x1_2400_0000;
+    }
+    if ctx[2] > GVA[2] - GVA[1] {
+        gva[1] = 0x1_2500_0000;
+    }
     let mut pb = crate::ga10x_mem::params(0x230)?;
     let fail = |g: &Ga10xGpu, what: &'static [u8], st: u32| {
         ga10x_gsp::error(g.pci, what, u64::from(st), 0, 0, 0);
@@ -833,12 +862,12 @@ fn golden_run(
     }
     // the buffers at their VAs, 4 KiB pages in the space's tables
     for i in 0..9 {
-        if GVA[i] == 0 {
+        if gva[i] == 0 {
             continue;
         }
         let (pa, sz, sys) = match GID[i] {
-            0 => (main, CTX_SIZE[0], false),
-            2 => (patch, CTX_SIZE[2], false),
+            0 => (main, ctx[0], false),
+            2 => (patch, ctx[2], false),
             id => (
                 g.gr_global_pa[id as usize],
                 g.gr_global_size[id as usize],
@@ -847,7 +876,7 @@ fn golden_run(
         };
         let mut off = 0u64;
         while off < sz && pa != 0 {
-            g.mem.map4k(root, GVA[i] + off, pa + off, sys)?;
+            g.mem.map4k(root, gva[i] + off, pa + off, sys)?;
             off += 0x1000;
         }
     }
@@ -873,7 +902,7 @@ fn golden_run(
         fw::wr32(p, 0xf0, GOLD_GROUP).map_err(e)?;
         fw::wr32(p, 0xf4, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
         fw::wr32(p, 0x128, unsafe { nv_rs_os_tgid() }).map_err(e)?;
-        let st = g.rm_alloc(GOLD_CLIENT, GOLD_DEVICE, GOLD_CHAN, 0xc56f, p)?;
+        let st = g.rm_alloc(GOLD_CLIENT, GOLD_DEVICE, GOLD_CHAN, chan_class, p)?;
         ga10x_gsp::note(
             g.pci,
             b"golden: channel (chid, instance, root, status)\0",
@@ -898,8 +927,8 @@ fn golden_run(
         for i in 0..9 {
             let id = GID[i];
             let (pa, sz) = match id {
-                0 => (main, CTX_SIZE[0]),
-                2 => (patch, CTX_SIZE[2]),
+                0 => (main, ctx[0]),
+                2 => (patch, ctx[2]),
                 id => (g.gr_global_pa[id as usize], g.gr_global_size[id as usize]),
             };
             if pa == 0 {
@@ -912,9 +941,9 @@ fn golden_run(
                 fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
                 fw::wr8(p, o + 0x1e, 1).map_err(e)?;
             }
-            fw::wr64(p, o + 0x08, GVA[i]).map_err(e)?;
+            fw::wr64(p, o + 0x08, gva[i]).map_err(e)?;
             fw::wr16(p, o + 0x1c, id).map_err(e)?;
-            fw::wr8(p, o + 0x1f, u8::from(GVA[i] == 0)).map_err(e)?;
+            fw::wr8(p, o + 0x1f, u8::from(gva[i] == 0)).map_err(e)?;
             n += 1;
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
@@ -932,17 +961,17 @@ fn golden_run(
         }
     }
     // the 3D object: GSP-RM captures the golden context
-    let st = g.rm_alloc(GOLD_CLIENT, GOLD_CHAN, GOLD_GR, 0xc797, &mut [])?;
+    let st = g.rm_alloc(GOLD_CLIENT, GOLD_CHAN, GOLD_GR, gr_class, &mut [])?;
     ga10x_gsp::note(
         g.pci,
-        b"golden: AMPERE_B (status)\0",
+        b"golden: 3D class (class, status)\0",
+        u64::from(gr_class),
         u64::from(st),
-        0,
         0,
         0,
     );
     if st != 0 {
-        return fail(g, b"golden: AMPERE_B (status)\0", st);
+        return fail(g, b"golden: 3D class (status)\0", st);
     }
     g.golden_done = true;
     g.gr_global_init = true;
@@ -1004,10 +1033,11 @@ pub(crate) fn gr_object_alloc(
                 n += 1;
             }
         }
+        let ctx = g.ctx_sizes();
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
         for k in 0..3 {
             let o = 0x30 + 0x20 * k;
-            fw::wr64(p, o + 0x10, CTX_SIZE[k]).map_err(e)?;
+            fw::wr64(p, o + 0x10, ctx[k]).map_err(e)?;
             fw::wr32(p, o + 0x18, 4).map_err(e)?; // physAttr as NVIDIA's kernel side sent it
             fw::wr16(p, o + 0x1c, k as u16).map_err(e)?; // MAIN, PM, PATCH
             fw::wr8(p, o + 0x1e, 1).map_err(e)?; // bInitialize
@@ -1015,13 +1045,13 @@ pub(crate) fn gr_object_alloc(
         }
         let mut pa = [0u64; 3];
         for k in 0..3 {
-            let a = g.mem.alloc(CTX_SIZE[k], 0x1000);
+            let a = g.mem.alloc(ctx[k], 0x1000);
             let placed = a.is_some_and(|a| fw::wr64(p, 0x30 + 0x20 * k, a).is_ok());
             if let Some(a) = a {
                 pa[k] = a;
             }
             if !placed {
-                for (a, sz) in pa.into_iter().zip(CTX_SIZE) {
+                for (a, sz) in pa.into_iter().zip(ctx) {
                     if a != 0 {
                         g.mem.free(a, sz);
                     }
@@ -1032,13 +1062,14 @@ pub(crate) fn gr_object_alloc(
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
         if st != Ok(0) {
             for k in 0..3 {
-                g.mem.free(pa[k], CTX_SIZE[k]);
+                g.mem.free(pa[k], ctx[k]);
             }
             return st;
         }
         g.gr_global_init = true;
         g.objs.tsg[t].ctx_promoted = true;
         g.objs.tsg[t].ctx = pa;
+        g.objs.tsg[t].ctx_size = ctx;
     }
     g.rm_alloc(client, parent, object, class, params)
 }
@@ -1052,7 +1083,9 @@ pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Op
     g.objs
         .chan
         .iter()
-        .find(|c| c.handle != 0 && c.client == client && (c.userd_mem == memory || c.err_mem == memory))
+        .find(|c| {
+            c.handle != 0 && c.client == client && (c.userd_mem == memory || c.err_mem == memory)
+        })
         .map(|c| (c.handle, c.tsg))
 }
 
@@ -1177,9 +1210,9 @@ pub(crate) fn channel_info(
     let mut k = 0usize;
     if tsg.ctx_promoted {
         for (id, sz) in [
-            (0u32, CTX_SIZE[0]),
-            (1, fw::align_up(CTX_SIZE[1], 0x1000)),
-            (2, CTX_SIZE[2]),
+            (0u32, fw::align_up(tsg.ctx_size[0], 0x1000)),
+            (1, fw::align_up(tsg.ctx_size[1], 0x1000)),
+            (2, fw::align_up(tsg.ctx_size[2], 0x1000)),
         ] {
             ids[k] = id;
             pa[k] = tsg.ctx[id as usize];

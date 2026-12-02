@@ -52,4 +52,4 @@ for name,n,fields in S:
 code+=['}','}'];p.write_text(re.sub(r'\*1(?!\d)', '', '\n'.join(code))+'\n')
 
 import subprocess
-subprocess.run([str(Path.home()/".cargo/bin/rustfmt"),"--edition","2021",str(Path(__file__).resolve().parents[1]/"src/common/abi/src/lib.rs")],check=True)
+subprocess.run([str(Path.home()/".cargo/bin/rustfmt"),"--edition","2024",str(Path(__file__).resolve().parents[1]/"src/common/abi/src/lib.rs")],check=True)

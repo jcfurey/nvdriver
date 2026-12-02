@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """Standalone Unicorn x86_64 binary oracle for Pillar 4 Enterprise Subsystems.
 
 Executes the REAL unmodified NVIDIA 580.178.04 `nv-kernel.o_binary` functions in

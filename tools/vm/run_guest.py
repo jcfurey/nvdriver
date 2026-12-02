@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
-import subprocess,json,hashlib,re,argparse,os
+import subprocess,json,hashlib,re,argparse,os,pwd
 from guest_results import validate_guest_results
 parser=argparse.ArgumentParser();parser.add_argument("--iommu",action="store_true");options=parser.parse_args()
 R = Path(__file__).resolve().parents[2]
@@ -9,12 +9,12 @@ qemu = ['qemu-system-x86_64']
 if os.path.exists('/dev/kvm'):
     accelerator, cpu = 'kvm', 'host'
     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
-        qemu = ['sudo', '-n', '-u', 'geodd', '-g', 'kvm', *qemu]
+        qemu = ['sudo', '-n', '-u', pwd.getpwuid(os.getuid()).pw_name, '-g', 'kvm', *qemu]
 else:
     accelerator, cpu = 'tcg', 'max'
 args = qemu + [
     '-machine', f'q35,accel={accelerator}', '-cpu', cpu,
-    '-m', os.environ.get('NV_RS_VM_MEMORY', '512'), '-smp', '2',
+    '-m', os.environ.get('NV_RS_VM_MEMORY', os.environ.get('NV_RS_VM_RAM_MB', '1024')), '-smp', '2',
     '-nodefaults', '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
     '-no-reboot', '-nic', 'none', '-device', 'edu,addr=01.0,dma_mask=4294967295',
     '-kernel', str(O / 'vmlinuz'), '-initrd', str(O / 'initramfs.cpio.gz'),

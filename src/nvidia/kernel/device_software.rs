@@ -23,7 +23,7 @@ use nv_rs_core::gpu::{
     timeout::GpuId,
 };
 use nv_rs_core::hardware::BootRegisters;
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_process_context() -> bool;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
@@ -101,23 +101,25 @@ fn registry_error(error: crate::registry::Error) -> i32 {
 }
 impl Stored {
     unsafe fn allocate() -> Result<NonNull<Self>, Error> {
-        if !nv_rs_clock_store_process_context() {
-            return Err(Error::kernel(-11));
+        unsafe {
+            if !nv_rs_clock_store_process_context() {
+                return Err(Error::kernel(-11));
+            }
+            let raw = NonNull::new(nv_rs_clock_store_alloc(mem::size_of::<Self>()).cast::<Self>())
+                .ok_or(Error::kernel(-12))?;
+            let p = raw.as_ptr();
+            ptr::addr_of_mut!((*p).phase).write(Phase::Constructing);
+            ptr::addr_of_mut!((*p).logical).write(None);
+            ptr::addr_of_mut!((*p).key).write(None);
+            ptr::addr_of_mut!((*p).instance).write(None);
+            ptr::addr_of_mut!((*p).parent).write(MaybeUninit::uninit());
+            ptr::addr_of_mut!((*p).parent_initialized).write(false);
+            ptr::addr_of_mut!((*p).context).write(None);
+            ptr::addr_of_mut!((*p).platform).write(None);
+            ptr::addr_of_mut!((*p).record).write(Record::new());
+            ptr::addr_of_mut!((*p).last).write(None);
+            Ok(raw)
         }
-        let raw = NonNull::new(nv_rs_clock_store_alloc(mem::size_of::<Self>()).cast::<Self>())
-            .ok_or(Error::kernel(-12))?;
-        let p = raw.as_ptr();
-        ptr::addr_of_mut!((*p).phase).write(Phase::Constructing);
-        ptr::addr_of_mut!((*p).logical).write(None);
-        ptr::addr_of_mut!((*p).key).write(None);
-        ptr::addr_of_mut!((*p).instance).write(None);
-        ptr::addr_of_mut!((*p).parent).write(MaybeUninit::uninit());
-        ptr::addr_of_mut!((*p).parent_initialized).write(false);
-        ptr::addr_of_mut!((*p).context).write(None);
-        ptr::addr_of_mut!((*p).platform).write(None);
-        ptr::addr_of_mut!((*p).record).write(Record::new());
-        ptr::addr_of_mut!((*p).last).write(None);
-        Ok(raw)
     }
     fn parent(&mut self) -> Result<&mut PfSoftware, Error> {
         if !self.parent_initialized {
@@ -132,151 +134,158 @@ impl Stored {
         profile: Profile,
         boot: BootRegisters,
     ) -> Result<(), Error> {
-        let pci = gpu.pci_identity().map_err(Error::kernel)?;
-        let mut detail = None;
-        let result = software_manager::with(|manager| {
-            self.key = Some(manager.allocate_timeout_key()?);
-            let logical = manager.reserve_device_range()?;
-            self.logical = Some(logical);
-            self.platform = Some(manager.platform.reference()?);
-            let architecture = manager.architectures.get_or_create(gpu_arch::Key {
-                architecture: profile.architecture,
-                implementation: profile.implementation,
-                hidrev: profile.hidrev,
-                tegra_type: profile.tegra_type,
-            })?;
-            let reservation = manager.instances.reserve().map_err(|s| {
-                detail = Some(s);
-                -28
-            })?;
-            let identity = Identity {
-                word_c9c: reservation.index(),
-                word_ca8: pci.gpu_id(),
-                owner_9d0: architecture.logical_base()?.get(),
-                uuid: None,
-            };
-            let constructed = PfSoftware::construct_in_place(
-                self.parent.as_mut_ptr(),
-                profile,
-                &identity,
-                logical,
-                architecture,
-            );
-            self.parent_initialized = true;
-            let build = (|| {
-                if let Err((error, status)) = constructed {
-                    detail = status;
-                    return Err(error);
-                }
-                let parent = self.parent().map_err(|e| e.kernel)?;
-                let status = parent.bind_legacy_boot(boot.boot0, boot.boot42, 0)?;
-                if status != NvStatus::OK {
-                    detail = Some(status);
-                    return Err(-95);
-                }
-                let mapping = gpu.bar0_mapping()?;
-                parent.attach_primary_mapping(
-                    mapping.kernel_base,
-                    mapping.physical,
-                    mapping.bytes,
-                )?;
-                let status = parent.construct_primary_register_access()?;
-                if status != NvStatus::OK {
-                    detail = Some(status);
-                    return Err(-95);
-                }
-                let reference = manager.system_os.reference()?;
-                parent.attach_system_os(reference.logical_base())?;
-                let context_logical =
-                    NonZeroU64::new(logical.get().checked_add(0x30000).ok_or(-75)?).ok_or(-75)?;
-                let opened = LinuxRegistry::open(parent, reference);
-                let (registry, error) = match opened {
-                    Ok(registry) => (registry, None),
-                    Err(failure) => (failure.owner, Some(failure.error)),
+        unsafe {
+            let pci = gpu.pci_identity().map_err(Error::kernel)?;
+            let mut detail = None;
+            let result = software_manager::with(|manager| {
+                self.key = Some(manager.allocate_timeout_key()?);
+                let logical = manager.reserve_device_range()?;
+                self.logical = Some(logical);
+                self.platform = Some(manager.platform.reference()?);
+                let architecture = manager.architectures.get_or_create(gpu_arch::Key {
+                    architecture: profile.architecture,
+                    implementation: profile.implementation,
+                    hidrev: profile.hidrev,
+                    tegra_type: profile.tegra_type,
+                })?;
+                let reservation = manager.instances.reserve().map_err(|s| {
+                    detail = Some(s);
+                    -28
+                })?;
+                let identity = Identity {
+                    word_c9c: reservation.index(),
+                    word_ca8: pci.gpu_id(),
+                    owner_9d0: architecture.logical_base()?.get(),
+                    uuid: None,
                 };
-                self.context = Some(DeviceContext {
-                    logical: context_logical,
-                    pci,
-                    registry: Some(ManuallyDrop::new(registry)),
+                let constructed = PfSoftware::construct_in_place(
+                    self.parent.as_mut_ptr(),
+                    profile,
+                    &identity,
+                    logical,
+                    architecture,
+                );
+                self.parent_initialized = true;
+                let build = (|| {
+                    if let Err((error, status)) = constructed {
+                        detail = status;
+                        return Err(error);
+                    }
+                    let parent = self.parent().map_err(|e| e.kernel)?;
+                    let status = parent.bind_legacy_boot(boot.boot0, boot.boot42, 0)?;
+                    if status != NvStatus::OK {
+                        detail = Some(status);
+                        return Err(-95);
+                    }
+                    let mapping = gpu.bar0_mapping()?;
+                    parent.attach_primary_mapping(
+                        mapping.kernel_base,
+                        mapping.physical,
+                        mapping.bytes,
+                    )?;
+                    let status = parent.construct_primary_register_access()?;
+                    if status != NvStatus::OK {
+                        detail = Some(status);
+                        return Err(-95);
+                    }
+                    let reference = manager.system_os.reference()?;
+                    parent.attach_system_os(reference.logical_base())?;
+                    let context_logical =
+                        NonZeroU64::new(logical.get().checked_add(0x30000).ok_or(-75)?)
+                            .ok_or(-75)?;
+                    let opened = LinuxRegistry::open(parent, reference);
+                    let (registry, error) = match opened {
+                        Ok(registry) => (registry, None),
+                        Err(failure) => (failure.owner, Some(failure.error)),
+                    };
+                    self.context = Some(DeviceContext {
+                        logical: context_logical,
+                        pci,
+                        registry: Some(ManuallyDrop::new(registry)),
+                    });
+                    if let Some(error) = error {
+                        return Err(registry_error(error));
+                    }
+                    let parent = self.parent.assume_init_mut();
+                    parent.attach_device_context(context_logical)?;
+                    self.context
+                        .as_mut()
+                        .unwrap()
+                        .registry
+                        .as_mut()
+                        .unwrap()
+                        .bind_device_context(parent, context_logical)
+                        .map_err(registry_error)?;
+                    // Mapping is retained by this exact GPU; no register programming
+                    // or timer/default initialization is moved into this factory.
+                    if !guard.matches_gpu(gpu) {
+                        return Err(-19);
+                    }
+                    Ok(())
+                })();
+                self.instance = Some(match build {
+                    Ok(()) => HeldInstance::Committed(reservation.commit()),
+                    Err(_) => HeldInstance::Pending(reservation.retain_for_cleanup()),
                 });
-                if let Some(error) = error {
-                    return Err(registry_error(error));
-                }
-                let parent = self.parent.assume_init_mut();
-                parent.attach_device_context(context_logical)?;
-                self.context
-                    .as_mut()
-                    .unwrap()
-                    .registry
-                    .as_mut()
-                    .unwrap()
-                    .bind_device_context(parent, context_logical)
-                    .map_err(registry_error)?;
-                // Mapping is retained by this exact GPU; no register programming
-                // or timer/default initialization is moved into this factory.
-                if !guard.matches_gpu(gpu) {
-                    return Err(-19);
-                }
-                Ok(())
-            })();
-            self.instance = Some(match build {
-                Ok(()) => HeldInstance::Committed(reservation.commit()),
-                Err(_) => HeldInstance::Pending(reservation.retain_for_cleanup()),
+                build
             });
-            build
-        });
-        result.map_err(|kernel| Error {
-            kernel,
-            executed: detail,
-        })
+            result.map_err(|kernel| Error {
+                kernel,
+                executed: detail,
+            })
+        }
     }
 }
 unsafe fn close_children(allocation: NonNull<c_void>) -> Result<(), i32> {
-    let stored = &mut *allocation.cast::<Stored>().as_ptr();
-    stored.phase = Phase::Closing;
-    if let Some(context) = &mut stored.context {
-        context.close()?;
+    unsafe {
+        let stored = &mut *allocation.cast::<Stored>().as_ptr();
+        stored.phase = Phase::Closing;
+        if let Some(context) = &mut stored.context {
+            context.close()?;
+        }
+        stored.context = None;
+        if stored.parent_initialized {
+            stored.parent().map_err(|e| e.kernel)?.close()?;
+            ptr::drop_in_place(stored.parent.as_mut_ptr());
+            stored.parent_initialized = false;
+        }
+        stored.platform = None;
+        Ok(())
     }
-    stored.context = None;
-    if stored.parent_initialized {
-        stored.parent().map_err(|e| e.kernel)?.close()?;
-        ptr::drop_in_place(stored.parent.as_mut_ptr());
-        stored.parent_initialized = false;
-    }
-    stored.platform = None;
-    Ok(())
 }
 unsafe fn finish(allocation: NonNull<c_void>) -> Result<(), i32> {
-    let stored = &mut *allocation.cast::<Stored>().as_ptr();
-    if stored.parent_initialized || stored.context.is_some() || stored.platform.is_some() {
-        return Err(-16);
-    }
-    if stored.instance.is_some() {
-        software_manager::with(|manager| {
-            match stored.instance.take().unwrap() {
-                HeldInstance::Committed(instance) => {
-                    if let Err(failure) = manager.instances.release(instance) {
-                        stored.instance = Some(HeldInstance::Committed(failure.instance));
-                        return Err(-22);
+    unsafe {
+        let stored = &mut *allocation.cast::<Stored>().as_ptr();
+        if stored.parent_initialized || stored.context.is_some() || stored.platform.is_some() {
+            return Err(-16);
+        }
+        if stored.instance.is_some() {
+            software_manager::with(|manager| {
+                match stored.instance.take().unwrap() {
+                    HeldInstance::Committed(instance) => {
+                        if let Err(failure) = manager.instances.release(instance) {
+                            stored.instance = Some(HeldInstance::Committed(failure.instance));
+                            return Err(-22);
+                        }
+                    }
+                    HeldInstance::Pending(pending) => {
+                        if let Err(failure) = manager.instances.release_pending(pending) {
+                            stored.instance = Some(HeldInstance::Pending(failure.pending));
+                            return Err(-22);
+                        }
                     }
                 }
-                HeldInstance::Pending(pending) => {
-                    if let Err(failure) = manager.instances.release_pending(pending) {
-                        stored.instance = Some(HeldInstance::Pending(failure.pending));
-                        return Err(-22);
-                    }
-                }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
+        // Every field with a destructor is now empty. A failed free keeps the
+        // allocation intact for another finalizer attempt, with no double-release.
+        let code = nv_rs_clock_store_free(allocation.as_ptr());
+        if code != 0 {
+            return Err(code);
+        }
+        Ok(())
     }
-    // Every field with a destructor is now empty. A failed free keeps the
-    // allocation intact for another finalizer attempt, with no double-release.
-    let code = nv_rs_clock_store_free(allocation.as_ptr());
-    if code != 0 {
-        return Err(code);
-    }
-    Ok(())
 }
 /// Construct once at the actual adapter software factory boundary. Failures
 /// stay installed in the GPU's retained cleanup path; never create a fresh graph
@@ -285,7 +294,7 @@ unsafe fn finish(allocation: NonNull<c_void>) -> Result<(), i32> {
 /// Actual same-owner operation/HAL admission is held; this is not PCI probe.
 /// Current physical profile/BOOT values and mapping belong to this GPU.
 pub unsafe fn prepare(gpu: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), Error> {
-    prepare_with_boot(gpu, guard, read_live_boot)
+    unsafe { prepare_with_boot(gpu, guard, read_live_boot) }
 }
 
 fn read_live_boot(guard: &mut LockedGpuRegisters) -> Result<BootRegisters, i32> {
@@ -300,7 +309,7 @@ fn read_live_boot(guard: &mut LockedGpuRegisters) -> Result<BootRegisters, i32> 
 // guest exercise while keeping the real constructor and ownership path.
 #[cfg(nv_rs_edu_guest)]
 pub unsafe fn prepare_edu(gpu: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), Error> {
-    prepare_with_boot(gpu, guard, |_| gpu.boot())
+    unsafe { prepare_with_boot(gpu, guard, |_| gpu.boot()) }
 }
 
 fn select_profile(
@@ -350,52 +359,54 @@ unsafe fn prepare_with_boot(
     guard: &mut LockedGpuRegisters,
     read_boot: impl FnOnce(&mut LockedGpuRegisters) -> Result<BootRegisters, i32>,
 ) -> Result<(), Error> {
-    if !guard.matches_gpu(gpu) {
-        return Err(Error::kernel(-19));
-    }
-    gpu.identity().map_err(Error::kernel)?;
-    match gpu.software_allocation(guard, &OPERATIONS) {
-        Ok(raw) => {
-            let stored = &*raw.cast::<Stored>().as_ptr();
-            return if stored.phase == Phase::Constructed {
-                Ok(())
-            } else {
-                Err(stored.last.unwrap_or(Error::kernel(-16)))
-            };
+    unsafe {
+        if !guard.matches_gpu(gpu) {
+            return Err(Error::kernel(-19));
         }
-        Err(-2) => (),
-        Err(error) => return Err(Error::kernel(error)),
-    }
-    let boot = read_boot(guard).map_err(Error::kernel)?;
-    let profile = select_profile(gpu, guard, boot)?;
-    let raw = Stored::allocate()?;
-    // The operation guard made the empty-slot check and installation exclusive.
-    let descriptor = SoftwareOwner {
-        allocation: raw.cast(),
-        operations: &OPERATIONS,
-    };
-    if let Err((error, _descriptor)) = gpu.install_software(guard, descriptor) {
-        // No manager/instance/child exists yet; allocation free is the only
-        // resource. Retain on a failed free rather than freeing live storage.
-        let _ = nv_rs_clock_store_free(raw.as_ptr().cast());
-        return Err(Error::kernel(error));
-    }
-    let stored = &mut *raw.as_ptr();
-    if let Err(error) = gpu.identity() {
-        let error = Error::kernel(error);
-        stored.phase = Phase::Failed;
-        stored.last = Some(error);
-        return Err(error);
-    }
-    match stored.construct(gpu, guard, profile, boot) {
-        Ok(()) => {
-            stored.phase = Phase::Constructed;
-            Ok(())
+        gpu.identity().map_err(Error::kernel)?;
+        match gpu.software_allocation(guard, &OPERATIONS) {
+            Ok(raw) => {
+                let stored = &*raw.cast::<Stored>().as_ptr();
+                return if stored.phase == Phase::Constructed {
+                    Ok(())
+                } else {
+                    Err(stored.last.unwrap_or(Error::kernel(-16)))
+                };
+            }
+            Err(-2) => (),
+            Err(error) => return Err(Error::kernel(error)),
         }
-        Err(error) => {
+        let boot = read_boot(guard).map_err(Error::kernel)?;
+        let profile = select_profile(gpu, guard, boot)?;
+        let raw = Stored::allocate()?;
+        // The operation guard made the empty-slot check and installation exclusive.
+        let descriptor = SoftwareOwner {
+            allocation: raw.cast(),
+            operations: &OPERATIONS,
+        };
+        if let Err((error, _descriptor)) = gpu.install_software(guard, descriptor) {
+            // No manager/instance/child exists yet; allocation free is the only
+            // resource. Retain on a failed free rather than freeing live storage.
+            let _ = nv_rs_clock_store_free(raw.as_ptr().cast());
+            return Err(Error::kernel(error));
+        }
+        let stored = &mut *raw.as_ptr();
+        if let Err(error) = gpu.identity() {
+            let error = Error::kernel(error);
             stored.phase = Phase::Failed;
             stored.last = Some(error);
-            Err(error)
+            return Err(error);
+        }
+        match stored.construct(gpu, guard, profile, boot) {
+            Ok(()) => {
+                stored.phase = Phase::Constructed;
+                Ok(())
+            }
+            Err(error) => {
+                stored.phase = Phase::Failed;
+                stored.last = Some(error);
+                Err(error)
+            }
         }
     }
 }
@@ -460,37 +471,39 @@ pub unsafe fn with<R>(
     guard: &mut LockedGpuRegisters,
     body: impl for<'a> FnOnce(View<'a>) -> R,
 ) -> Result<R, Error> {
-    let raw = gpu
-        .software_allocation(guard, &OPERATIONS)
-        .map_err(Error::kernel)?
-        .cast::<Stored>();
-    let stored = &mut *raw.as_ptr();
-    if stored.phase != Phase::Constructed {
-        return Err(stored.last.unwrap_or(Error::kernel(-16)));
+    unsafe {
+        let raw = gpu
+            .software_allocation(guard, &OPERATIONS)
+            .map_err(Error::kernel)?
+            .cast::<Stored>();
+        let stored = &mut *raw.as_ptr();
+        if stored.phase != Phase::Constructed {
+            return Err(stored.last.unwrap_or(Error::kernel(-16)));
+        }
+        let logical = stored.logical.ok_or(Error::kernel(-19))?;
+        let identity = PinnedIdentity {
+            gpu: gpu.try_clone().map_err(Error::kernel)?,
+            logical,
+            key: stored.key.ok_or(Error::kernel(-19))?,
+        };
+        let context = stored.context.as_mut().ok_or(Error::kernel(-19))?;
+        if context.pci != gpu.pci_identity().map_err(Error::kernel)? {
+            return Err(Error::kernel(-19));
+        }
+        let parent = stored.parent.assume_init_mut();
+        context
+            .registry
+            .as_ref()
+            .ok_or(Error::kernel(-19))?
+            .validate_parent(parent)
+            .map_err(|e| Error::kernel(registry_error(e)))?;
+        Ok(body(View {
+            parent,
+            registry: context.registry.as_mut().unwrap(),
+            record: &mut stored.record,
+            platform: stored.platform.as_mut().ok_or(Error::kernel(-19))?,
+            identity: &identity,
+            context_logical: context.logical,
+        }))
     }
-    let logical = stored.logical.ok_or(Error::kernel(-19))?;
-    let identity = PinnedIdentity {
-        gpu: gpu.try_clone().map_err(Error::kernel)?,
-        logical,
-        key: stored.key.ok_or(Error::kernel(-19))?,
-    };
-    let context = stored.context.as_mut().ok_or(Error::kernel(-19))?;
-    if context.pci != gpu.pci_identity().map_err(Error::kernel)? {
-        return Err(Error::kernel(-19));
-    }
-    let parent = stored.parent.assume_init_mut();
-    context
-        .registry
-        .as_ref()
-        .ok_or(Error::kernel(-19))?
-        .validate_parent(parent)
-        .map_err(|e| Error::kernel(registry_error(e)))?;
-    Ok(body(View {
-        parent,
-        registry: context.registry.as_mut().unwrap(),
-        record: &mut stored.record,
-        platform: stored.platform.as_mut().ok_or(Error::kernel(-19))?,
-        identity: &identity,
-        context_logical: context.logical,
-    }))
 }

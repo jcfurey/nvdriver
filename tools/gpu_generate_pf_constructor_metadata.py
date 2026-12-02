@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Recover ordered selected GPU metadata stores by executing original setters.
 Instruction execution is isolated private RAM; production uses generated Rust
 metadata, not proprietary executable code or a captured runtime heap.

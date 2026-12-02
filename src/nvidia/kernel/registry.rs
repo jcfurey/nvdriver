@@ -9,7 +9,7 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::mmu::init::{Key, Registry, RegistryRead};
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_registry_write(
         context: *mut c_void,
         local: bool,

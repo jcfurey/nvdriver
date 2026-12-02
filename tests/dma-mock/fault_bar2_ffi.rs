@@ -15,7 +15,7 @@ impl RegisterIo for NeverIo {
     }
 }
 type Registers = Gv100Registers<NeverIo>;
-extern "C" {
+unsafe extern "C" {
     fn fixture_volta_fault_sys_pte(address: u64) -> u64;
 }
 unsafe fn fault(
@@ -23,10 +23,12 @@ unsafe fn fault(
     pci: *mut c_void,
     entries: u32,
 ) -> FaultOwner<Registers> {
-    let lease = kernel_gpu::GpuLease::acquire_pinned(gpu).unwrap();
-    match FaultOwner::prepare(lease, pci, 32, entries) {
-        Ok(o) => o,
-        Err(_) => panic!("fault owner"),
+    unsafe {
+        let lease = kernel_gpu::GpuLease::acquire_pinned(gpu).unwrap();
+        match FaultOwner::prepare(lease, pci, 32, entries) {
+            Ok(o) => o,
+            Err(_) => panic!("fault owner"),
+        }
     }
 }
 #[test]
@@ -153,7 +155,7 @@ fn invalid_hidden_bounds_or_capacity_cannot_publish_mapping() {
         }
     }
 }
-extern "C" {
+unsafe extern "C" {
     fn fixture_bar2_instance_low(address: u64, big64: u32, volatile_root: u32) -> u64;
     fn fixture_volta_sparse_pte() -> u64;
 }
@@ -303,7 +305,7 @@ fn board_plan_rejects_fault_size_surrogate_and_full_range_capacity_failure() {
         }
     }
 }
-extern "C" {
+unsafe extern "C" {
     fn fixture_bind_config(states: *const u32, count: u32, fail_write: bool);
     fn fixture_bind_last_word() -> u32;
     fn fixture_bind_status_reads() -> u32;
@@ -398,35 +400,37 @@ unsafe fn bind_candidate(
     gpu: *mut kernel_gpu::KernelGpu,
     pci: *mut c_void,
 ) -> FaultBar2<Registers, 8> {
-    use nv_rs_core::{
-        gpu::RuntimeVariant,
-        mmu::bar2::{BoardPlan, Formats, HiddenDemand, Window},
-    };
-    let format = Formats::initialize_selected(RuntimeVariant::PfMonolithic, 65536)
-        .unwrap()
-        .default_format()
+    unsafe {
+        use nv_rs_core::{
+            gpu::RuntimeVariant,
+            mmu::bar2::{BoardPlan, Formats, HiddenDemand, Window},
+        };
+        let format = Formats::initialize_selected(RuntimeVariant::PfMonolithic, 65536)
+            .unwrap()
+            .default_format()
+            .unwrap();
+        let demand = HiddenDemand::from_actual(129 * 32, 4096, &[512, 512], 2048).unwrap();
+        let hidden = Window::new(0x200000, 0x204000).unwrap();
+        let plan = BoardPlan::from_actual(
+            format,
+            Some(Window::new(0, 0x200000).unwrap()),
+            hidden,
+            demand,
+            0,
+        )
         .unwrap();
-    let demand = HiddenDemand::from_actual(129 * 32, 4096, &[512, 512], 2048).unwrap();
-    let hidden = Window::new(0x200000, 0x204000).unwrap();
-    let plan = BoardPlan::from_actual(
-        format,
-        Some(Window::new(0, 0x200000).unwrap()),
-        hidden,
-        demand,
-        0,
-    )
-    .unwrap();
-    let mut candidate = FaultBar2::new(
-        fault(gpu, pci, 129),
-        HiddenRange {
-            start: hidden.start(),
-            end_exclusive: hidden.end_exclusive(),
-        },
-    );
-    candidate.initialize_board(pci, 32, plan).unwrap();
-    candidate.prepare_instance(pci, 32).unwrap();
-    candidate.freeze().unwrap();
-    candidate
+        let mut candidate = FaultBar2::new(
+            fault(gpu, pci, 129),
+            HiddenRange {
+                start: hidden.start(),
+                end_exclusive: hidden.end_exclusive(),
+            },
+        );
+        candidate.initialize_board(pci, 32, plan).unwrap();
+        candidate.prepare_instance(pci, 32).unwrap();
+        candidate.freeze().unwrap();
+        candidate
+    }
 }
 #[test]
 fn actual_bind_issue_fence_status_and_expired_clear_order_then_physical_retirement() {
@@ -760,7 +764,7 @@ fn large_board_plan_reserves_all_32m_visible_pages_and_entire_hidden_demand() {
     }
 }
 
-extern "C" {
+unsafe extern "C" {
     fn fixture_tlb_config(fail: bool, busy: bool);
     fn fixture_tlb_disable();
     fn fixture_tlb_flush_count() -> u32;

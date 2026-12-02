@@ -19,7 +19,7 @@ impl fault_ring::FaultRegisters for NeverRegisters {
         panic!("unpublished fault GET")
     }
 }
-extern "C" {
+unsafe extern "C" {
     fn fixture_fault_size_config(value: u32, capacity: u32, fail_at: u32);
     fn fixture_fault_size_disable();
     fn fixture_bind_config(states: *const u32, count: u32, fail_write: bool);
@@ -44,20 +44,25 @@ fn plan() -> BoardPlan {
     .unwrap()
 }
 unsafe fn root(gpu: *mut kernel_gpu::KernelGpu, pci: *mut c_void) -> SharedBar2<NeverRegisters> {
-    fixture_fault_size_config(0x20000000, 128, 0);
-    let lease = kernel_gpu::GpuLease::acquire_pinned(gpu).unwrap();
-    let fault =
-        match fault_owner::FaultOwner::prepare_default(lease, pci, 32, SizePolicy::HardwareDefault)
-        {
+    unsafe {
+        fixture_fault_size_config(0x20000000, 128, 0);
+        let lease = kernel_gpu::GpuLease::acquire_pinned(gpu).unwrap();
+        let fault = match fault_owner::FaultOwner::prepare_default(
+            lease,
+            pci,
+            32,
+            SizePolicy::HardwareDefault,
+        ) {
             Ok(o) => o,
             Err(_) => panic!("fault size"),
         };
-    let root = match SharedBar2::prepare_after_admission(fault, pci, 32, plan(), GpuId(3)) {
-        Ok(o) => o,
-        Err(e) => panic!("shared root {:?}", e.error),
-    };
-    fixture_fault_size_disable();
-    root
+        let root = match SharedBar2::prepare_after_admission(fault, pci, 32, plan(), GpuId(3)) {
+            Ok(o) => o,
+            Err(e) => panic!("shared root {:?}", e.error),
+        };
+        fixture_fault_size_disable();
+        root
+    }
 }
 #[test]
 fn canonical_root_references_map_real_dma_in_same_full_board_hierarchy_and_retain_cleanup() {
@@ -249,7 +254,7 @@ fn real_method_buffers_use_one_canonical_root_and_remove_before_dma_unpin() {
 }
 #[test]
 fn every_canonical_root_dma_failure_retains_actual_fault_and_partial_tables_for_close() {
-    extern "C" {
+    unsafe extern "C" {
         fn fixture_fail_nth_dma(n: u32);
     }
     let _lock = OS_MOCK_LOCK.lock().unwrap();
@@ -395,7 +400,7 @@ impl<'a> OneContext<'a> {
         }
     }
     fn held(&self) {
-        extern "C" {
+        unsafe extern "C" {
             fn fixture_fault_size_locked() -> bool;
         }
         assert!(unsafe { fixture_fault_size_locked() });

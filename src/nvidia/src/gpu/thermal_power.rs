@@ -407,6 +407,62 @@ impl PowerPolicyState {
     }
 }
 
+/// Closed-loop & open-loop GPC NAFLL power-cap governor (`#136`).
+///
+/// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 1 Hz governor loop:
+/// - When live board power (`hw_power_mw: Some(mw)`) is available, steps GPC NAFLL down by 2 NDIV
+///   (15 MHz) per tick while `mw > limit_mw` and steps back up with 10 W hysteresis.
+/// - When no live power sensor is present (`hw_power_mw: None`, e.g., third-party SXM2-to-PCIe
+///   adapters), proportionally caps GPC NAFLL between boot floor (`74` = 555 MHz) and `target_ndiv`
+///   according to `limit_mw / max_tdp_mw`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerCapGovernor {
+    max_tdp_mw: u32,
+    floor_ndiv: u16,
+    closed_loop_cap: u16,
+}
+
+impl PowerCapGovernor {
+    pub const fn new(max_tdp_mw: u32, floor_ndiv: u16, initial_ndiv: u16) -> Self {
+        Self {
+            max_tdp_mw,
+            floor_ndiv,
+            closed_loop_cap: initial_ndiv,
+        }
+    }
+
+    /// Computes the effective GPC NAFLL NDIV cap for this 1 Hz tick.
+    pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
+        if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
+            self.closed_loop_cap = target_ndiv;
+            return target_ndiv;
+        }
+        if let Some(mw) = hw_power_mw {
+            if self.closed_loop_cap == 0 || self.closed_loop_cap > target_ndiv {
+                self.closed_loop_cap = target_ndiv;
+            }
+            if mw > limit_mw {
+                self.closed_loop_cap = self.closed_loop_cap.saturating_sub(2).max(self.floor_ndiv);
+            } else if mw.saturating_add(10_000) < limit_mw {
+                self.closed_loop_cap = self.closed_loop_cap.saturating_add(2).min(target_ndiv);
+            }
+            return self.closed_loop_cap;
+        }
+        // Open-loop fallback when no live I2C/PMU power sensor is present.
+        if limit_mw >= self.max_tdp_mw {
+            self.closed_loop_cap = target_ndiv;
+            return target_ndiv;
+        }
+        const IDLE_BASE_MW: u32 = 100_000;
+        let span_mw = self.max_tdp_mw.saturating_sub(IDLE_BASE_MW).max(1);
+        let avail_mw = limit_mw.saturating_sub(IDLE_BASE_MW).min(span_mw);
+        let ndiv_span = u32::from(target_ndiv.saturating_sub(self.floor_ndiv));
+        let cap = self.floor_ndiv + ((ndiv_span * avail_mw) / span_mw) as u16;
+        self.closed_loop_cap = cap.clamp(self.floor_ndiv, target_ndiv);
+        self.closed_loop_cap
+    }
+}
+
 /// Thermal policy thresholds (`SFXP24_8` `NvTemp`) and throttle evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThermalPolicyState {
@@ -654,5 +710,23 @@ mod tests {
         assert_eq!(FanPolicyState::decode_mode_0x20802608(1, 0, 0), Ok(1));
         assert_eq!(FanPolicyState::decode_mode_0x20802608(2, 0, 1), Ok(0));
         assert_eq!(FanPolicyState::decode_mode_0x20802608(0, 0x56, 0), Ok(2));
+    }
+
+    #[test]
+    fn power_cap_governor_enforces_closed_loop_and_open_loop_limits() {
+        let mut gov = PowerCapGovernor::new(300_000, 74, 172);
+        // Closed-loop: above 200 W cap steps down by 2 NDIV/tick.
+        assert_eq!(gov.tick(200_000, 172, Some(220_000)), 170);
+        assert_eq!(gov.tick(200_000, 172, Some(205_000)), 168);
+        // Within 10 W hysteresis band holds steady.
+        assert_eq!(gov.tick(200_000, 172, Some(195_000)), 168);
+        // Below hysteresis band steps back up.
+        assert_eq!(gov.tick(200_000, 172, Some(180_000)), 170);
+
+        // Open-loop (no INA3221 sensor): 200 W cap lowers 172 NDIV proportionally.
+        let cap_200 = gov.tick(200_000, 172, None);
+        assert!(cap_200 > 74 && cap_200 < 172);
+        // Full 300 W TDP restores unthrottled target NDIV.
+        assert_eq!(gov.tick(300_000, 172, None), 172);
     }
 }

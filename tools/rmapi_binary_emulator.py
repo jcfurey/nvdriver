@@ -7,6 +7,7 @@ raises. No hardware and no kernel are involved.
 """
 import bisect
 import hashlib
+import os
 from pathlib import Path
 import struct
 import warnings
@@ -21,9 +22,41 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10,  # 
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/"
-                "nv-kernel.o_binary")
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+_DEFAULT_ORIGINALS = (
+    Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary"),
+    Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
+    Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
+)
+
+
+def _matches_digest(path: Path) -> bool:
+    try:
+        hasher = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest() == DIGEST
+    except OSError:
+        return False
+
+
+def _resolve_original() -> Path:
+    override = os.environ.get("NV_KERNEL_O_BINARY")
+    if override:
+        return Path(override)
+    first_existing = None
+    for path in _DEFAULT_ORIGINALS:
+        if not path.is_file():
+            continue
+        if first_existing is None:
+            first_existing = path
+        if _matches_digest(path):
+            return path
+    return first_existing or _DEFAULT_ORIGINALS[0]
+
+
+ORIGINAL = _resolve_original()
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
 EXT, HEAP, STACK, STOP = 0x08000000, 0x40000000, 0x4c000000, 0x4d000000
 HEAP_SIZE = 0xb000000

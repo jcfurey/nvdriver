@@ -6,4 +6,4 @@ for r in j['packed_policy_table']:out.append('('+r['pci_device_id']+',['+','.joi
 out+= ['];','pub const SELECTOR_BITS: [(usize,usize,u8);33] = [','(0,5,0),']+[f"({r['selector']},{r['packed_byte']},{r['bit']}),"for r in j['selector_map_partially_automated']]+['];'];(root/'src/nvidia/src/controls/policy_data.rs').write_text('\n'.join(out)+'\n')
 
 import subprocess
-subprocess.run([str(Path.home()/".cargo/bin/rustfmt"),"--edition","2021",str(Path(__file__).resolve().parents[1]/"src/nvidia/src/controls/policy_data.rs")],check=True)
+subprocess.run([str(Path.home()/".cargo/bin/rustfmt"),"--edition","2024",str(Path(__file__).resolve().parents[1]/"src/nvidia/src/controls/policy_data.rs")],check=True)

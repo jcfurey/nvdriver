@@ -13,29 +13,29 @@ static DISPLAY_LOCK: AtomicBool = AtomicBool::new(false);
 static NODE_LOCK: AtomicBool = AtomicBool::new(false);
 static COUNTED: AtomicBool = AtomicBool::new(false);
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_rm_api_lock() {
     assert!(!DISPLAY_LOCK.swap(true, SeqCst));
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_rm_api_unlock() {
     assert!(DISPLAY_LOCK.swap(false, SeqCst));
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_rmapi_node_lock() {
     assert!(!DISPLAY_LOCK.load(SeqCst));
     assert!(!NODE_LOCK.swap(true, SeqCst));
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_rmapi_node_unlock() {
     assert!(NODE_LOCK.swap(false, SeqCst));
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_rmapi_kernel_open_gpu(_: u32, counted: bool) -> i32 {
     COUNTED.store(counted, SeqCst);
     0
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_rmapi_kernel_close_gpu(_: u32, counted: bool) {
     assert_eq!(counted, COUNTED.swap(false, SeqCst));
 }

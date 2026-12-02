@@ -23,7 +23,7 @@ use nv_rs_core::uvm::interface_dispatch::{
     UvmGpuDescriptor, UvmGpuPlatformInfo, UvmInterfaceRegistry, NV_ERR_NOT_SUPPORTED,
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_uvm_fault_poll_stop();
@@ -39,8 +39,10 @@ struct LockGuard;
 impl LockGuard {
     #[inline(always)]
     unsafe fn acquire() -> Self {
-        nv_rs_rm_api_lock();
-        Self
+        unsafe {
+            nv_rs_rm_api_lock();
+            Self
+        }
     }
 }
 
@@ -53,7 +55,7 @@ impl Drop for LockGuard {
 
 #[inline(always)]
 unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
-    &mut *ptr::addr_of_mut!(UVM_IFACE)
+    unsafe { &mut *ptr::addr_of_mut!(UVM_IFACE) }
 }
 
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
@@ -74,236 +76,263 @@ pub(crate) unsafe fn register_live_gv100(
     fault_ring_cpu: usize,
     fault_ring_size: u32,
 ) {
-    let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
-    desc.gpu_id = gpu_id;
-    desc.pci_dev_cookie = pci_dev_cookie;
-    desc.bar0_vaddr = bar0_vaddr;
-    desc.fault_ring_cpu = fault_ring_cpu;
-    desc.fault_ring_size = fault_ring_size;
-    let pma_base = (desc.fb_size_bytes / 2) & !0x1f_ffff;
-    let iface = iface_mut();
-    let _ = iface.add_probed_gpu(desc);
-    iface.set_gpu_pma_base(&uuid, pma_base);
+    unsafe {
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
+        desc.gpu_id = gpu_id;
+        desc.pci_dev_cookie = pci_dev_cookie;
+        desc.bar0_vaddr = bar0_vaddr;
+        desc.fault_ring_cpu = fault_ring_cpu;
+        desc.fault_ring_size = fault_ring_size;
+        let pma_base = (desc.fb_size_bytes / 2) & !0x1f_ffff;
+        let iface = iface_mut();
+        let _ = iface.add_probed_gpu(desc);
+        iface.set_gpu_pma_base(&uuid, pma_base);
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_register_uvm_callbacks(ops_cookie: usize) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().register_uvm_callbacks(ops_cookie).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().register_uvm_callbacks(ops_cookie).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_ops() {
-    let _guard = LockGuard::acquire();
-    iface_mut().deregister_uvm_ops();
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().deregister_uvm_ops();
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_register_gpu(
     uuid: *const [u8; 16],
     out_info: *mut UvmGpuPlatformInfo,
 ) -> u32 {
-    if uuid.is_null() || out_info.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().register_gpu(&*uuid) {
-        Ok(info) => {
-            *out_info = info;
-            NvStatus::OK.0
+    unsafe {
+        if uuid.is_null() || out_info.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().register_gpu(&*uuid) {
+            Ok(info) => {
+                *out_info = info;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_unregister_gpu(uuid: *const [u8; 16]) {
-    if uuid.is_null() {
-        return;
+    unsafe {
+        if uuid.is_null() {
+            return;
+        }
+        let _guard = LockGuard::acquire();
+        iface_mut().unregister_gpu(&*uuid);
     }
-    let _guard = LockGuard::acquire();
-    iface_mut().unregister_gpu(&*uuid);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_session_create(
     session_out: *mut u64,
     platform_out: *mut UvmPlatformInfo,
 ) -> u32 {
-    if session_out.is_null() || platform_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().session_create() {
-        Ok((handle, plat)) => {
-            *session_out = handle;
-            *platform_out = plat;
-            NvStatus::OK.0
+    unsafe {
+        if session_out.is_null() || platform_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().session_create() {
+            Ok((handle, plat)) => {
+                *session_out = handle;
+                *platform_out = plat;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().session_destroy(session).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().session_destroy(session).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_device_create(
     session: u64,
     uuid: *const [u8; 16],
     device_out: *mut u64,
 ) -> u32 {
-    if uuid.is_null() || device_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().device_create(session, &*uuid) {
-        Ok(handle) => {
-            *device_out = handle;
-            NvStatus::OK.0
+    unsafe {
+        if uuid.is_null() || device_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().device_create(session, &*uuid) {
+            Ok(handle) => {
+                *device_out = handle;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
-    let _guard = LockGuard::acquire();
-    iface_mut().device_destroy(device);
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().device_destroy(device);
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_gpu_info(
     uuid: *const [u8; 16],
     client_info: *const UvmGpuClientInfo,
     out_info: *mut UvmGpuInfo,
 ) -> u32 {
-    if uuid.is_null() || client_info.is_null() || out_info.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().get_gpu_info(&*uuid, *client_info) {
-        Ok(info) => {
-            *out_info = info;
-            NvStatus::OK.0
+    unsafe {
+        if uuid.is_null() || client_info.is_null() || out_info.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().get_gpu_info(&*uuid, *client_info) {
+            Ok(info) => {
+                *out_info = info;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_fb_info(
     device: u64,
     out_info: *mut UvmGpuFbInfo,
 ) -> u32 {
-    if out_info.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().get_fb_info(device) {
-        Ok(info) => {
-            *out_info = info;
-            NvStatus::OK.0
+    unsafe {
+        if out_info.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().get_fb_info(device) {
+            Ok(info) => {
+                *out_info = info;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_ecc_info(
     device: u64,
     out_info: *mut UvmGpuEccInfo,
 ) -> u32 {
-    if out_info.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().get_ecc_info(device) {
-        Ok(mut info) => {
-            #[cfg(not(test))]
-            {
-                extern "C" {
-                    fn nv_rs_disable_ecc() -> bool;
-                }
-                if nv_rs_disable_ecc() {
-                    info.b_ecc_enabled = 0;
-                }
-            }
-            *out_info = info;
-            NvStatus::OK.0
+    unsafe {
+        if out_info.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().get_ecc_info(device) {
+            Ok(mut info) => {
+                #[cfg(not(test))]
+                {
+                    unsafe extern "C" {
+                        fn nv_rs_disable_ecc() -> bool;
+                    }
+                    if nv_rs_disable_ecc() {
+                        info.b_ecc_enabled = 0;
+                    }
+                }
+                *out_info = info;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_nvlink_info(
     device: u64,
     out_info: *mut UvmGpuNvlinkInfo,
 ) -> u32 {
-    if out_info.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().get_nvlink_info(device) {
-        Ok(info) => {
-            *out_info = info;
-            NvStatus::OK.0
+    unsafe {
+        if out_info.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().get_nvlink_info(device) {
+            Ok(info) => {
+                *out_info = info;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_query_caps(
-    device: u64,
-    out_caps: *mut UvmGpuCaps,
-) -> u32 {
-    if out_caps.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().query_caps(device) {
-        Ok(caps) => {
-            *out_caps = caps;
-            NvStatus::OK.0
+pub unsafe extern "C" fn nv_rs_uvm_iface_query_caps(device: u64, out_caps: *mut UvmGpuCaps) -> u32 {
+    unsafe {
+        if out_caps.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().query_caps(device) {
+            Ok(caps) => {
+                *out_caps = caps;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_query_copy_engines_caps(
     device: u64,
     out_caps: *mut UvmGpuCopyEnginesCaps,
 ) -> u32 {
-    if out_caps.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
+    unsafe {
+        if out_caps.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let _guard = LockGuard::acquire();
+        iface_mut()
+            .query_copy_engines_caps_into(device, &mut *out_caps)
+            .0
     }
-    let _guard = LockGuard::acquire();
-    iface_mut()
-        .query_copy_engines_caps_into(device, &mut *out_caps)
-        .0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_fb(
     va_space: u64,
@@ -311,20 +340,22 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_fb(
     gpu_va_out: *mut u64,
     alloc_info: *mut UvmGpuAllocInfo,
 ) -> u32 {
-    if gpu_va_out.is_null() || alloc_info.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().memory_alloc_fb(va_space, length, &mut *alloc_info) {
-        Ok(va) => {
-            *gpu_va_out = va;
-            NvStatus::OK.0
+    unsafe {
+        if gpu_va_out.is_null() || alloc_info.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().memory_alloc_fb(va_space, length, &mut *alloc_info) {
+            Ok(va) => {
+                *gpu_va_out = va;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
     va_space: u64,
@@ -334,56 +365,64 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
     gpu_va_out: *mut u64,
     alloc_info: *mut UvmGpuAllocInfo,
 ) -> u32 {
-    if gpu_va_out.is_null() || alloc_info.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    match iface.memory_alloc_sys(va_space, length, &mut *alloc_info) {
-        Ok(va) => {
-            if !page_phys_list.is_null() && page_count > 0 {
-                if let Some((gpu_id, _bar0, pde3, pde0)) = iface.vas_hw_info(va_space) {
-                    if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
-                        let pages =
-                            core::slice::from_raw_parts(page_phys_list, page_count as usize);
-                        let _ =
-                            crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages);
+    unsafe {
+        if gpu_va_out.is_null() || alloc_info.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        match iface.memory_alloc_sys(va_space, length, &mut *alloc_info) {
+            Ok(va) => {
+                if !page_phys_list.is_null() && page_count > 0 {
+                    if let Some((gpu_id, _bar0, pde3, pde0)) = iface.vas_hw_info(va_space) {
+                        if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
+                            let pages =
+                                core::slice::from_raw_parts(page_phys_list, page_count as usize);
+                            let _ =
+                                crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages);
+                        }
                     }
                 }
+                *gpu_va_out = va;
+                NvStatus::OK.0
             }
-            *gpu_va_out = va;
-            NvStatus::OK.0
+            Err(st) => st.0,
         }
-        Err(st) => st.0,
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_memory_free(va_space: u64, gpu_va: u64) {
-    let _guard = LockGuard::acquire();
-    iface_mut().memory_free(va_space, gpu_va);
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().memory_free(va_space, gpu_va);
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_service_device_interrupts_rm(device: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().service_device_interrupts_rm(device).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().service_device_interrupts_rm(device).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_own_page_fault_intr(device: u64, own: bool) -> u32 {
-    if own {
-        // Yield hardware replayable fault buffer polling to stock nvidia-uvm.ko.
-        nv_rs_uvm_fault_poll_stop();
+    unsafe {
+        if own {
+            // Yield hardware replayable fault buffer polling to stock nvidia-uvm.ko.
+            nv_rs_uvm_fault_poll_stop();
+        }
+        let _guard = LockGuard::acquire();
+        iface_mut().own_page_fault_intr(device, own).0
     }
-    let _guard = LockGuard::acquire();
-    iface_mut().own_page_fault_intr(device, own).0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
     device: u64,
@@ -393,36 +432,40 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
     va_space_out: *mut u64,
     info_out: *mut UvmGpuAddressSpaceInfo,
 ) -> u32 {
-    if va_space_out.is_null() || info_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    match iface.address_space_create(device, va_base, va_size, enable_ats) {
-        Ok((handle, info)) => {
-            if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
-                if gpu_id != 0 {
-                    if let Some((pde3, pde0)) = crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
-                        iface.set_vas_hw_pdb(handle, pde3, pde0);
+    unsafe {
+        if va_space_out.is_null() || info_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        match iface.address_space_create(device, va_base, va_size, enable_ats) {
+            Ok((handle, info)) => {
+                if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
+                    if gpu_id != 0 {
+                        if let Some((pde3, pde0)) = crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
+                            iface.set_vas_hw_pdb(handle, pde3, pde0);
+                        }
                     }
                 }
+                *va_space_out = handle;
+                *info_out = info;
+                NvStatus::OK.0
             }
-            *va_space_out = handle;
-            *info_out = info;
-            NvStatus::OK.0
+            Err(st) => st.0,
         }
-        Err(st) => st.0,
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().address_space_destroy(va_space).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().address_space_destroy(va_space).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
     va_space: u64,
@@ -432,159 +475,166 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
     pasid: u32,
     dma_addr_out: *mut u64,
 ) -> u32 {
-    static mut UVM_INST_SCRATCH: [u64; 32] = [0; 32];
-    if dma_addr_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    let prev_hw = iface.vas_hw_info(va_space);
-    let user_vas = iface.vas_user_handles(va_space);
-    match iface.set_page_directory(
-        va_space,
-        phys_address,
-        num_entries,
-        vidmem_aperture,
-        pasid,
-    ) {
-        Ok(addr) => {
-            if let Some((user_client, user_va_space)) = user_vas {
-                let _ = crate::rmapi_node::set_vaspace_page_directory_full(
-                    user_client,
-                    user_va_space,
-                    Some(phys_address),
-                    num_entries,
-                    !vidmem_aperture,
-                );
-                if vidmem_aperture {
-                    iface.set_vas_hw_pde3(va_space, phys_address);
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if let Some((gpu_id, _, _, _)) = prev_hw {
-                    if gpu_id != 0 {
-                        crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address);
-                    }
-                }
-            } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
-                if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
-                    let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
-                    let n = iface.collect_vas_channel_insts(va_space, scratch);
-                    crate::rmapi_node::uvm_hw_set_page_directory(
-                        gpu_id,
-                        old_pde3,
-                        phys_address,
-                        vidmem_aperture,
-                        &scratch[..n],
+    unsafe {
+        static mut UVM_INST_SCRATCH: [u64; 32] = [0; 32];
+        if dma_addr_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        let prev_hw = iface.vas_hw_info(va_space);
+        let user_vas = iface.vas_user_handles(va_space);
+        match iface.set_page_directory(va_space, phys_address, num_entries, vidmem_aperture, pasid)
+        {
+            Ok(addr) => {
+                if let Some((user_client, user_va_space)) = user_vas {
+                    let _ = crate::rmapi_node::set_vaspace_page_directory_full(
+                        user_client,
+                        user_va_space,
+                        Some(phys_address),
+                        num_entries,
+                        !vidmem_aperture,
                     );
                     if vidmem_aperture {
                         iface.set_vas_hw_pde3(va_space, phys_address);
                     }
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if let Some((gpu_id, _, _, _)) = prev_hw {
+                        if gpu_id != 0 {
+                            crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address);
+                        }
+                    }
+                } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
+                    if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {
+                        let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
+                        let n = iface.collect_vas_channel_insts(va_space, scratch);
+                        crate::rmapi_node::uvm_hw_set_page_directory(
+                            gpu_id,
+                            old_pde3,
+                            phys_address,
+                            vidmem_aperture,
+                            &scratch[..n],
+                        );
+                        if vidmem_aperture {
+                            iface.set_vas_hw_pde3(va_space, phys_address);
+                        }
+                    }
                 }
+                *dma_addr_out = addr;
+                NvStatus::OK.0
             }
-            *dma_addr_out = addr;
-            NvStatus::OK.0
+            Err(st) => st.0,
         }
-        Err(st) => st.0,
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    if let Some((user_client, user_va_space)) = iface.vas_user_handles(va_space) {
-        let _ = crate::rmapi_node::set_vaspace_page_directory_full(
-            user_client,
-            user_va_space,
-            None,
-            0,
-            false,
-        );
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        if let Some((user_client, user_va_space)) = iface.vas_user_handles(va_space) {
+            let _ = crate::rmapi_node::set_vaspace_page_directory_full(
+                user_client,
+                user_va_space,
+                None,
+                0,
+                false,
+            );
+        }
+        iface.unset_page_directory(va_space).0
     }
-    iface.unset_page_directory(va_space).0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_p2p_object_create(
     dev1: u64,
     dev2: u64,
     p2p_handle_out: *mut u32,
 ) -> u32 {
-    if p2p_handle_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    let hw_pair = match (iface.device_hw_ids(dev1), iface.device_hw_ids(dev2)) {
-        (Some((g1, _)), Some((g2, _))) if g1 != 0 && g2 != 0 && g1 != g2 => Some((g1, g2)),
-        _ => None,
-    };
-    if let Some((g1, g2)) = hw_pair {
-        if crate::rmapi_node::setup_p2p_mailbox_pair(g1, g2).is_none() {
-            return NV_ERR_NOT_SUPPORTED.0;
+    unsafe {
+        if p2p_handle_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-    }
-    match iface.p2p_object_create(dev1, dev2) {
-        Ok(h) => {
-            *p2p_handle_out = h;
-            NvStatus::OK.0
-        }
-        Err(st) => {
-            if let Some((g1, g2)) = hw_pair {
-                crate::rmapi_node::teardown_p2p_mailbox_pair(g1, g2);
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        let hw_pair = match (iface.device_hw_ids(dev1), iface.device_hw_ids(dev2)) {
+            (Some((g1, _)), Some((g2, _))) if g1 != 0 && g2 != 0 && g1 != g2 => Some((g1, g2)),
+            _ => None,
+        };
+        if let Some((g1, g2)) = hw_pair {
+            if crate::rmapi_node::setup_p2p_mailbox_pair(g1, g2).is_none() {
+                return NV_ERR_NOT_SUPPORTED.0;
             }
-            st.0
+        }
+        match iface.p2p_object_create(dev1, dev2) {
+            Ok(h) => {
+                *p2p_handle_out = h;
+                NvStatus::OK.0
+            }
+            Err(st) => {
+                if let Some((g1, g2)) = hw_pair {
+                    crate::rmapi_node::teardown_p2p_mailbox_pair(g1, g2);
+                }
+                st.0
+            }
         }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_p2p_object_destroy(session: u64, p2p_handle: u32) -> u32 {
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    if let Some((dev1, dev2)) = iface.p2p_object_devices(session, p2p_handle) {
-        if let (Some((g1, _)), Some((g2, _))) =
-            (iface.device_hw_ids(dev1), iface.device_hw_ids(dev2))
-        {
-            if g1 != 0 && g2 != 0 && g1 != g2 {
-                crate::rmapi_node::teardown_p2p_mailbox_pair(g1, g2);
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        if let Some((dev1, dev2)) = iface.p2p_object_devices(session, p2p_handle) {
+            if let (Some((g1, _)), Some((g2, _))) =
+                (iface.device_hw_ids(dev1), iface.device_hw_ids(dev2))
+            {
+                if g1 != 0 && g2 != 0 && g1 != g2 {
+                    crate::rmapi_node::teardown_p2p_mailbox_pair(g1, g2);
+                }
             }
         }
+        iface.p2p_object_destroy(session, p2p_handle).0
     }
-    iface.p2p_object_destroy(session, p2p_handle).0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_tsg_allocate(
     va_space: u64,
     params: *const UvmGpuTsgAllocParams,
     tsg_out: *mut u64,
 ) -> u32 {
-    if params.is_null() || tsg_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().tsg_allocate(va_space, *params) {
-        Ok(h) => {
-            *tsg_out = h;
-            NvStatus::OK.0
+    unsafe {
+        if params.is_null() || tsg_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().tsg_allocate(va_space, *params) {
+            Ok(h) => {
+                *tsg_out = h;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_tsg_destroy(tsg: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().tsg_destroy(tsg).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().tsg_destroy(tsg).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
     tsg: u64,
@@ -597,214 +647,239 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
     hw_chid_out: *mut u32,
     bar0_vaddr_out: *mut u64,
 ) -> u32 {
-    if params.is_null()
-        || channel_out.is_null()
-        || hw_runlist_out.is_null()
-        || hw_chid_out.is_null()
-        || bar0_vaddr_out.is_null()
-    {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    let p = *params;
-    match iface.channel_allocate(tsg, p) {
-        Ok(h) => {
-            let mut out_runlist = 1u32;
-            let mut out_chid = (h & 0xfff) as u32;
-            let mut out_bar0 = 0u64;
-            if userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0 {
-                if let Some((_vas, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) =
-                    iface.tsg_hw_info(tsg)
-                {
-                    if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
-                        if let (Some(gpfifo_va), Some(hw_chid)) = (
-                            iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
-                            iface.channel_hw_chid(h),
-                        ) {
-                            let _ = crate::rmapi_node::uvm_hw_map_range(
-                                gpu_id,
-                                pde3,
-                                pde0,
-                                gpfifo_va,
-                                gpfifo_phys,
-                                gpfifo_bytes,
-                                false,
-                            );
-                            if let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
-                                gpu_id,
-                                u32::from(hw_chid),
-                                pde3,
-                                gpfifo_va,
-                                p.num_gp_fifo_entries,
-                                userd_phys,
+    unsafe {
+        if params.is_null()
+            || channel_out.is_null()
+            || hw_runlist_out.is_null()
+            || hw_chid_out.is_null()
+            || bar0_vaddr_out.is_null()
+        {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        let p = *params;
+        match iface.channel_allocate(tsg, p) {
+            Ok(h) => {
+                let mut out_runlist = 1u32;
+                let mut out_chid = (h & 0xfff) as u32;
+                let mut out_bar0 = 0u64;
+                if userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0 {
+                    if let Some((_vas, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) =
+                        iface.tsg_hw_info(tsg)
+                    {
+                        if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
+                            if let (Some(gpfifo_va), Some(hw_chid)) = (
+                                iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
+                                iface.channel_hw_chid(h),
                             ) {
-                                let _ = iface.channel_set_hw(
-                                    h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys,
-                                );
-                                let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-                                let n = iface.collect_runlist_channels(gpu_id, runlist, scratch);
-                                crate::rmapi_node::uvm_hw_submit_ce_runlist(
+                                let _ = crate::rmapi_node::uvm_hw_map_range(
                                     gpu_id,
-                                    runlist,
-                                    &scratch[..n],
+                                    pde3,
+                                    pde0,
+                                    gpfifo_va,
+                                    gpfifo_phys,
+                                    gpfifo_bytes,
+                                    false,
                                 );
-                                out_runlist = runlist;
-                                out_chid = u32::from(hw_chid);
-                                out_bar0 = bar0 as u64;
+                                if let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
+                                    gpu_id,
+                                    u32::from(hw_chid),
+                                    pde3,
+                                    gpfifo_va,
+                                    p.num_gp_fifo_entries,
+                                    userd_phys,
+                                ) {
+                                    let _ = iface.channel_set_hw(
+                                        h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys,
+                                    );
+                                    let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
+                                    let n =
+                                        iface.collect_runlist_channels(gpu_id, runlist, scratch);
+                                    crate::rmapi_node::uvm_hw_submit_ce_runlist(
+                                        gpu_id,
+                                        runlist,
+                                        &scratch[..n],
+                                    );
+                                    out_runlist = runlist;
+                                    out_chid = u32::from(hw_chid);
+                                    out_bar0 = bar0 as u64;
+                                }
                             }
                         }
                     }
                 }
+                *channel_out = h;
+                *hw_runlist_out = out_runlist;
+                *hw_chid_out = out_chid;
+                *bar0_vaddr_out = out_bar0;
+                NvStatus::OK.0
             }
-            *channel_out = h;
-            *hw_runlist_out = out_runlist;
-            *hw_chid_out = out_chid;
-            *bar0_vaddr_out = out_bar0;
-            NvStatus::OK.0
+            Err(st) => st.0,
         }
-        Err(st) => st.0,
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_channel_destroy(channel: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    let hw_info = iface.channel_hw_info(channel);
-    if let Some((gpu_id, _runlist, hw_tsg_id, hw_chid)) = hw_info {
-        crate::rmapi_node::uvm_hw_disable_preempt_ce_channel(
-            gpu_id,
-            u32::from(hw_tsg_id),
-            u32::from(hw_chid),
-        );
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        let hw_info = iface.channel_hw_info(channel);
+        if let Some((gpu_id, _runlist, hw_tsg_id, hw_chid)) = hw_info {
+            crate::rmapi_node::uvm_hw_disable_preempt_ce_channel(
+                gpu_id,
+                u32::from(hw_tsg_id),
+                u32::from(hw_chid),
+            );
+        }
+        let st = iface.channel_destroy(channel).0;
+        if let Some((gpu_id, runlist, _hw_tsg_id, hw_chid)) = hw_info {
+            let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
+            let n = iface.collect_runlist_channels(gpu_id, runlist, scratch);
+            crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, runlist, &scratch[..n]);
+            crate::rmapi_node::uvm_hw_finish_unbind_ce_channel(gpu_id, u32::from(hw_chid));
+        }
+        st
     }
-    let st = iface.channel_destroy(channel).0;
-    if let Some((gpu_id, runlist, _hw_tsg_id, hw_chid)) = hw_info {
-        let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-        let n = iface.collect_runlist_channels(gpu_id, runlist, scratch);
-        crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, runlist, &scratch[..n]);
-        crate::rmapi_node::uvm_hw_finish_unbind_ce_channel(gpu_id, u32::from(hw_chid));
-    }
-    st
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_paging_channel_allocate(
     device: u64,
     params: *const UvmGpuPagingChannelAllocParams,
     channel_out: *mut u64,
 ) -> u32 {
-    if params.is_null() || channel_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().paging_channel_allocate(device, *params) {
-        Ok(h) => {
-            *channel_out = h;
-            NvStatus::OK.0
+    unsafe {
+        if params.is_null() || channel_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().paging_channel_allocate(device, *params) {
+            Ok(h) => {
+                *channel_out = h;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_paging_channel_destroy(channel: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().paging_channel_destroy(channel).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().paging_channel_destroy(channel).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_toggle_prefetch_faults(device: u64, enable: bool) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().toggle_prefetch_faults(device, enable).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().toggle_prefetch_faults(device, enable).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_report_fatal_error(error: u32) {
-    let _guard = LockGuard::acquire();
-    iface_mut().report_fatal_error(NvStatus(error));
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().report_fatal_error(NvStatus(error));
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_init_access_cntr_info(
     device: u64,
     out_info: *mut UvmGpuAccessCntrInfo,
 ) -> u32 {
-    if out_info.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().init_access_cntr_info(device) {
-        Ok(info) => {
-            *out_info = info;
-            NvStatus::OK.0
+    unsafe {
+        if out_info.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().init_access_cntr_info(device) {
+            Ok(info) => {
+                *out_info = info;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_destroy_access_cntr_info(device: u64, handle: u32) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().destroy_access_cntr_info(device, handle).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().destroy_access_cntr_info(device, handle).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_enable_access_cntr(
     device: u64,
     handle: u32,
     config: *const UvmGpuAccessCntrConfig,
 ) -> u32 {
-    if config.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
+    unsafe {
+        if config.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let _guard = LockGuard::acquire();
+        iface_mut().enable_access_cntr(device, handle, *config).0
     }
-    let _guard = LockGuard::acquire();
-    iface_mut().enable_access_cntr(device, handle, *config).0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_disable_access_cntr(device: u64, handle: u32) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().disable_access_cntr(device, handle).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().disable_access_cntr(device, handle).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_flush_replayable_fault_buffer(device: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().flush_replayable_fault_buffer(device).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().flush_replayable_fault_buffer(device).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_has_pending_non_replayable_faults(
     device: u64,
     out_pending: *mut bool,
 ) -> u32 {
-    if out_pending.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().has_pending_non_replayable_faults(device) {
-        Ok(p) => {
-            *out_pending = p;
-            NvStatus::OK.0
+    unsafe {
+        if out_pending.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().has_pending_non_replayable_faults(device) {
+            Ok(p) => {
+                *out_pending = p;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_dup_address_space(
     device: u64,
@@ -813,21 +888,23 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_address_space(
     va_space_out: *mut u64,
     info_out: *mut UvmGpuAddressSpaceInfo,
 ) -> u32 {
-    if va_space_out.is_null() || info_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().dup_address_space(device, user_client, user_va_space) {
-        Ok((h, info)) => {
-            *va_space_out = h;
-            *info_out = info;
-            NvStatus::OK.0
+    unsafe {
+        if va_space_out.is_null() || info_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().dup_address_space(device, user_client, user_va_space) {
+            Ok((h, info)) => {
+                *va_space_out = h;
+                *info_out = info;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_dup_allocation(
     src_va_space: u64,
@@ -836,20 +913,23 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_allocation(
     dst_va_alignment: u64,
     dst_address_out: *mut u64,
 ) -> u32 {
-    if dst_address_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().dup_allocation(src_va_space, src_address, dst_va_space, dst_va_alignment) {
-        Ok(addr) => {
-            *dst_address_out = addr;
-            NvStatus::OK.0
+    unsafe {
+        if dst_address_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().dup_allocation(src_va_space, src_address, dst_va_space, dst_va_alignment)
+        {
+            Ok(addr) => {
+                *dst_address_out = addr;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
     device: u64,
@@ -865,79 +945,83 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
     size_out: *mut u64,
     uuid_out: *mut u8,
 ) -> u32 {
-    if duped_handle_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    #[cfg(not(nv_rs_edu_guest))]
-    let mem_lookup = crate::rmapi_node::lookup_memory(user_client, user_memory);
-    #[cfg(nv_rs_edu_guest)]
-    let mem_lookup: Option<(bool, u32, u64, u64, u8)> = None;
-
-    match iface.dup_memory(device, user_client, user_memory) {
-        Ok(h) => {
-            *duped_handle_out = h;
-            let (kind, sysmem, dev_desc, contig, page_size, phys_addr, size, uuid) =
-                if let Some((is_video, mem_gpu_id, token_or_vram, sz, pte_kind)) = mem_lookup {
-                    let uuid = iface
-                        .gpu_uuid_by_id(mem_gpu_id)
-                        .or_else(|| iface.device_uuid(device))
-                        .unwrap_or([0u8; 16]);
-                    (
-                        u32::from(pte_kind),
-                        u8::from(!is_video),
-                        1u8,
-                        u8::from(is_video),
-                        4096u64,
-                        if is_video { token_or_vram } else { 0 },
-                        sz,
-                        uuid,
-                    )
-                } else {
-                    let uuid = iface.device_uuid(device).unwrap_or([0u8; 16]);
-                    (0, 1, 1, 0, 4096, 0, 4096, uuid)
-                };
-            if !kind_out.is_null() {
-                *kind_out = kind;
-            }
-            if !sysmem_out.is_null() {
-                *sysmem_out = sysmem;
-            }
-            if !dev_desc_out.is_null() {
-                *dev_desc_out = dev_desc;
-            }
-            if !contig_out.is_null() {
-                *contig_out = contig;
-            }
-            if !page_size_out.is_null() {
-                *page_size_out = page_size;
-            }
-            if !phys_addr_out.is_null() {
-                *phys_addr_out = phys_addr;
-            }
-            if !size_out.is_null() {
-                *size_out = size;
-            }
-            if !uuid_out.is_null() {
-                for (i, &b) in uuid.iter().enumerate() {
-                    *uuid_out.add(i) = b;
-                }
-            }
-            NvStatus::OK.0
+    unsafe {
+        if duped_handle_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        let mem_lookup = crate::rmapi_node::lookup_memory(user_client, user_memory);
+        #[cfg(nv_rs_edu_guest)]
+        let mem_lookup: Option<(bool, u32, u64, u64, u8)> = None;
+
+        match iface.dup_memory(device, user_client, user_memory) {
+            Ok(h) => {
+                *duped_handle_out = h;
+                let (kind, sysmem, dev_desc, contig, page_size, phys_addr, size, uuid) =
+                    if let Some((is_video, mem_gpu_id, token_or_vram, sz, pte_kind)) = mem_lookup {
+                        let uuid = iface
+                            .gpu_uuid_by_id(mem_gpu_id)
+                            .or_else(|| iface.device_uuid(device))
+                            .unwrap_or([0u8; 16]);
+                        (
+                            u32::from(pte_kind),
+                            u8::from(!is_video),
+                            1u8,
+                            u8::from(is_video),
+                            4096u64,
+                            if is_video { token_or_vram } else { 0 },
+                            sz,
+                            uuid,
+                        )
+                    } else {
+                        let uuid = iface.device_uuid(device).unwrap_or([0u8; 16]);
+                        (0, 1, 1, 0, 4096, 0, 4096, uuid)
+                    };
+                if !kind_out.is_null() {
+                    *kind_out = kind;
+                }
+                if !sysmem_out.is_null() {
+                    *sysmem_out = sysmem;
+                }
+                if !dev_desc_out.is_null() {
+                    *dev_desc_out = dev_desc;
+                }
+                if !contig_out.is_null() {
+                    *contig_out = contig;
+                }
+                if !page_size_out.is_null() {
+                    *page_size_out = page_size;
+                }
+                if !phys_addr_out.is_null() {
+                    *phys_addr_out = phys_addr;
+                }
+                if !size_out.is_null() {
+                    *size_out = size;
+                }
+                if !uuid_out.is_null() {
+                    for (i, &b) in uuid.iter().enumerate() {
+                        *uuid_out.add(i) = b;
+                    }
+                }
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_free_duped_handle(device: u64, duped_handle: u32) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().free_duped_handle(device, duped_handle).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().free_duped_handle(device, duped_handle).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_memory_cpu_map(
     va_space: u64,
@@ -945,27 +1029,31 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_cpu_map(
     length: u64,
     cpu_ptr_out: *mut u64,
 ) -> u32 {
-    if cpu_ptr_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().memory_cpu_map(va_space, gpu_va, length) {
-        Ok(p) => {
-            *cpu_ptr_out = p;
-            NvStatus::OK.0
+    unsafe {
+        if cpu_ptr_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().memory_cpu_map(va_space, gpu_va, length) {
+            Ok(p) => {
+                *cpu_ptr_out = p;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_memory_cpu_unmap(va_space: u64, cpu_ptr: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().memory_cpu_unmap(va_space, cpu_ptr).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().memory_cpu_unmap(va_space, cpu_ptr).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
     va_space: u64,
@@ -981,66 +1069,68 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
     ctx_size_out: *mut u64,
     uuid_out: *mut u8,
 ) -> u32 {
-    if retained_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    match iface.retain_channel(va_space, user_client, user_channel) {
-        Ok(h) => {
-            *retained_out = h;
-            #[cfg(not(nv_rs_edu_guest))]
-            let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
-                Ok(v) => Some(v),
-                Err(st) if st == NvStatus(0x65) => {
-                    let _ = iface.release_channel(h);
-                    *retained_out = 0;
-                    return st.0;
-                }
-                Err(_) => None,
-            };
-            #[cfg(nv_rs_edu_guest)]
-            let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
-            let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
-                ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
-            let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
-            if !inst_base_out.is_null() {
-                *inst_base_out = inst_addr;
-            }
-            if !runlist_out.is_null() {
-                *runlist_out = runlist_id;
-            }
-            if !chid_out.is_null() {
-                *chid_out = chid;
-            }
-            if !tsg_id_out.is_null() {
-                *tsg_id_out = group_id;
-            }
-            if !engine_type_out.is_null() {
-                *engine_type_out = engine_type;
-            }
-            if !ctx_vram_out.is_null() {
-                *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
-            }
-            if !ctx_size_out.is_null() {
-                *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
-            }
-            if !uuid_out.is_null() {
-                let uuid = iface
-                    .vas_hw_info(va_space)
-                    .and_then(|(gid, _, _, _)| iface.gpu_uuid_by_id(gid))
-                    .unwrap_or([0u8; 16]);
-                for (i, &b) in uuid.iter().enumerate() {
-                    *uuid_out.add(i) = b;
-                }
-            }
-            NvStatus::OK.0
+    unsafe {
+        if retained_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        match iface.retain_channel(va_space, user_client, user_channel) {
+            Ok(h) => {
+                *retained_out = h;
+                #[cfg(not(nv_rs_edu_guest))]
+                let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
+                    Ok(v) => Some(v),
+                    Err(st) if st == NvStatus(0x65) => {
+                        let _ = iface.release_channel(h);
+                        *retained_out = 0;
+                        return st.0;
+                    }
+                    Err(_) => None,
+                };
+                #[cfg(nv_rs_edu_guest)]
+                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
+                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
+                    ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
+                let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
+                if !inst_base_out.is_null() {
+                    *inst_base_out = inst_addr;
+                }
+                if !runlist_out.is_null() {
+                    *runlist_out = runlist_id;
+                }
+                if !chid_out.is_null() {
+                    *chid_out = chid;
+                }
+                if !tsg_id_out.is_null() {
+                    *tsg_id_out = group_id;
+                }
+                if !engine_type_out.is_null() {
+                    *engine_type_out = engine_type;
+                }
+                if !ctx_vram_out.is_null() {
+                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                }
+                if !ctx_size_out.is_null() {
+                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                }
+                if !uuid_out.is_null() {
+                    let uuid = iface
+                        .vas_hw_info(va_space)
+                        .and_then(|(gid, _, _, _)| iface.gpu_uuid_by_id(gid))
+                        .unwrap_or([0u8; 16]);
+                    for (i, &b) in uuid.iter().enumerate() {
+                        *uuid_out.add(i) = b;
+                    }
+                }
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
     retained_channel: u64,
@@ -1048,66 +1138,72 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
     resource_vas: *const u64,
     count: u32,
 ) -> u32 {
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    let st = iface.bind_channel_resources(retained_channel, count);
-    if st != NvStatus::OK {
-        return st.0;
-    }
-    #[cfg(not(nv_rs_edu_guest))]
-    if let Some((va_space, user_client, user_channel)) =
-        iface.retained_channel_info(retained_channel)
-    {
-        let mut res_pairs = [(0u32, 0u64); 4];
-        let n = if !resource_ids.is_null() && !resource_vas.is_null() {
-            (count as usize).min(res_pairs.len())
-        } else {
-            0
-        };
-        for (i, slot) in res_pairs.iter_mut().take(n).enumerate() {
-            *slot = (*resource_ids.add(i), *resource_vas.add(i));
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        let st = iface.bind_channel_resources(retained_channel, count);
+        if st != NvStatus::OK {
+            return st.0;
         }
-        let (bind_st, gpu_id) =
-            crate::rmapi_node::bind_channel_context(user_client, user_channel, &res_pairs[..n]);
-        if bind_st != NvStatus::OK {
-            return bind_st.0;
-        }
-        if n > 0 {
-            if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
-                if gpu_id != 0 && pde3 != 0 {
-                    crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3);
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some((va_space, user_client, user_channel)) =
+            iface.retained_channel_info(retained_channel)
+        {
+            let mut res_pairs = [(0u32, 0u64); 4];
+            let n = if !resource_ids.is_null() && !resource_vas.is_null() {
+                (count as usize).min(res_pairs.len())
+            } else {
+                0
+            };
+            for (i, slot) in res_pairs.iter_mut().take(n).enumerate() {
+                *slot = (*resource_ids.add(i), *resource_vas.add(i));
+            }
+            let (bind_st, gpu_id) =
+                crate::rmapi_node::bind_channel_context(user_client, user_channel, &res_pairs[..n]);
+            if bind_st != NvStatus::OK {
+                return bind_st.0;
+            }
+            if n > 0 {
+                if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
+                    if gpu_id != 0 && pde3 != 0 {
+                        crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3);
+                    }
                 }
             }
         }
+        NvStatus::OK.0
     }
-    NvStatus::OK.0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
     retained_channel: u64,
     immediate: bool,
 ) -> u32 {
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    #[cfg(not(nv_rs_edu_guest))]
-    if let Some((_va_space, user_client, user_channel)) =
-        iface.retained_channel_info(retained_channel)
-    {
-        crate::rmapi_node::stop_channel_context(user_client, user_channel);
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some((_va_space, user_client, user_channel)) =
+            iface.retained_channel_info(retained_channel)
+        {
+            crate::rmapi_node::stop_channel_context(user_client, user_channel);
+        }
+        iface.stop_channel(retained_channel, immediate).0
     }
-    iface.stop_channel(retained_channel, immediate).0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_release_channel(retained_channel: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().release_channel(retained_channel).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().release_channel(retained_channel).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_paging_channels_map(
     src_va_space: u64,
@@ -1115,105 +1211,121 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_paging_channels_map(
     device: u64,
     dst_address_out: *mut u64,
 ) -> u32 {
-    if dst_address_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().paging_channels_map(src_va_space, src_address, device) {
-        Ok(addr) => {
-            *dst_address_out = addr;
-            NvStatus::OK.0
+    unsafe {
+        if dst_address_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().paging_channels_map(src_va_space, src_address, device) {
+            Ok(addr) => {
+                *dst_address_out = addr;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_paging_channels_unmap(
     src_va_space: u64,
     device: u64,
 ) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().paging_channels_unmap(src_va_space, device).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().paging_channels_unmap(src_va_space, device).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_paging_channel_push_stream(
     channel: u64,
     method_stream: *const u8,
     method_stream_size: usize,
 ) -> u32 {
-    if method_stream.is_null() && method_stream_size != 0 {
-        return NvStatus::INVALID_ARGUMENT.0;
+    unsafe {
+        if method_stream.is_null() && method_stream_size != 0 {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let bytes = if method_stream_size == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(method_stream, method_stream_size)
+        };
+        let _guard = LockGuard::acquire();
+        iface_mut().paging_channel_push_stream(channel, bytes).0
     }
-    let bytes = if method_stream_size == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(method_stream, method_stream_size)
-    };
-    let _guard = LockGuard::acquire();
-    iface_mut().paging_channel_push_stream(channel, bytes).0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_report_non_replayable_fault(device: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().report_non_replayable_fault(device).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().report_non_replayable_fault(device).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_non_replayable_faults(
     device: u64,
     count_out: *mut u32,
 ) -> u32 {
-    if count_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().get_non_replayable_faults(device) {
-        Ok(n) => {
-            *count_out = n;
-            NvStatus::OK.0
+    unsafe {
+        if count_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().get_non_replayable_faults(device) {
+            Ok(n) => {
+                *count_out = n;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_pma_object(device: u64, pma_out: *mut u64) -> u32 {
-    if pma_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().get_pma_object(device) {
-        Ok(p) => {
-            *pma_out = p;
-            NvStatus::OK.0
+    unsafe {
+        if pma_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().get_pma_object(device) {
+            Ok(p) => {
+                *pma_out = p;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_pma_register_eviction_callbacks(cookie: usize) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().pma_register_eviction_callbacks(cookie).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().pma_register_eviction_callbacks(cookie).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_pma_unregister_eviction_callbacks() {
-    let _guard = LockGuard::acquire();
-    iface_mut().pma_unregister_eviction_callbacks();
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().pma_unregister_eviction_callbacks();
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_init_fault_info(
     device: u64,
@@ -1223,40 +1335,46 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_init_fault_info(
     ring_cpu_out: *mut u64,
     handle_out: *mut u32,
 ) -> u32 {
-    if replayable_sz_out.is_null()
-        || non_replayable_sz_out.is_null()
-        || bar0_vaddr_out.is_null()
-        || ring_cpu_out.is_null()
-        || handle_out.is_null()
-    {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    match iface.init_fault_info(device) {
-        Ok((r, nr)) => {
-            let (bar0, ring_cpu, handle) = iface
-                .device_live_fault_backing(device)
-                .unwrap_or((0, 0, (device as u32) | 0x4600_0000));
-            *replayable_sz_out = r;
-            *non_replayable_sz_out = nr;
-            *bar0_vaddr_out = bar0 as u64;
-            *ring_cpu_out = ring_cpu as u64;
-            *handle_out = handle;
-            NvStatus::OK.0
+    unsafe {
+        if replayable_sz_out.is_null()
+            || non_replayable_sz_out.is_null()
+            || bar0_vaddr_out.is_null()
+            || ring_cpu_out.is_null()
+            || handle_out.is_null()
+        {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        match iface.init_fault_info(device) {
+            Ok((r, nr)) => {
+                let (bar0, ring_cpu, handle) = iface.device_live_fault_backing(device).unwrap_or((
+                    0,
+                    0,
+                    (device as u32) | 0x4600_0000,
+                ));
+                *replayable_sz_out = r;
+                *non_replayable_sz_out = nr;
+                *bar0_vaddr_out = bar0 as u64;
+                *ring_cpu_out = ring_cpu as u64;
+                *handle_out = handle;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_destroy_fault_info(device: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().destroy_fault_info(device).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().destroy_fault_info(device).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
     va_space: u64,
@@ -1272,94 +1390,103 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
     num_written_out: *mut u64,
     num_remaining_out: *mut u64,
 ) -> u32 {
-    if num_written_out.is_null() || num_remaining_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    if let Err(st) = iface.get_external_alloc_ptes(va_space, duped_handle, offset, size) {
-        return st.0;
-    }
-    let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
-        mapping_page_size
-    } else {
-        4096
-    };
-    let total_ptes = size / page_size;
-    let cap_ptes = pte_buf_bytes / 8;
-    let to_write = if pte_buf.is_null() {
-        0
-    } else {
-        total_ptes.min(cap_ptes)
-    };
-    #[cfg(not(nv_rs_edu_guest))]
-    if to_write > 0 {
-        use nv_rs_core::uvm::mmu_v2;
-        let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
-        if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
-            if let Some((is_video, mem_gpu_id, token_or_vram, _total_sz, obj_kind)) =
-                crate::rmapi_node::lookup_memory(user_client, user_obj)
-            {
-                let is_peer_vram =
-                    is_video && vas_gpu_id != 0 && mem_gpu_id != 0 && vas_gpu_id != mem_gpu_id;
-                let peer_id = if is_peer_vram {
-                    let Some(pid) = crate::rmapi_node::ensure_p2p_peer_id(vas_gpu_id, mem_gpu_id)
-                    else {
-                        return NV_ERR_NOT_SUPPORTED.0;
-                    };
-                    pid
-                } else {
-                    0
-                };
-                let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
-                    mapping_type,
-                    caching_type,
-                    is_video && !is_peer_vram,
-                );
-                if is_peer_vram {
-                    // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
-                    // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
-                    // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
-                    cached = false;
-                    let has_nvlink = crate::rmapi_node::nvlink_link_count(vas_gpu_id, mem_gpu_id)
-                        > 0
-                        && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
-                    prot = mmu_v2::peer_protection(prot, has_nvlink);
-                }
-                let kind = if is_peer_vram {
-                    mmu_v2::PTE_KIND_PITCH
-                } else if format_type == 1 {
-                    mmu_v2::PTE_KIND_GENERIC_16BX2
-                } else {
-                    u64::from(obj_kind)
-                };
-                for i in 0..to_write {
-                    let byte_off = offset + i * page_size;
-                    let phys = if is_video {
-                        token_or_vram + byte_off
+    unsafe {
+        if num_written_out.is_null() || num_remaining_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        if let Err(st) = iface.get_external_alloc_ptes(va_space, duped_handle, offset, size) {
+            return st.0;
+        }
+        let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
+            mapping_page_size
+        } else {
+            4096
+        };
+        let total_ptes = size / page_size;
+        let cap_ptes = pte_buf_bytes / 8;
+        let to_write = if pte_buf.is_null() {
+            0
+        } else {
+            total_ptes.min(cap_ptes)
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        if to_write > 0 {
+            use nv_rs_core::uvm::mmu_v2;
+            let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
+            if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
+                if let Some((is_video, mem_gpu_id, token_or_vram, _total_sz, obj_kind)) =
+                    crate::rmapi_node::lookup_memory(user_client, user_obj)
+                {
+                    let is_peer_vram =
+                        is_video && vas_gpu_id != 0 && mem_gpu_id != 0 && vas_gpu_id != mem_gpu_id;
+                    let peer_id = if is_peer_vram {
+                        let Some(pid) =
+                            crate::rmapi_node::ensure_p2p_peer_id(vas_gpu_id, mem_gpu_id)
+                        else {
+                            return NV_ERR_NOT_SUPPORTED.0;
+                        };
+                        pid
                     } else {
-                        let mut p = 0u64;
-                        if nv_rs_rmapi_os_page_dma(vas_gpu_id, token_or_vram, byte_off / 4096, &mut p) != 0 {
-                            return NvStatus::INVALID_ARGUMENT.0;
-                        }
-                        p
+                        0
                     };
-                    let pte = if is_peer_vram {
-                        mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind)
+                    let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
+                        mapping_type,
+                        caching_type,
+                        is_video && !is_peer_vram,
+                    );
+                    if is_peer_vram {
+                        // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
+                        // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
+                        // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
+                        cached = false;
+                        let has_nvlink =
+                            crate::rmapi_node::nvlink_link_count(vas_gpu_id, mem_gpu_id) > 0
+                                && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
+                        prot = mmu_v2::peer_protection(prot, has_nvlink);
+                    }
+                    let kind = if is_peer_vram {
+                        mmu_v2::PTE_KIND_PITCH
+                    } else if format_type == 1 {
+                        mmu_v2::PTE_KIND_GENERIC_16BX2
                     } else {
-                        mmu_v2::make_pte_4k_kind(phys, is_video, prot, cached, kind)
+                        u64::from(obj_kind)
                     };
-                    *pte_buf.add(i as usize) = pte;
+                    for i in 0..to_write {
+                        let byte_off = offset + i * page_size;
+                        let phys = if is_video {
+                            token_or_vram + byte_off
+                        } else {
+                            let mut p = 0u64;
+                            if nv_rs_rmapi_os_page_dma(
+                                vas_gpu_id,
+                                token_or_vram,
+                                byte_off / 4096,
+                                &mut p,
+                            ) != 0
+                            {
+                                return NvStatus::INVALID_ARGUMENT.0;
+                            }
+                            p
+                        };
+                        let pte = if is_peer_vram {
+                            mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind)
+                        } else {
+                            mmu_v2::make_pte_4k_kind(phys, is_video, prot, cached, kind)
+                        };
+                        *pte_buf.add(i as usize) = pte;
+                    }
                 }
             }
         }
+        *num_written_out = to_write;
+        *num_remaining_out = total_ptes.saturating_sub(to_write);
+        NvStatus::OK.0
     }
-    *num_written_out = to_write;
-    *num_remaining_out = total_ptes.saturating_sub(to_write);
-    NvStatus::OK.0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
     va_space: u64,
@@ -1372,55 +1499,63 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
     num_written_out: *mut u64,
     num_remaining_out: *mut u64,
 ) -> u32 {
-    if num_written_out.is_null() || num_remaining_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    if let Err(st) = iface.get_external_alloc_phys_addrs(va_space, duped_handle, offset, size) {
-        return st.0;
-    }
-    let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
-        mapping_page_size
-    } else {
-        4096
-    };
-    let total = size / page_size;
-    let cap = phys_buf_bytes / 8;
-    let to_write = if phys_buf.is_null() {
-        0
-    } else {
-        total.min(cap)
-    };
-    #[cfg(not(nv_rs_edu_guest))]
-    if to_write > 0 {
-        let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
-        if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
-            if let Some((is_video, _mem_gpu_id, token_or_vram, _total_sz, _kind)) =
-                crate::rmapi_node::lookup_memory(user_client, user_obj)
-            {
-                for i in 0..to_write {
-                    let byte_off = offset + i * page_size;
-                    let phys = if is_video {
-                        token_or_vram + byte_off
-                    } else {
-                        let mut p = 0u64;
-                        if nv_rs_rmapi_os_page_dma(vas_gpu_id, token_or_vram, byte_off / 4096, &mut p) != 0 {
-                            return NvStatus::INVALID_ARGUMENT.0;
-                        }
-                        p
-                    };
-                    *phys_buf.add(i as usize) = phys;
+    unsafe {
+        if num_written_out.is_null() || num_remaining_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        if let Err(st) = iface.get_external_alloc_phys_addrs(va_space, duped_handle, offset, size) {
+            return st.0;
+        }
+        let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
+            mapping_page_size
+        } else {
+            4096
+        };
+        let total = size / page_size;
+        let cap = phys_buf_bytes / 8;
+        let to_write = if phys_buf.is_null() {
+            0
+        } else {
+            total.min(cap)
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        if to_write > 0 {
+            let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
+            if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
+                if let Some((is_video, _mem_gpu_id, token_or_vram, _total_sz, _kind)) =
+                    crate::rmapi_node::lookup_memory(user_client, user_obj)
+                {
+                    for i in 0..to_write {
+                        let byte_off = offset + i * page_size;
+                        let phys = if is_video {
+                            token_or_vram + byte_off
+                        } else {
+                            let mut p = 0u64;
+                            if nv_rs_rmapi_os_page_dma(
+                                vas_gpu_id,
+                                token_or_vram,
+                                byte_off / 4096,
+                                &mut p,
+                            ) != 0
+                            {
+                                return NvStatus::INVALID_ARGUMENT.0;
+                            }
+                            p
+                        };
+                        *phys_buf.add(i as usize) = phys;
+                    }
                 }
             }
         }
+        *num_written_out = to_write;
+        *num_remaining_out = total.saturating_sub(to_write);
+        NvStatus::OK.0
     }
-    *num_written_out = to_write;
-    *num_remaining_out = total.saturating_sub(to_write);
-    NvStatus::OK.0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_channel_resource_ptes(
     va_space: u64,
@@ -1433,41 +1568,44 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_channel_resource_ptes(
     num_written_out: *mut u64,
     num_remaining_out: *mut u64,
 ) -> u32 {
-    if num_written_out.is_null() || num_remaining_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    if let Err(st) = iface_mut().get_channel_resource_ptes(va_space, resource_descriptor, offset, size)
-    {
-        return st.0;
-    }
-    let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
-        mapping_page_size
-    } else {
-        4096
-    };
-    let total_ptes = size / page_size;
-    let cap_ptes = pte_buf_bytes / 8;
-    let to_write = if pte_buf.is_null() {
-        0
-    } else {
-        total_ptes.min(cap_ptes)
-    };
-    if to_write > 0 {
-        use nv_rs_core::uvm::mmu_v2;
-        use nv_rs_core::uvm::va_space::Protection;
-        for i in 0..to_write {
-            let phys = resource_descriptor + offset + i * page_size;
-            let pte = mmu_v2::make_pte_4k(phys, true, Protection::ReadWriteAtomic, true);
-            *pte_buf.add(i as usize) = pte;
+    unsafe {
+        if num_written_out.is_null() || num_remaining_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
+        let _guard = LockGuard::acquire();
+        if let Err(st) =
+            iface_mut().get_channel_resource_ptes(va_space, resource_descriptor, offset, size)
+        {
+            return st.0;
+        }
+        let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
+            mapping_page_size
+        } else {
+            4096
+        };
+        let total_ptes = size / page_size;
+        let cap_ptes = pte_buf_bytes / 8;
+        let to_write = if pte_buf.is_null() {
+            0
+        } else {
+            total_ptes.min(cap_ptes)
+        };
+        if to_write > 0 {
+            use nv_rs_core::uvm::mmu_v2;
+            use nv_rs_core::uvm::va_space::Protection;
+            for i in 0..to_write {
+                let phys = resource_descriptor + offset + i * page_size;
+                let pte = mmu_v2::make_pte_4k(phys, true, Protection::ReadWriteAtomic, true);
+                *pte_buf.add(i as usize) = pte;
+            }
+        }
+        *num_written_out = to_write;
+        *num_remaining_out = total_ptes.saturating_sub(to_write);
+        NvStatus::OK.0
     }
-    *num_written_out = to_write;
-    *num_remaining_out = total_ptes.saturating_sub(to_write);
-    NvStatus::OK.0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_pma_alloc_pages(
     pma: u64,
@@ -1475,19 +1613,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_pma_alloc_pages(
     out_pages: *mut u64,
     page_count: usize,
 ) -> u32 {
-    if out_pages.is_null() && page_count != 0 {
-        return NvStatus::INVALID_ARGUMENT.0;
+    unsafe {
+        if out_pages.is_null() && page_count != 0 {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let pages = if page_count == 0 {
+            &mut []
+        } else {
+            slice::from_raw_parts_mut(out_pages, page_count)
+        };
+        let _guard = LockGuard::acquire();
+        iface_mut().pma_alloc_pages(pma, page_size, pages).0
     }
-    let pages = if page_count == 0 {
-        &mut []
-    } else {
-        slice::from_raw_parts_mut(out_pages, page_count)
-    };
-    let _guard = LockGuard::acquire();
-    iface_mut().pma_alloc_pages(pma, page_size, pages).0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_pma_pin_pages(
     pma: u64,
@@ -1495,19 +1635,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_pma_pin_pages(
     page_count: usize,
     page_size: u64,
 ) -> u32 {
-    if pages_ptr.is_null() && page_count != 0 {
-        return NvStatus::INVALID_ARGUMENT.0;
+    unsafe {
+        if pages_ptr.is_null() && page_count != 0 {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let pages = if page_count == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(pages_ptr, page_count)
+        };
+        let _guard = LockGuard::acquire();
+        iface_mut().pma_pin_pages(pma, pages, page_size).0
     }
-    let pages = if page_count == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(pages_ptr, page_count)
-    };
-    let _guard = LockGuard::acquire();
-    iface_mut().pma_pin_pages(pma, pages, page_size).0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_pma_free_pages(
     pma: u64,
@@ -1515,16 +1657,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_pma_free_pages(
     page_count: usize,
     page_size: u64,
 ) -> u32 {
-    if pages_ptr.is_null() && page_count != 0 {
-        return NvStatus::INVALID_ARGUMENT.0;
+    unsafe {
+        if pages_ptr.is_null() && page_count != 0 {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let pages = if page_count == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(pages_ptr, page_count)
+        };
+        let _guard = LockGuard::acquire();
+        iface_mut().pma_free_pages(pma, pages, page_size).0
     }
-    let pages = if page_count == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(pages_ptr, page_count)
-    };
-    let _guard = LockGuard::acquire();
-    iface_mut().pma_free_pages(pma, pages, page_size).0
 }
 
 // ============================================================================
@@ -1718,7 +1862,11 @@ fn aes256_expand_key(key: &[u8; 32], rk: &mut [u32; 60]) {
 fn gf_xtime(a: u8) -> u8 {
     let hi = a & 0x80;
     let s = a << 1;
-    if hi != 0 { s ^ 0x1b } else { s }
+    if hi != 0 {
+        s ^ 0x1b
+    } else {
+        s
+    }
 }
 
 #[inline(never)]
@@ -1868,72 +2016,74 @@ unsafe fn aes256_gcm_crypt(
     encrypt: bool,
     tag_out: &mut [u8; 16],
 ) {
-    let scratch = &mut *ptr::addr_of_mut!(CSL_SCRATCH);
-    aes256_expand_key(key, &mut scratch.aes_rk);
+    unsafe {
+        let scratch = &mut *ptr::addr_of_mut!(CSL_SCRATCH);
+        aes256_expand_key(key, &mut scratch.aes_rk);
 
-    let zero = [0u8; 16];
-    let mut h = [0u8; 16];
-    aes256_encrypt_block(&scratch.aes_rk, &zero, &mut h);
+        let zero = [0u8; 16];
+        let mut h = [0u8; 16];
+        aes256_encrypt_block(&scratch.aes_rk, &zero, &mut h);
 
-    let mut j0 = [0u8; 16];
-    let mut i = 0usize;
-    while i < 12 {
-        j0[i] = nonce[i];
-        i += 1;
-    }
-    j0[15] = 1;
-
-    let mut ghash = [0u8; 16];
-    ghash_update(&mut ghash, &h, aad);
-
-    if !encrypt {
-        ghash_update(&mut ghash, &h, input);
-    }
-
-    // GCTR starting at inc32(J0) = counter 2
-    let mut ctr = j0;
-    let mut ctr_val = 2u32;
-    let mut off = 0usize;
-    let mut ks = [0u8; 16];
-    while off < input.len() {
-        let cb = ctr_val.to_be_bytes();
-        ctr[12] = cb[0];
-        ctr[13] = cb[1];
-        ctr[14] = cb[2];
-        ctr[15] = cb[3];
-        aes256_encrypt_block(&scratch.aes_rk, &ctr, &mut ks);
-        let take = (input.len() - off).min(16);
-        let mut j = 0usize;
-        while j < take {
-            output[off + j] = input[off + j] ^ ks[j];
-            j += 1;
+        let mut j0 = [0u8; 16];
+        let mut i = 0usize;
+        while i < 12 {
+            j0[i] = nonce[i];
+            i += 1;
         }
-        off += 16;
-        ctr_val = ctr_val.wrapping_add(1);
-    }
+        j0[15] = 1;
 
-    if encrypt {
-        ghash_update(&mut ghash, &h, output);
-    }
+        let mut ghash = [0u8; 16];
+        ghash_update(&mut ghash, &h, aad);
 
-    // Final length block: len(AAD)*8 || len(C)*8 (64-bit big-endian each)
-    let mut len_blk = [0u8; 16];
-    let aad_bits = ((aad.len() as u64) * 8).to_be_bytes();
-    let msg_bits = ((input.len() as u64) * 8).to_be_bytes();
-    let mut k = 0usize;
-    while k < 8 {
-        len_blk[k] = aad_bits[k];
-        len_blk[8 + k] = msg_bits[k];
-        k += 1;
-    }
-    ghash_update(&mut ghash, &h, &len_blk);
+        if !encrypt {
+            ghash_update(&mut ghash, &h, input);
+        }
 
-    let mut s_mask = [0u8; 16];
-    aes256_encrypt_block(&scratch.aes_rk, &j0, &mut s_mask);
-    let mut m = 0usize;
-    while m < 16 {
-        tag_out[m] = ghash[m] ^ s_mask[m];
-        m += 1;
+        // GCTR starting at inc32(J0) = counter 2
+        let mut ctr = j0;
+        let mut ctr_val = 2u32;
+        let mut off = 0usize;
+        let mut ks = [0u8; 16];
+        while off < input.len() {
+            let cb = ctr_val.to_be_bytes();
+            ctr[12] = cb[0];
+            ctr[13] = cb[1];
+            ctr[14] = cb[2];
+            ctr[15] = cb[3];
+            aes256_encrypt_block(&scratch.aes_rk, &ctr, &mut ks);
+            let take = (input.len() - off).min(16);
+            let mut j = 0usize;
+            while j < take {
+                output[off + j] = input[off + j] ^ ks[j];
+                j += 1;
+            }
+            off += 16;
+            ctr_val = ctr_val.wrapping_add(1);
+        }
+
+        if encrypt {
+            ghash_update(&mut ghash, &h, output);
+        }
+
+        // Final length block: len(AAD)*8 || len(C)*8 (64-bit big-endian each)
+        let mut len_blk = [0u8; 16];
+        let aad_bits = ((aad.len() as u64) * 8).to_be_bytes();
+        let msg_bits = ((input.len() as u64) * 8).to_be_bytes();
+        let mut k = 0usize;
+        while k < 8 {
+            len_blk[k] = aad_bits[k];
+            len_blk[8 + k] = msg_bits[k];
+            k += 1;
+        }
+        ghash_update(&mut ghash, &h, &len_blk);
+
+        let mut s_mask = [0u8; 16];
+        aes256_encrypt_block(&scratch.aes_rk, &j0, &mut s_mask);
+        let mut m = 0usize;
+        while m < 16 {
+            tag_out[m] = ghash[m] ^ s_mask[m];
+            m += 1;
+        }
     }
 }
 
@@ -1960,8 +2110,8 @@ impl Sha256State {
     const fn new() -> Self {
         Self {
             h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf_len: 0,
             total_len: 0,
@@ -1983,7 +2133,10 @@ impl Sha256State {
         while i < 64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
             i += 1;
         }
         let mut a = self.h[0];
@@ -2080,49 +2233,61 @@ impl Sha256State {
 /// Computes HMAC-SHA256(key[32], msg1 || msg2) matching `_nv018792rm` (`_nv042553rm`..`_nv042551rm`).
 #[inline(never)]
 unsafe fn hmac_sha256_two(key: &[u8; 32], msg1: &[u8], msg2: &[u8], out: &mut [u8; 32]) {
-    let scratch = &mut *ptr::addr_of_mut!(CSL_SCRATCH);
-    let mut i = 0usize;
-    while i < 64 {
-        let kb = if i < 32 { key[i] } else { 0 };
-        scratch.hmac_ipad[i] = kb ^ 0x36;
-        scratch.hmac_opad[i] = kb ^ 0x5c;
-        i += 1;
-    }
-    let mut inner = Sha256State::new();
-    inner.update(&scratch.hmac_ipad, &mut scratch.sha_block, &mut scratch.sha_w);
-    inner.update(msg1, &mut scratch.sha_block, &mut scratch.sha_w);
-    inner.update(msg2, &mut scratch.sha_block, &mut scratch.sha_w);
-    let mut inner_hash = [0u8; 32];
-    inner.finalize(&mut scratch.sha_block, &mut scratch.sha_w, &mut inner_hash);
+    unsafe {
+        let scratch = &mut *ptr::addr_of_mut!(CSL_SCRATCH);
+        let mut i = 0usize;
+        while i < 64 {
+            let kb = if i < 32 { key[i] } else { 0 };
+            scratch.hmac_ipad[i] = kb ^ 0x36;
+            scratch.hmac_opad[i] = kb ^ 0x5c;
+            i += 1;
+        }
+        let mut inner = Sha256State::new();
+        inner.update(
+            &scratch.hmac_ipad,
+            &mut scratch.sha_block,
+            &mut scratch.sha_w,
+        );
+        inner.update(msg1, &mut scratch.sha_block, &mut scratch.sha_w);
+        inner.update(msg2, &mut scratch.sha_block, &mut scratch.sha_w);
+        let mut inner_hash = [0u8; 32];
+        inner.finalize(&mut scratch.sha_block, &mut scratch.sha_w, &mut inner_hash);
 
-    let mut outer = Sha256State::new();
-    outer.update(&scratch.hmac_opad, &mut scratch.sha_block, &mut scratch.sha_w);
-    outer.update(&inner_hash, &mut scratch.sha_block, &mut scratch.sha_w);
-    outer.finalize(&mut scratch.sha_block, &mut scratch.sha_w, out);
+        let mut outer = Sha256State::new();
+        outer.update(
+            &scratch.hmac_opad,
+            &mut scratch.sha_block,
+            &mut scratch.sha_w,
+        );
+        outer.update(&inner_hash, &mut scratch.sha_block, &mut scratch.sha_w);
+        outer.finalize(&mut scratch.sha_block, &mut scratch.sha_w, out);
+    }
 }
 
 #[inline(never)]
 unsafe fn csl_derive_material(channel: u64, epoch: u32, label: u8, out: &mut [u8; 32]) {
-    let scratch = &mut *ptr::addr_of_mut!(CSL_SCRATCH);
-    let mut seed = [0u8; 16];
-    let ch_b = channel.to_le_bytes();
-    let ep_b = epoch.to_le_bytes();
-    let mut i = 0usize;
-    while i < 8 {
-        seed[i] = ch_b[i];
-        i += 1;
+    unsafe {
+        let scratch = &mut *ptr::addr_of_mut!(CSL_SCRATCH);
+        let mut seed = [0u8; 16];
+        let ch_b = channel.to_le_bytes();
+        let ep_b = epoch.to_le_bytes();
+        let mut i = 0usize;
+        while i < 8 {
+            seed[i] = ch_b[i];
+            i += 1;
+        }
+        seed[8] = ep_b[0];
+        seed[9] = ep_b[1];
+        seed[10] = ep_b[2];
+        seed[11] = ep_b[3];
+        seed[12] = label;
+        seed[13] = 0x53; // 'S'
+        seed[14] = 0x50; // 'P'
+        seed[15] = 0x44; // 'D'
+        let mut st = Sha256State::new();
+        st.update(&seed, &mut scratch.sha_block, &mut scratch.sha_w);
+        st.finalize(&mut scratch.sha_block, &mut scratch.sha_w, out);
     }
-    seed[8] = ep_b[0];
-    seed[9] = ep_b[1];
-    seed[10] = ep_b[2];
-    seed[11] = ep_b[3];
-    seed[12] = label;
-    seed[13] = 0x53; // 'S'
-    seed[14] = 0x50; // 'P'
-    seed[15] = 0x44; // 'D'
-    let mut st = Sha256State::new();
-    st.update(&seed, &mut scratch.sha_block, &mut scratch.sha_w);
-    st.finalize(&mut scratch.sha_block, &mut scratch.sha_w, out);
 }
 
 #[inline(always)]
@@ -2176,265 +2341,281 @@ fn csl_increment_iv_raw(mode: u32, iv: &mut [u8; 12], increment: u64) -> Result<
 
 #[inline(never)]
 unsafe fn csl_find_mut(handle: u64) -> Option<&'static mut CslContext> {
-    if handle == 0 {
-        return None;
-    }
-    let table = &mut *ptr::addr_of_mut!(CSL_CONTEXTS);
-    let mut i = 0usize;
-    while i < CSL_MAX_CONTEXTS {
-        if table[i].active && table[i].handle == handle {
-            return Some(&mut table[i]);
+    unsafe {
+        if handle == 0 {
+            return None;
         }
-        i += 1;
+        let table = &mut *ptr::addr_of_mut!(CSL_CONTEXTS);
+        let mut i = 0usize;
+        while i < CSL_MAX_CONTEXTS {
+            if table[i].active && table[i].handle == handle {
+                return Some(&mut table[i]);
+            }
+            i += 1;
+        }
+        None
     }
-    None
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_csl_init_context(
     channel: u64,
     csl_ctx_out: *mut u64,
 ) -> u32 {
-    if channel == 0 || csl_ctx_out.is_null() {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    }
-    let _guard = LockGuard::acquire();
-    let table = &mut *ptr::addr_of_mut!(CSL_CONTEXTS);
-    let mut slot = None;
-    let mut i = 0usize;
-    while i < CSL_MAX_CONTEXTS {
-        if !table[i].active {
-            slot = Some(i);
-            break;
+    unsafe {
+        if channel == 0 || csl_ctx_out.is_null() {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
         }
-        i += 1;
-    }
-    let Some(idx) = slot else {
-        return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
-    };
-    let handle = *ptr::addr_of!(CSL_NEXT_HANDLE);
-    *ptr::addr_of_mut!(CSL_NEXT_HANDLE) = handle.wrapping_add(1).max(1);
+        let _guard = LockGuard::acquire();
+        let table = &mut *ptr::addr_of_mut!(CSL_CONTEXTS);
+        let mut slot = None;
+        let mut i = 0usize;
+        while i < CSL_MAX_CONTEXTS {
+            if !table[i].active {
+                slot = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(idx) = slot else {
+            return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
+        };
+        let handle = *ptr::addr_of!(CSL_NEXT_HANDLE);
+        *ptr::addr_of_mut!(CSL_NEXT_HANDLE) = handle.wrapping_add(1).max(1);
 
-    let ctx = &mut table[idx];
-    ctx.handle = handle;
-    ctx.channel = channel;
-    ctx.active = true;
-    ctx.mode = 0;
-    ctx.spdm_state = SpdmSessionState::Active;
-    ctx.key_epoch = 1;
-    ctx.iv_epoch = 1;
-    ctx.enc_msg_count = 0;
-    ctx.dec_msg_count = 0;
-    ctx.enc_bytes = 0;
-    ctx.dec_bytes = 0;
-    ctx.key_ring_idx = 0;
+        let ctx = &mut table[idx];
+        ctx.handle = handle;
+        ctx.channel = channel;
+        ctx.active = true;
+        ctx.mode = 0;
+        ctx.spdm_state = SpdmSessionState::Active;
+        ctx.key_epoch = 1;
+        ctx.iv_epoch = 1;
+        ctx.enc_msg_count = 0;
+        ctx.dec_msg_count = 0;
+        ctx.enc_bytes = 0;
+        ctx.dec_bytes = 0;
+        ctx.key_ring_idx = 0;
 
-    let mut enc_k = [0u8; 32];
-    let mut dec_k = [0u8; 32];
-    let mut iv_mat = [0u8; 32];
-    csl_derive_material(channel, 1, 0x01, &mut enc_k);
-    csl_derive_material(channel, 1, 0x02, &mut dec_k);
-    csl_derive_material(channel, 1, 0x03, &mut iv_mat);
+        let mut enc_k = [0u8; 32];
+        let mut dec_k = [0u8; 32];
+        let mut iv_mat = [0u8; 32];
+        csl_derive_material(channel, 1, 0x01, &mut enc_k);
+        csl_derive_material(channel, 1, 0x02, &mut dec_k);
+        csl_derive_material(channel, 1, 0x03, &mut iv_mat);
 
-    let mut j = 0usize;
-    while j < 32 {
-        ctx.enc_key[j] = enc_k[j];
-        ctx.dec_key[j] = dec_k[j];
-        ctx.sign_iv[j] = 0;
-        j += 1;
+        let mut j = 0usize;
+        while j < 32 {
+            ctx.enc_key[j] = enc_k[j];
+            ctx.dec_key[j] = dec_k[j];
+            ctx.sign_iv[j] = 0;
+            j += 1;
+        }
+        let mut m = 0usize;
+        while m < 12 {
+            ctx.enc_iv[m] = 0;
+            ctx.dec_iv[m] = 0;
+            ctx.enc_iv_mask[m] = iv_mat[m];
+            ctx.dec_iv_mask[m] = iv_mat[12 + m];
+            m += 1;
+        }
+        *csl_ctx_out = handle;
+        CSL_NV_OK
     }
-    let mut m = 0usize;
-    while m < 12 {
-        ctx.enc_iv[m] = 0;
-        ctx.dec_iv[m] = 0;
-        ctx.enc_iv_mask[m] = iv_mat[m];
-        ctx.dec_iv_mask[m] = iv_mat[12 + m];
-        m += 1;
-    }
-    *csl_ctx_out = handle;
-    CSL_NV_OK
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_deinit_csl_context(csl_ctx: u64) -> u32 {
-    if csl_ctx == 0 {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
+    unsafe {
+        if csl_ctx == 0 {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        }
+        let _guard = LockGuard::acquire();
+        let Some(ctx) = csl_find_mut(csl_ctx) else {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        };
+        let mut i = 0usize;
+        while i < 32 {
+            ctx.enc_key[i] = 0;
+            ctx.dec_key[i] = 0;
+            ctx.sign_iv[i] = 0;
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < 12 {
+            ctx.enc_iv[j] = 0;
+            ctx.dec_iv[j] = 0;
+            ctx.enc_iv_mask[j] = 0;
+            ctx.dec_iv_mask[j] = 0;
+            j += 1;
+        }
+        ctx.spdm_state = SpdmSessionState::Terminated;
+        ctx.active = false;
+        ctx.handle = 0;
+        CSL_NV_OK
     }
-    let _guard = LockGuard::acquire();
-    let Some(ctx) = csl_find_mut(csl_ctx) else {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    };
-    let mut i = 0usize;
-    while i < 32 {
-        ctx.enc_key[i] = 0;
-        ctx.dec_key[i] = 0;
-        ctx.sign_iv[i] = 0;
-        i += 1;
-    }
-    let mut j = 0usize;
-    while j < 12 {
-        ctx.enc_iv[j] = 0;
-        ctx.dec_iv[j] = 0;
-        ctx.enc_iv_mask[j] = 0;
-        ctx.dec_iv_mask[j] = 0;
-        j += 1;
-    }
-    ctx.spdm_state = SpdmSessionState::Terminated;
-    ctx.active = false;
-    ctx.handle = 0;
-    CSL_NV_OK
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_csl_rotate_key(
     ctx_handles: *const u64,
     count: usize,
 ) -> u32 {
-    if ctx_handles.is_null() || count == 0 {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    }
-    let handles = slice::from_raw_parts(ctx_handles, count);
-    let _guard = LockGuard::acquire();
-    // Validate all handles first (matching `_nv046784rm` pre-loop null/validity check).
-    let mut i = 0usize;
-    while i < handles.len() {
-        if csl_find_mut(handles[i]).is_none() {
+    unsafe {
+        if ctx_handles.is_null() || count == 0 {
             return CSL_NV_ERR_INVALID_ARGUMENT;
         }
-        i += 1;
-    }
-    // Rotate in batches of up to 0x40 (64) matching `_nv046784rm`.
-    let mut idx = 0usize;
-    while idx < handles.len() {
-        if let Some(ctx) = csl_find_mut(handles[idx]) {
-            ctx.spdm_state = SpdmSessionState::KeyRotationPending;
-            // Archive prior decrypt key + IV mask into 16-slot ring (`param_5 & 0xf` in `_nv018782rm`).
-            let slot = (ctx.key_ring_idx as usize) & (CSL_KEY_RING_SLOTS - 1);
-            let mut k = 0usize;
-            while k < 32 {
-                ctx.key_ring[slot].key[k] = ctx.dec_key[k];
-                k += 1;
+        let handles = slice::from_raw_parts(ctx_handles, count);
+        let _guard = LockGuard::acquire();
+        // Validate all handles first (matching `_nv046784rm` pre-loop null/validity check).
+        let mut i = 0usize;
+        while i < handles.len() {
+            if csl_find_mut(handles[i]).is_none() {
+                return CSL_NV_ERR_INVALID_ARGUMENT;
             }
-            let mut m = 0usize;
-            while m < 12 {
-                ctx.key_ring[slot].iv_mask[m] = ctx.dec_iv_mask[m];
-                m += 1;
-            }
-            ctx.key_ring_idx = ctx.key_ring_idx.wrapping_add(1);
-            ctx.key_epoch = ctx.key_epoch.wrapping_add(1);
-            let mut enc_k = [0u8; 32];
-            let mut dec_k = [0u8; 32];
-            let mut iv_mat = [0u8; 32];
-            csl_derive_material(ctx.channel, ctx.key_epoch, 0x01, &mut enc_k);
-            csl_derive_material(ctx.channel, ctx.key_epoch, 0x02, &mut dec_k);
-            csl_derive_material(ctx.channel, ctx.key_epoch, 0x03, &mut iv_mat);
-            let mut j = 0usize;
-            while j < 32 {
-                ctx.enc_key[j] = enc_k[j];
-                ctx.dec_key[j] = dec_k[j];
-                ctx.sign_iv[j] = 0;
-                j += 1;
-            }
-            let mut n = 0usize;
-            while n < 12 {
-                ctx.enc_iv[n] = 0;
-                ctx.dec_iv[n] = 0;
-                ctx.enc_iv_mask[n] = iv_mat[n];
-                ctx.dec_iv_mask[n] = iv_mat[12 + n];
-                n += 1;
-            }
-            ctx.spdm_state = SpdmSessionState::Active;
+            i += 1;
         }
-        idx += 1;
+        // Rotate in batches of up to 0x40 (64) matching `_nv046784rm`.
+        let mut idx = 0usize;
+        while idx < handles.len() {
+            if let Some(ctx) = csl_find_mut(handles[idx]) {
+                ctx.spdm_state = SpdmSessionState::KeyRotationPending;
+                // Archive prior decrypt key + IV mask into 16-slot ring (`param_5 & 0xf` in `_nv018782rm`).
+                let slot = (ctx.key_ring_idx as usize) & (CSL_KEY_RING_SLOTS - 1);
+                let mut k = 0usize;
+                while k < 32 {
+                    ctx.key_ring[slot].key[k] = ctx.dec_key[k];
+                    k += 1;
+                }
+                let mut m = 0usize;
+                while m < 12 {
+                    ctx.key_ring[slot].iv_mask[m] = ctx.dec_iv_mask[m];
+                    m += 1;
+                }
+                ctx.key_ring_idx = ctx.key_ring_idx.wrapping_add(1);
+                ctx.key_epoch = ctx.key_epoch.wrapping_add(1);
+                let mut enc_k = [0u8; 32];
+                let mut dec_k = [0u8; 32];
+                let mut iv_mat = [0u8; 32];
+                csl_derive_material(ctx.channel, ctx.key_epoch, 0x01, &mut enc_k);
+                csl_derive_material(ctx.channel, ctx.key_epoch, 0x02, &mut dec_k);
+                csl_derive_material(ctx.channel, ctx.key_epoch, 0x03, &mut iv_mat);
+                let mut j = 0usize;
+                while j < 32 {
+                    ctx.enc_key[j] = enc_k[j];
+                    ctx.dec_key[j] = dec_k[j];
+                    ctx.sign_iv[j] = 0;
+                    j += 1;
+                }
+                let mut n = 0usize;
+                while n < 12 {
+                    ctx.enc_iv[n] = 0;
+                    ctx.dec_iv[n] = 0;
+                    ctx.enc_iv_mask[n] = iv_mat[n];
+                    ctx.dec_iv_mask[n] = iv_mat[12 + n];
+                    n += 1;
+                }
+                ctx.spdm_state = SpdmSessionState::Active;
+            }
+            idx += 1;
+        }
+        CSL_NV_OK
     }
-    CSL_NV_OK
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_csl_rotate_iv(csl_ctx: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    let Some(ctx) = csl_find_mut(csl_ctx) else {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    };
-    if ctx.mode != 0 {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let Some(ctx) = csl_find_mut(csl_ctx) else {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        };
+        if ctx.mode != 0 {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        }
+        ctx.iv_epoch = ctx.iv_epoch.wrapping_add(1);
+        let mut iv_mat = [0u8; 32];
+        csl_derive_material(ctx.channel, ctx.key_epoch ^ ctx.iv_epoch, 0x04, &mut iv_mat);
+        let mut i = 0usize;
+        while i < 12 {
+            ctx.enc_iv[i] = 0;
+            ctx.dec_iv[i] = 0;
+            ctx.enc_iv_mask[i] = iv_mat[i];
+            ctx.dec_iv_mask[i] = iv_mat[12 + i];
+            i += 1;
+        }
+        CSL_NV_OK
     }
-    ctx.iv_epoch = ctx.iv_epoch.wrapping_add(1);
-    let mut iv_mat = [0u8; 32];
-    csl_derive_material(ctx.channel, ctx.key_epoch ^ ctx.iv_epoch, 0x04, &mut iv_mat);
-    let mut i = 0usize;
-    while i < 12 {
-        ctx.enc_iv[i] = 0;
-        ctx.dec_iv[i] = 0;
-        ctx.enc_iv_mask[i] = iv_mat[i];
-        ctx.dec_iv_mask[i] = iv_mat[12 + i];
-        i += 1;
-    }
-    CSL_NV_OK
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_csl_increment_iv(
     csl_ctx: u64,
     increment: u64,
     new_iv_out: *mut u64,
 ) -> u32 {
-    if new_iv_out.is_null() {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    }
-    let _guard = LockGuard::acquire();
-    let Some(ctx) = csl_find_mut(csl_ctx) else {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    };
-    match csl_increment_iv_raw(ctx.mode, &mut ctx.enc_iv, increment) {
-        Ok(v) => {
-            *new_iv_out = v;
-            CSL_NV_OK
+    unsafe {
+        if new_iv_out.is_null() {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
         }
-        Err(st) => st,
+        let _guard = LockGuard::acquire();
+        let Some(ctx) = csl_find_mut(csl_ctx) else {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        };
+        match csl_increment_iv_raw(ctx.mode, &mut ctx.enc_iv, increment) {
+            Ok(v) => {
+                *new_iv_out = v;
+                CSL_NV_OK
+            }
+            Err(st) => st,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_csl_query_message_pool(
     csl_ctx: u64,
     remaining_out: *mut u64,
 ) -> u32 {
-    if remaining_out.is_null() {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
+    unsafe {
+        if remaining_out.is_null() {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        }
+        let _guard = LockGuard::acquire();
+        let Some(ctx) = csl_find_mut(csl_ctx) else {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        };
+        let (cur, max) = csl_iv_counter_and_max(ctx.mode, &ctx.enc_iv);
+        *remaining_out = max.saturating_sub(cur);
+        CSL_NV_OK
     }
-    let _guard = LockGuard::acquire();
-    let Some(ctx) = csl_find_mut(csl_ctx) else {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    };
-    let (cur, max) = csl_iv_counter_and_max(ctx.mode, &ctx.enc_iv);
-    *remaining_out = max.saturating_sub(cur);
-    CSL_NV_OK
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_csl_log_encryption(csl_ctx: u64, buffer_size: u32) -> u32 {
-    let _guard = LockGuard::acquire();
-    let Some(ctx) = csl_find_mut(csl_ctx) else {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    };
-    let (cur, max) = csl_iv_counter_and_max(ctx.mode, &ctx.enc_iv);
-    if cur == max {
-        return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let Some(ctx) = csl_find_mut(csl_ctx) else {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        };
+        let (cur, max) = csl_iv_counter_and_max(ctx.mode, &ctx.enc_iv);
+        if cur == max {
+            return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
+        }
+        ctx.enc_msg_count = ctx.enc_msg_count.wrapping_add(1);
+        ctx.enc_bytes = ctx.enc_bytes.wrapping_add(buffer_size as u64);
+        CSL_NV_OK
     }
-    ctx.enc_msg_count = ctx.enc_msg_count.wrapping_add(1);
-    ctx.enc_bytes = ctx.enc_bytes.wrapping_add(buffer_size as u64);
-    CSL_NV_OK
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_csl_encrypt(
     csl_ctx: u64,
@@ -2442,37 +2623,39 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_encrypt(
     output: *mut u8,
     len: usize,
 ) -> u32 {
-    if input.is_null() || output.is_null() || len == 0 {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
+    unsafe {
+        if input.is_null() || output.is_null() || len == 0 {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        }
+        let inp = slice::from_raw_parts(input, len);
+        let out = slice::from_raw_parts_mut(output, len);
+        let _guard = LockGuard::acquire();
+        let Some(ctx) = csl_find_mut(csl_ctx) else {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        };
+        if csl_increment_iv_raw(ctx.mode, &mut ctx.enc_iv, 1).is_err() {
+            return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
+        }
+        let mut nonce = [0u8; 12];
+        let mut i = 0usize;
+        while i < 12 {
+            nonce[i] = ctx.enc_iv[i] ^ ctx.enc_iv_mask[i];
+            i += 1;
+        }
+        let mut tag = [0u8; 16];
+        aes256_gcm_crypt(&ctx.enc_key, &nonce, &[], inp, out, true, &mut tag);
+        let mut j = 0usize;
+        while j < 16 {
+            ctx.last_tag[j] = tag[j];
+            j += 1;
+        }
+        ctx.enc_msg_count = ctx.enc_msg_count.wrapping_add(1);
+        ctx.enc_bytes = ctx.enc_bytes.wrapping_add(len as u64);
+        CSL_NV_OK
     }
-    let inp = slice::from_raw_parts(input, len);
-    let out = slice::from_raw_parts_mut(output, len);
-    let _guard = LockGuard::acquire();
-    let Some(ctx) = csl_find_mut(csl_ctx) else {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    };
-    if csl_increment_iv_raw(ctx.mode, &mut ctx.enc_iv, 1).is_err() {
-        return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
-    }
-    let mut nonce = [0u8; 12];
-    let mut i = 0usize;
-    while i < 12 {
-        nonce[i] = ctx.enc_iv[i] ^ ctx.enc_iv_mask[i];
-        i += 1;
-    }
-    let mut tag = [0u8; 16];
-    aes256_gcm_crypt(&ctx.enc_key, &nonce, &[], inp, out, true, &mut tag);
-    let mut j = 0usize;
-    while j < 16 {
-        ctx.last_tag[j] = tag[j];
-        j += 1;
-    }
-    ctx.enc_msg_count = ctx.enc_msg_count.wrapping_add(1);
-    ctx.enc_bytes = ctx.enc_bytes.wrapping_add(len as u64);
-    CSL_NV_OK
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_csl_decrypt(
     csl_ctx: u64,
@@ -2480,88 +2663,93 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_decrypt(
     output: *mut u8,
     len: usize,
 ) -> u32 {
-    if input.is_null() || output.is_null() || len == 0 {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
+    unsafe {
+        if input.is_null() || output.is_null() || len == 0 {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        }
+        let inp = slice::from_raw_parts(input, len);
+        let out = slice::from_raw_parts_mut(output, len);
+        let _guard = LockGuard::acquire();
+        let Some(ctx) = csl_find_mut(csl_ctx) else {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        };
+        if csl_increment_iv_raw(ctx.mode, &mut ctx.dec_iv, 1).is_err() {
+            return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
+        }
+        let mut nonce = [0u8; 12];
+        let mut i = 0usize;
+        while i < 12 {
+            nonce[i] = ctx.dec_iv[i] ^ ctx.dec_iv_mask[i];
+            i += 1;
+        }
+        let mut tag = [0u8; 16];
+        aes256_gcm_crypt(&ctx.dec_key, &nonce, &[], inp, out, false, &mut tag);
+        let mut j = 0usize;
+        while j < 16 {
+            ctx.last_tag[j] = tag[j];
+            j += 1;
+        }
+        ctx.dec_msg_count = ctx.dec_msg_count.wrapping_add(1);
+        ctx.dec_bytes = ctx.dec_bytes.wrapping_add(len as u64);
+        CSL_NV_OK
     }
-    let inp = slice::from_raw_parts(input, len);
-    let out = slice::from_raw_parts_mut(output, len);
-    let _guard = LockGuard::acquire();
-    let Some(ctx) = csl_find_mut(csl_ctx) else {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    };
-    if csl_increment_iv_raw(ctx.mode, &mut ctx.dec_iv, 1).is_err() {
-        return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
-    }
-    let mut nonce = [0u8; 12];
-    let mut i = 0usize;
-    while i < 12 {
-        nonce[i] = ctx.dec_iv[i] ^ ctx.dec_iv_mask[i];
-        i += 1;
-    }
-    let mut tag = [0u8; 16];
-    aes256_gcm_crypt(&ctx.dec_key, &nonce, &[], inp, out, false, &mut tag);
-    let mut j = 0usize;
-    while j < 16 {
-        ctx.last_tag[j] = tag[j];
-        j += 1;
-    }
-    ctx.dec_msg_count = ctx.dec_msg_count.wrapping_add(1);
-    ctx.dec_bytes = ctx.dec_bytes.wrapping_add(len as u64);
-    CSL_NV_OK
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
     dev_a: u64,
     dev_b: u64,
     out_caps: *mut UvmGpuP2PCapsParams,
 ) -> u32 {
-    if out_caps.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    let iface = iface_mut();
-    let (peer_a, peer_b, nvlink_links) = match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
-        (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {
-            let nvl = crate::rmapi_node::nvlink_link_count(g_a, g_b);
-            match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
-                Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl),
-                None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl),
+    unsafe {
+        if out_caps.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        let (peer_a, peer_b, nvlink_links) =
+            match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
+                (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {
+                    let nvl = crate::rmapi_node::nvlink_link_count(g_a, g_b);
+                    match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
+                        Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl),
+                        None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl),
+                    }
+                }
+                _ => (INVALID_PEER_ID, INVALID_PEER_ID, 0),
+            };
+        let link = PeerLink {
+            link_type: if nvlink_links > 0 {
+                UvmLinkType::NvLink2
+            } else {
+                UvmLinkType::Pcie
+            },
+            peer_id_a_to_b: peer_a,
+            peer_id_b_to_a: peer_b,
+            egm_peer_id_a_to_b: INVALID_PEER_ID,
+            egm_peer_id_b_to_a: INVALID_PEER_ID,
+            optimal_write_ce_a: 0,
+            optimal_write_ce_b: 0,
+            total_line_rate_mbps: if nvlink_links > 0 {
+                nvlink_links * 25_781
+            } else {
+                16_000
+            },
+            bar1_dma_addr: [0; 2],
+            bar1_dma_size: [0; 2],
+        };
+        match iface.get_p2p_caps(dev_a, dev_b, link) {
+            Ok(caps) => {
+                *out_caps = caps;
+                NvStatus::OK.0
             }
+            Err(st) => st.0,
         }
-        _ => (INVALID_PEER_ID, INVALID_PEER_ID, 0),
-    };
-    let link = PeerLink {
-        link_type: if nvlink_links > 0 {
-            UvmLinkType::NvLink2
-        } else {
-            UvmLinkType::Pcie
-        },
-        peer_id_a_to_b: peer_a,
-        peer_id_b_to_a: peer_b,
-        egm_peer_id_a_to_b: INVALID_PEER_ID,
-        egm_peer_id_b_to_a: INVALID_PEER_ID,
-        optimal_write_ce_a: 0,
-        optimal_write_ce_b: 0,
-        total_line_rate_mbps: if nvlink_links > 0 {
-            nvlink_links * 25_781
-        } else {
-            16_000
-        },
-        bar1_dma_addr: [0; 2],
-        bar1_dma_size: [0; 2],
-    };
-    match iface.get_p2p_caps(dev_a, dev_b, link) {
-        Ok(caps) => {
-            *out_caps = caps;
-            NvStatus::OK.0
-        }
-        Err(st) => st.0,
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_csl_sign(
     csl_ctx: u64,
@@ -2569,107 +2757,119 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_sign(
     len: usize,
     auth_tag_out: *mut [u8; 16],
 ) -> u32 {
-    if auth_tag_out.is_null() || input.is_null() || len == 0 {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    }
-    let inp = slice::from_raw_parts(input, len);
-    let _guard = LockGuard::acquire();
-    let Some(ctx) = csl_find_mut(csl_ctx) else {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    };
-    if ctx.mode != 0 {
-        return CSL_NV_ERR_INVALID_ARGUMENT;
-    }
-    // Exact `_nv018792rm` 24-byte LE counter check & increment (`ctx + 0x30..0x48`).
-    let mut all_ff = true;
-    let mut i = 0usize;
-    while i < 24 {
-        if ctx.sign_iv[i] != 0xff {
-            all_ff = false;
-            break;
+    unsafe {
+        if auth_tag_out.is_null() || input.is_null() || len == 0 {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
         }
-        i += 1;
+        let inp = slice::from_raw_parts(input, len);
+        let _guard = LockGuard::acquire();
+        let Some(ctx) = csl_find_mut(csl_ctx) else {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        };
+        if ctx.mode != 0 {
+            return CSL_NV_ERR_INVALID_ARGUMENT;
+        }
+        // Exact `_nv018792rm` 24-byte LE counter check & increment (`ctx + 0x30..0x48`).
+        let mut all_ff = true;
+        let mut i = 0usize;
+        while i < 24 {
+            if ctx.sign_iv[i] != 0xff {
+                all_ff = false;
+                break;
+            }
+            i += 1;
+        }
+        if all_ff {
+            return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
+        }
+        let mut carry = 1u8;
+        let mut j = 0usize;
+        while j < 24 {
+            let (v, ovf) = ctx.sign_iv[j].overflowing_add(carry);
+            ctx.sign_iv[j] = v;
+            carry = if ovf { 1 } else { 0 };
+            j += 1;
+        }
+        let mut mac = [0u8; 32];
+        hmac_sha256_two(&ctx.dec_key, inp, &ctx.sign_iv, &mut mac);
+        let out = &mut *auth_tag_out;
+        let mut k = 0usize;
+        while k < 16 {
+            out[k] = mac[k];
+            k += 1;
+        }
+        let _ = CSL_NV_ERR_INVALID_DATA;
+        CSL_NV_OK
     }
-    if all_ff {
-        return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
-    }
-    let mut carry = 1u8;
-    let mut j = 0usize;
-    while j < 24 {
-        let (v, ovf) = ctx.sign_iv[j].overflowing_add(carry);
-        ctx.sign_iv[j] = v;
-        carry = if ovf { 1 } else { 0 };
-        j += 1;
-    }
-    let mut mac = [0u8; 32];
-    hmac_sha256_two(&ctx.dec_key, inp, &ctx.sign_iv, &mut mac);
-    let out = &mut *auth_tag_out;
-    let mut k = 0usize;
-    while k < 16 {
-        out[k] = mac[k];
-        k += 1;
-    }
-    let _ = CSL_NV_ERR_INVALID_DATA;
-    CSL_NV_OK
 }
 
 // ---- R620 nvUvmInterface* extensions (5 new symbols) ----
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
     device: u64,
     handle_out: *mut u64,
 ) -> u32 {
-    if handle_out.is_null() {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let _guard = LockGuard::acquire();
-    match iface_mut().access_bits_buf_alloc(device) {
-        Ok(h) => {
-            *handle_out = h;
-            NvStatus::OK.0
+    unsafe {
+        if handle_out.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(st) => st.0,
+        let _guard = LockGuard::acquire();
+        match iface_mut().access_bits_buf_alloc(device) {
+            Ok(h) => {
+                *handle_out = h;
+                NvStatus::OK.0
+            }
+            Err(st) => st.0,
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handle: u64) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().access_bits_buf_free(device, handle).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().access_bits_buf_free(device, handle).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
     device: u64,
     handle: u64,
     count_out: *mut u32,
 ) -> u32 {
-    let _guard = LockGuard::acquire();
-    match iface_mut().access_bits_buf_dump(device, handle) {
-        Ok(n) => {
-            if !count_out.is_null() {
-                *count_out = n;
+    unsafe {
+        let _guard = LockGuard::acquire();
+        match iface_mut().access_bits_buf_dump(device, handle) {
+            Ok(n) => {
+                if !count_out.is_null() {
+                    *count_out = n;
+                }
+                NvStatus::OK.0
             }
-            NvStatus::OK.0
+            Err(st) => st.0,
         }
-        Err(st) => st.0,
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_register_uvm_events(cookie: usize) -> u32 {
-    let _guard = LockGuard::acquire();
-    iface_mut().register_uvm_events(cookie).0
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().register_uvm_events(cookie).0
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_events() {
-    let _guard = LockGuard::acquire();
-    iface_mut().deregister_uvm_events();
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().deregister_uvm_events();
+    }
 }

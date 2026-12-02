@@ -59,48 +59,50 @@ impl<G: GpuLifetime> KernelSystemMemory<G> {
         mut policy: Policy,
         constraints: Constraints,
     ) -> Result<Self, PrepareFailure<G>> {
-        // Never accept a caller's assertion that hardware is ready.
-        policy.ready = false;
-        let mut owner = Self {
-            pool: None,
-            pending_backend: None,
-            gpu: ManuallyDrop::new(gpu),
-            root,
-            parent,
-            object,
-            policy,
-            dma_closed: false,
-            closed: false,
-        };
-        if pci.is_null()
-            || root == 0
-            || parent == 0
-            || object == 0
-            || object == root
-            || object == parent
-        {
-            return Err(PrepareFailure { error: -22, owner });
-        }
-        if constraints.validate().is_err() {
-            return Err(PrepareFailure { error: -22, owner });
-        }
-        let backend = match LinuxDma::from_owned_pci(pci, u32::from(constraints.dma_bits)) {
-            Ok(backend) => backend,
-            Err(error) => {
-                return Err(PrepareFailure {
-                    error: error.0,
-                    owner,
-                })
+        unsafe {
+            // Never accept a caller's assertion that hardware is ready.
+            policy.ready = false;
+            let mut owner = Self {
+                pool: None,
+                pending_backend: None,
+                gpu: ManuallyDrop::new(gpu),
+                root,
+                parent,
+                object,
+                policy,
+                dma_closed: false,
+                closed: false,
+            };
+            if pci.is_null()
+                || root == 0
+                || parent == 0
+                || object == 0
+                || object == root
+                || object == parent
+            {
+                return Err(PrepareFailure { error: -22, owner });
             }
-        };
-        match Manager::new_retaining(backend, constraints) {
-            Ok(manager) => owner.pool = Some(SystemMemory::new(manager)),
-            Err((_, backend)) => {
-                owner.pending_backend = Some(backend);
-                return Err(PrepareFailure { error: -12, owner });
+            if constraints.validate().is_err() {
+                return Err(PrepareFailure { error: -22, owner });
             }
+            let backend = match LinuxDma::from_owned_pci(pci, u32::from(constraints.dma_bits)) {
+                Ok(backend) => backend,
+                Err(error) => {
+                    return Err(PrepareFailure {
+                        error: error.0,
+                        owner,
+                    })
+                }
+            };
+            match Manager::new_retaining(backend, constraints) {
+                Ok(manager) => owner.pool = Some(SystemMemory::new(manager)),
+                Err((_, backend)) => {
+                    owner.pending_backend = Some(backend);
+                    return Err(PrepareFailure { error: -12, owner });
+                }
+            }
+            Ok(owner)
         }
-        Ok(owner)
     }
     fn validate(&self, root: u32, parent: u32, object: u32) -> Result<(), NvStatus> {
         if self.closed || self.dma_closed {

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Read installed NVIDIA module ELF prefixes; never register/execute probes."""
 from pathlib import Path
 import json,re,subprocess,hashlib

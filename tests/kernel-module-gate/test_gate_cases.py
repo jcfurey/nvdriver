@@ -2,6 +2,8 @@
 """Assemble each gate fixture and assert what the checker reports for that case alone."""
 import json
 import os
+import shutil
+import tempfile
 import struct
 import subprocess
 import sys
@@ -200,6 +202,44 @@ def observed_printing(fixture, object_path):
 
 
 class KernelModuleGate(unittest.TestCase):
+    def test_localized_binutils_preserve_gate_results(self):
+        # Real binutils process real ELF fixtures. Translate only their headings
+        # when the caller requests a foreign locale, so this regression does not
+        # depend on installed locale definitions or translation packages.
+        with tempfile.TemporaryDirectory() as directory:
+            for tool in ("readelf", "objdump"):
+                wrapper = Path(directory) / tool
+                real_tool = shutil.which(tool)
+                self.assertIsNotNone(real_tool)
+                wrapper.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, subprocess, sys\n"
+                    f"result = subprocess.run([{real_tool!r}, *sys.argv[1:]], "
+                    "capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'))\n"
+                    "output = result.stdout\n"
+                    "if os.environ.get('LC_ALL') != 'C':\n"
+                    "    output = output.replace('Machine:', 'Машина:')\n"
+                    "    output = output.replace('Disassembly of section', 'Дизассемблирование раздела')\n"
+                    "sys.stdout.write(output)\n"
+                    "sys.stderr.write(result.stderr)\n"
+                    "sys.exit(result.returncode)\n"
+                )
+                wrapper.chmod(0o755)
+            for name in ("entry", "no-endbr-entry"):
+                obj = case_object(name)
+                args = [sys.executable, str(CHECKER), str(obj), "--object-only"]
+                reference = subprocess.run(args, capture_output=True, text=True,
+                                           env=dict(os.environ, LC_ALL="C", NV_RS_KERNEL_IBT="1"))
+                expected = json.loads(reference.stdout)
+                for lc_all in ("ru_RU.UTF-8", ""):
+                    with self.subTest(name=name, lc_all=lc_all):
+                        env = dict(os.environ, LC_ALL=lc_all, LANG="ru_RU.UTF-8", LANGUAGE="ru",
+                                   NV_RS_KERNEL_IBT="1", PATH=directory + os.pathsep + os.environ["PATH"])
+                        result = subprocess.run(args, capture_output=True, text=True, env=env)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertEqual(result.returncode, reference.returncode, result.stderr)
+                        self.assertEqual(json.loads(result.stdout), expected)
+
     def test_cases_that_do_not_depend_on_name_printing(self):
         for name, want in CASES.items():
             with self.subTest(case=name):
@@ -291,6 +331,25 @@ class KernelModuleGate(unittest.TestCase):
             self.assertTrue(check(object_path)["checks"]["module_present"])
             CASES_RUN.append("module-required")
 
+    def test_rethunk_checks_compiler_builtin_names(self):
+        # The name must not exempt code emitted by an unhardened compiler_builtins.
+        OUT.mkdir(parents=True, exist_ok=True)
+        for name in ("strlen", "memcmp", "bcmp"):
+            for hardened in (False, True):
+                with self.subTest(name=name, hardened=hardened):
+                    path = OUT / f"{name}-{hardened}.o"
+                    instruction = "jmp __x86_return_thunk" if hardened else "ret"
+                    source = f".text\n.globl {name}\n.type {name}, @function\n{name}:\n {instruction}\n"
+                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    result = subprocess.run(
+                        [sys.executable, str(CHECKER), str(path), "--object-only"],
+                        capture_output=True, text=True,
+                        env=dict(os.environ, NV_RS_KERNEL_IBT="0", NV_RS_KERNEL_RETHUNK="1"),
+                    )
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["checks"]["no_naked_ret_under_rethunk"], hardened)
+                    CASES_RUN.append(f"rethunk-{name}-{hardened}")
+
     def test_rethunk_and_sls_static_mitigation_gates(self):
         # Synthetic case_object("entry") contains a naked `ret` without `int3`:
         # under NV_RS_KERNEL_RETHUNK=1 it must fail `no_naked_ret_under_rethunk`,
@@ -316,6 +375,65 @@ class KernelModuleGate(unittest.TestCase):
             self.assertFalse(report["checks"]["no_unhardened_sls_return"])
             self.assertEqual(res.returncode, 1)
             CASES_RUN.append("sls-rejects-unhardened-ret")
+
+    def test_call_padding_section_relative_entries_and_metadata(self):
+        # Under CONFIG_CALL_PADDING (-Z patchable-function-entry=16,16), each per-function code
+        # section begins with 16 NOP bytes before the STT_FUNC entry, and __patchable_function_entries
+        # points to the NOP preamble. A section-relative pointer to the padded STT_FUNC entry passes
+        # iff the entry starts with endbr64 and the preamble is strictly NOP padding.
+        OUT.mkdir(parents=True, exist_ok=True)
+        cases = [
+            (
+                "call-padding-valid",
+                ".section .text.padded_ok,\"ax\"\n"
+                ".Lpad:\n .rept 16\n nop\n .endr\n"
+                ".type padded_ok, @function\n"
+                "padded_ok:\n endbr64\n ret\n"
+                ".section __patchable_function_entries,\"a\"\n .quad .Lpad\n"
+                ".section .rodata,\"a\"\n .quad padded_ok\n",
+                True, 0, 0,
+            ),
+            (
+                "call-padding-no-endbr",
+                ".section .text.padded_bad,\"ax\"\n"
+                ".Lpad:\n .rept 16\n nop\n .endr\n"
+                ".type padded_bad, @function\n"
+                "padded_bad:\n ret\n"
+                ".section __patchable_function_entries,\"a\"\n .quad .Lpad\n"
+                ".section .rodata,\"a\"\n .quad padded_bad\n",
+                False, 1, 0,
+            ),
+            (
+                "call-padding-non-nop-prefix",
+                ".section .text.non_nop,\"ax\"\n"
+                "xor %eax, %eax\n .rept 14\n nop\n .endr\n"
+                ".type non_nop, @function\n"
+                "non_nop:\n endbr64\n ret\n"
+                ".section .rodata,\"a\"\n .quad non_nop\n",
+                False, 0, 1,
+            ),
+            (
+                "call-padding-func-sym-nonzero-addend",
+                ".section .text.sym_off,\"ax\"\n"
+                ".globl base_fn\n"
+                ".type base_fn, @function\n"
+                "base_fn:\n .rept 16\n nop\n .endr\n"
+                ".type target_fn, @function\n"
+                "target_fn:\n endbr64\n ret\n"
+                ".section .rodata,\"a\"\n .quad base_fn+16\n",
+                False, 0, 1,
+            ),
+        ]
+        for name, source, want_rule, want_no_endbr, want_nonzero in cases:
+            with self.subTest(case=name):
+                path = OUT / f"{name}.o"
+                subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                report = check(path)
+                self.assertEqual(report["data_relocations_to_code"], 1)
+                self.assertEqual(report["data_relocation_targets_without_endbr"], want_no_endbr)
+                self.assertEqual(report["data_relocations_with_nonzero_addend"], want_nonzero)
+                self.assertEqual(report["checks"]["endbr64_at_data_relocation_targets"], want_rule)
+                CASES_RUN.append(name)
 
 
 if __name__ == "__main__":

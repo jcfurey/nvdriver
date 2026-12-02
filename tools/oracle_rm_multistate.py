@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """Multi-State Stateful RM Control Unicorn Binary Oracle (Pillar 5).
 
 Probes ALL 2,096 NVIDIA 580.178.04 RM controls in `nv-kernel.o_binary` via Unicorn

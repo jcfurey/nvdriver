@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 from pathlib import Path
 import argparse,json,subprocess,os,time,hashlib
 parser=argparse.ArgumentParser()

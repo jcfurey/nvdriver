@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """Standalone x86_64 Unicorn Binary Oracle for Pillar 1: Turing–Blackwell GSP-RM
 Full Runtime & RPC Protocol (TU102, GA100, GA102, AD102, GH100, GB100, GB202, GB20B).
 

@@ -282,7 +282,7 @@ mod tests {
     use super::*;
     #[test]
     fn matrix_specificity_and_scope() {
-        assert_eq!(PRODUCTS.len(), 1128);
+        assert_eq!(PRODUCTS.len(), 1129);
         for p in &PRODUCTS {
             let got =
                 product(p.device, p.subvendor.unwrap_or(0), p.subdevice.unwrap_or(0)).unwrap();

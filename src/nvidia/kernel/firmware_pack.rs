@@ -8,8 +8,11 @@ use nv_rs_core::gpu::firmware_pack::{self, Pack};
 
 /// Path below the firmware search directories, NUL terminated.
 const GV100: &[u8] = b"nvidia-rs/580.178.04/gv100.fw\0";
+const GM20X: &[u8] = b"nvidia-rs/580.178.04/gm20x.fw\0";
+const GP100: &[u8] = b"nvidia-rs/580.178.04/gp100.fw\0";
+const GP10X: &[u8] = b"nvidia-rs/580.178.04/gp10x.fw\0";
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_firmware_request(
         pci: *mut c_void,
         name: *const u8,
@@ -34,30 +37,56 @@ pub struct LoadedPack {
 }
 
 impl LoadedPack {
+    /// Load and validate a named packed firmware container for this PCI function.
+    /// # Safety
+    /// `pci` is the live adapter token of the calling owner, `path_cstr` is NUL-terminated,
+    /// and the caller is in sleepable process context without spinlocks held.
+    pub unsafe fn request_named(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, Error> {
+        unsafe {
+            let mut data = core::ptr::null();
+            let mut size = 0;
+            let mut handle = core::ptr::null_mut();
+            let error =
+                nv_rs_firmware_request(pci, path_cstr.as_ptr(), &mut data, &mut size, &mut handle);
+            if error != 0 {
+                return Err(Error::Request(error));
+            }
+            let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
+            else {
+                if !handle.is_null() {
+                    nv_rs_firmware_release(handle);
+                }
+                return Err(Error::Request(-5));
+            };
+            let loaded = Self { handle, data, size };
+            // Validate once here; `pack` relies on it.
+            Pack::parse(loaded.bytes()).map_err(Error::Format)?;
+            Ok(loaded)
+        }
+    }
+
     /// Load and validate the GV100 container for this PCI function.
     /// # Safety
     /// `pci` is the live adapter token of the calling owner and the caller is
     /// in sleepable process context without spinlocks held.
     pub unsafe fn request_gv100(pci: *mut c_void) -> Result<Self, Error> {
-        let mut data = core::ptr::null();
-        let mut size = 0;
-        let mut handle = core::ptr::null_mut();
-        let error =
-            nv_rs_firmware_request(pci, GV100.as_ptr(), &mut data, &mut size, &mut handle);
-        if error != 0 {
-            return Err(Error::Request(error));
-        }
-        let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
-        else {
-            if !handle.is_null() {
-                nv_rs_firmware_release(handle);
-            }
-            return Err(Error::Request(-5));
+        unsafe { Self::request_named(pci, GV100) }
+    }
+
+    /// Load and validate the Maxwell/Pascal pre-GSP container for `chip_id`.
+    /// # Safety
+    /// Same requirements as [`Self::request_gv100`].
+    pub unsafe fn request_legacy(
+        pci: *mut c_void,
+        chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    ) -> Result<Self, Error> {
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+        let path = match chip_id {
+            ChipId::Gm107 | ChipId::Gm108 | ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 => GM20X,
+            ChipId::Gp100 => GP100,
+            ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => GP10X,
         };
-        let loaded = Self { handle, data, size };
-        // Validate once here; `pack` relies on it.
-        Pack::parse(loaded.bytes()).map_err(Error::Format)?;
-        Ok(loaded)
+        unsafe { Self::request_named(pci, path) }
     }
 
     fn bytes(&self) -> &[u8] {

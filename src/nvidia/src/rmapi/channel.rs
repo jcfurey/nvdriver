@@ -965,6 +965,7 @@ pub struct ShareRequest<'a> {
 }
 
 pub struct ChannelRequest<'a> {
+    pub class: u32,
     pub client: u32,
     pub handle: u32,
     pub parent: u32,
@@ -1593,30 +1594,37 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::NO_MEMORY;
         };
-        // kchannelCreateUserdMemDesc_GV100.
+        // kchannelCreateUserdMemDesc_GV100 (Volta requires client-allocated hUserdMemory;
+        // Maxwell/Pascal allocate 512-byte BAR1 USERD slots internally when hUserdMemory == 0).
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
-        if userd_memory == 0 {
-            cleanup_rm_group(self, engine);
-            // The preallocated USERD of the BAR1 block; not implemented.
-            return status::NOT_SUPPORTED;
-        }
-        let Some(memory) = resolver.memory(request.client, userd_memory) else {
-            cleanup_rm_group(self, engine);
-            return status::OBJECT_NOT_FOUND;
-        };
-        let Backing::Video { offset: base, .. } = memory.backing else {
-            cleanup_rm_group(self, engine);
-            // USERD in system memory is not established.
-            return status::NOT_SUPPORTED;
-        };
-        let Some(userd) = base.checked_add(userd_offset).filter(|_| {
-            (userd_offset & !0x1ff)
-                .checked_add(fifo::USERD_BYTES as u64)
-                .is_some_and(|end| end <= memory.size)
-        }) else {
-            cleanup_rm_group(self, engine);
-            return status::INVALID_ADDRESS;
+        let (base, userd) = if userd_memory == 0 {
+            if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
+                (slot_off, slot_off)
+            } else {
+                cleanup_rm_group(self, engine);
+                return status::NOT_SUPPORTED;
+            }
+        } else {
+            let Some(memory) = resolver.memory(request.client, userd_memory) else {
+                cleanup_rm_group(self, engine);
+                return status::OBJECT_NOT_FOUND;
+            };
+            let Backing::Video { offset: base, .. } = memory.backing else {
+                cleanup_rm_group(self, engine);
+                // USERD in system memory is not established.
+                return status::NOT_SUPPORTED;
+            };
+            let Some(addr) = base.checked_add(userd_offset).filter(|_| {
+                (userd_offset & !0x1ff)
+                    .checked_add(fifo::USERD_BYTES as u64)
+                    .is_some_and(|end| end <= memory.size)
+            }) else {
+                cleanup_rm_group(self, engine);
+                return status::INVALID_ADDRESS;
+            };
+            (base, addr)
         };
         let Ok(userd_words) = fifo::userd_words(userd & !0x1ff, Aperture::Video) else {
             cleanup_rm_group(self, engine);

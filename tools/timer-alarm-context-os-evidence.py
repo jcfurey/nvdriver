@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Read-only installed580 OS timer/queue relocation evidence, no execution."""
 from pathlib import Path
 from elftools.elf.elffile import ELFFile

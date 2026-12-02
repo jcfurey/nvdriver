@@ -16,7 +16,7 @@ use std::sync::{
     Arc, Mutex,
 };
 static TEST_LOCK: Mutex<()> = Mutex::new(());
-extern "C" {
+unsafe extern "C" {
     fn fixture_set_alloc_fail(n: u32);
     fn fixture_set_free_fail(n: u32);
     fn fixture_set_process(value: bool);

@@ -11,11 +11,11 @@ static FAIL_ALLOC: AtomicUsize = AtomicUsize::new(usize::MAX);
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static FAIL_FREE: AtomicBool = AtomicBool::new(false);
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_clock_store_process_context() -> bool {
     CONTEXT.load(Ordering::Relaxed)
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_clock_store_alloc(bytes: usize) -> *mut std::ffi::c_void {
     if ALLOCS.fetch_add(1, Ordering::Relaxed) == FAIL_ALLOC.load(Ordering::Relaxed) {
         return std::ptr::null_mut();
@@ -30,7 +30,7 @@ unsafe extern "C" fn nv_rs_clock_store_alloc(bytes: usize) -> *mut std::ffi::c_v
         p.add(16).cast()
     }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_clock_store_free(p: *mut std::ffi::c_void) -> i32 {
     if FAIL_FREE.load(Ordering::Relaxed) {
         return -11;

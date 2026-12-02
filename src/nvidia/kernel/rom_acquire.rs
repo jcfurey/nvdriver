@@ -2,7 +2,7 @@
 use crate::{gpu::GpuLease, rom::OwnedCandidate, rom_cache::LinuxRomStorage};
 use core::ffi::c_void;
 use nv_rs_abi::NvStatus;
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rom_acpi_read(
         pci: *mut c_void,
         offset: u32,
@@ -79,50 +79,51 @@ impl Attempt {
         provided: Option<&[u8]>,
         display: Option<rom_source::Display<'_, D>>,
     ) -> Result<Self, Failure> {
-        let gpu = owner.try_clone().map_err(|error| Failure {
-            error: Error::Unavailable(error),
-            owner: None,
-        })?;
-        let mut boot = gpu.lock_register_io().map_err(|error| Failure {
-            error: Error::Unavailable(error),
-            owner: None,
-        })?;
-        let (architecture, implementation) = gpu.identity().map_err(|error| Failure {
-            error: Error::Unavailable(error),
-            owner: None,
-        })?;
-        let binding = rom_source::Selection::select(architecture, implementation, runtime)
-            .map_err(|status| Failure {
-                error: Error::Factory(status),
+        unsafe {
+            let gpu = owner.try_clone().map_err(|error| Failure {
+                error: Error::Unavailable(error),
                 owner: None,
             })?;
-        let factory =
-            Gv100PfFactory::select(architecture, implementation, runtime).map_err(|status| {
-                Failure {
+            let mut boot = gpu.lock_register_io().map_err(|error| Failure {
+                error: Error::Unavailable(error),
+                owner: None,
+            })?;
+            let (architecture, implementation) = gpu.identity().map_err(|error| Failure {
+                error: Error::Unavailable(error),
+                owner: None,
+            })?;
+            let binding = rom_source::Selection::select(architecture, implementation, runtime)
+                .map_err(|status| Failure {
                     error: Error::Factory(status),
                     owner: None,
-                }
-            })?;
-        let core = rom_acquire::supplied(
-            binding,
-            factory,
-            policy,
-            state,
-            provided,
-            LinuxRomStorage,
-            &mut boot,
-            display,
-        );
-        let available = gpu.identity();
-        drop(boot);
-        let attempt = Self { core, gpu, runtime };
-        if let Err(error) = available {
-            return Err(Failure {
-                error: Error::Removed(error),
-                owner: Some(attempt),
-            });
+                })?;
+            let factory = Gv100PfFactory::select(architecture, implementation, runtime).map_err(
+                |status| Failure {
+                    error: Error::Factory(status),
+                    owner: None,
+                },
+            )?;
+            let core = rom_acquire::supplied(
+                binding,
+                factory,
+                policy,
+                state,
+                provided,
+                LinuxRomStorage,
+                &mut boot,
+                display,
+            );
+            let available = gpu.identity();
+            drop(boot);
+            let attempt = Self { core, gpu, runtime };
+            if let Err(error) = available {
+                return Err(Failure {
+                    error: Error::Removed(error),
+                    owner: Some(attempt),
+                });
+            }
+            Ok(attempt)
         }
-        Ok(attempt)
     }
     pub fn decision(&self) -> rom_acquire::Decision {
         self.core.decision()
@@ -144,13 +145,15 @@ impl Attempt {
         cache: &nv_rs_core::gpu::rom_cache::Cache<LinuxRomStorage>,
         owner_key: u64,
     ) -> Result<rom_acquire::Decision, Error> {
-        let _operation = self.gpu.lock_register_io().map_err(Error::Unavailable)?;
-        let result = self
-            .core
-            .resume_cache(state, cache, owner_key)
-            .map_err(Error::Stage)?;
-        self.gpu.identity().map_err(Error::Removed)?;
-        Ok(result)
+        unsafe {
+            let _operation = self.gpu.lock_register_io().map_err(Error::Unavailable)?;
+            let result = self
+                .core
+                .resume_cache(state, cache, owner_key)
+                .map_err(Error::Stage)?;
+            self.gpu.identity().map_err(Error::Removed)?;
+            Ok(result)
+        }
     }
     /// # Safety
     /// The actual same-GPU source factory owns GPIO20f0 selected006045/057325,
@@ -163,21 +166,26 @@ impl Attempt {
         state: &mut rom_acquire::State<N>,
         gpu921: bool,
     ) -> Result<rom_acquire::Decision, Error> {
-        // Reject wrong source priority before taking an operation or reading.
-        if self.core.decision() != rom_acquire::Decision::Need(rom_acquire::Next::Prom) {
-            return Err(Error::Stage(rom_acquire::Error::InvalidContinuation));
+        unsafe {
+            // Reject wrong source priority before taking an operation or reading.
+            if self.core.decision() != rom_acquire::Decision::Need(rom_acquire::Next::Prom) {
+                return Err(Error::Stage(rom_acquire::Error::InvalidContinuation));
+            }
+            let mut io = self.gpu.lock_register_io().map_err(Error::Unavailable)?;
+            let (architecture, implementation) = self.gpu.identity().map_err(Error::Unavailable)?;
+            let selection = nv_rs_core::gpu::rom::PromSelection::select(
+                architecture,
+                implementation,
+                self.runtime,
+            )
+            .map_err(Error::Factory)?;
+            let result = self
+                .core
+                .resume_prom(state, selection, gpu921, &mut io)
+                .map_err(Error::Stage)?;
+            self.gpu.identity().map_err(Error::Removed)?;
+            Ok(result)
         }
-        let mut io = self.gpu.lock_register_io().map_err(Error::Unavailable)?;
-        let (architecture, implementation) = self.gpu.identity().map_err(Error::Unavailable)?;
-        let selection =
-            nv_rs_core::gpu::rom::PromSelection::select(architecture, implementation, self.runtime)
-                .map_err(Error::Factory)?;
-        let result = self
-            .core
-            .resume_prom(state, selection, gpu921, &mut io)
-            .map_err(Error::Stage)?;
-        self.gpu.identity().map_err(Error::Removed)?;
-        Ok(result)
     }
     /// # Safety
     /// State/timeout session and services belong to this GPU's actual source
@@ -191,26 +199,28 @@ impl Attempt {
         session: &mut nv_rs_core::gpu::timeout::Session,
         time: &mut T,
     ) -> Result<rom_acquire::Decision, Error> {
-        if !matches!(
-            self.core.decision(),
-            rom_acquire::Decision::Need(rom_acquire::Next::Acpi { .. })
-        ) {
-            return Err(Error::Stage(rom_acquire::Error::InvalidContinuation));
+        unsafe {
+            if !matches!(
+                self.core.decision(),
+                rom_acquire::Decision::Need(rom_acquire::Next::Acpi { .. })
+            ) {
+                return Err(Error::Stage(rom_acquire::Error::InvalidContinuation));
+            }
+            if !self.gpu.matches_pci(pci) {
+                return Err(Error::Unavailable(-18));
+            }
+            let _operation = self.gpu.lock_register_io().map_err(Error::Unavailable)?;
+            let mut reader = Acpi {
+                gpu: &self.gpu,
+                pci,
+            };
+            let result = self
+                .core
+                .resume_acpi(state, &mut reader, session, time)
+                .map_err(Error::Stage)?;
+            self.gpu.identity().map_err(Error::Removed)?;
+            Ok(result)
         }
-        if !self.gpu.matches_pci(pci) {
-            return Err(Error::Unavailable(-18));
-        }
-        let _operation = self.gpu.lock_register_io().map_err(Error::Unavailable)?;
-        let mut reader = Acpi {
-            gpu: &self.gpu,
-            pci,
-        };
-        let result = self
-            .core
-            .resume_acpi(state, &mut reader, session, time)
-            .map_err(Error::Stage)?;
-        self.gpu.identity().map_err(Error::Removed)?;
-        Ok(result)
     }
     #[allow(clippy::result_large_err)] // caller must retain the entire failed source owner
     pub fn into_selected(self) -> Result<Candidate, Self> {

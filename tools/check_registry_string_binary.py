@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Exact580 NBSI STRING wrapper and constructed NULL-slot instructions, no native calls."""
 import argparse,hashlib,json,struct,warnings
 from pathlib import Path

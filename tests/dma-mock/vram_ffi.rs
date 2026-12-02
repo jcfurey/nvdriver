@@ -2,7 +2,7 @@ use super::*;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use nv_rs_core::gpu::acr_image::{Image, Request, VramIo};
 use vram::{Error, VramOwner};
-extern "C" {
+unsafe extern "C" {
     fn fixture_vram_enable(scrub: bool);
     fn fixture_vram_disable();
     fn fixture_vram_fail(n: u32);

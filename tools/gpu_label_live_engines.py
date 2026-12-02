@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Label observed immediate EngState callbacks through original NVOC metadata.
 Read-only inputs; generates evidence, never samples or edits driver production.
 """

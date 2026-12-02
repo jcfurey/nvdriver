@@ -166,12 +166,24 @@ pub struct NvlinkLiveLinkInfo {
 }
 
 /// Encodes full `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`, 13344 bytes)
-/// for GV100 NVLink 2.0, including per-link `NV2080_CTRL_NVLINK_LINK_STATUS_INFO`
-/// entries (`0xd0` bytes each starting at `+0x20`) so `nvidia-smi nvlink --status`,
-/// `nvidia-smi topo -m`, and UVM `gpu_ops::usable_links` see live active NV2/NV1 links.
+/// for GV100 NVLink 2.0 using default V100-SXM2-32GB PCI identity (`0x1db5_10de`).
 pub fn encode_status_gv100(
     local_gpu_id: u32,
     links: &[NvlinkLiveLinkInfo; 6],
+    out: &mut [u8],
+) -> NvStatus {
+    encode_status_gv100_with_pci(local_gpu_id, 0x1db5_10de, links, &[0x1db5_10de; 6], out)
+}
+
+/// Encodes full `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`, 13344 bytes)
+/// for GV100 NVLink 2.0 with enumerated local/remote PCI identities, stock active link
+/// caps (`0x110a` with `VALID` set), `remoteDeviceInfo` at `+0x60`, and `localDeviceInfo`
+/// at `+0x98` (matching 580.178.04 ABI and fixing `#165` dual-NV6 LCE4 selection).
+pub fn encode_status_gv100_with_pci(
+    local_gpu_id: u32,
+    local_pci_dev_id: u32,
+    links: &[NvlinkLiveLinkInfo; 6],
+    remote_pci_dev_ids: &[u32; 6],
     out: &mut [u8],
 ) -> NvStatus {
     let st = encode_status(0x3f, out);
@@ -190,14 +202,27 @@ pub fn encode_status_gv100(
     let local_domain = (local_gpu_id >> 16) & 0xffff;
     let local_bus = ((local_gpu_id >> 8) & 0xff) as u16;
     let local_dev = (local_gpu_id & 0xff) as u16;
+    let loc_pci = if local_pci_dev_id != 0 {
+        local_pci_dev_id
+    } else {
+        0x1db5_10de
+    };
 
     for (idx, info) in links.iter().enumerate() {
         let base = 0x20 + idx * 0xd0;
         if base + 0xd0 > out.len() {
             break;
         }
-        // +0x00 capsTbl: VALID|ACTIVE|P2P|SYSMEM|P2P_ATOMICS|SYSMEM_ATOMICS
-        put32(out, base, 0x0000_01ff);
+        // +0x00 capsTbl: stock GV100 NVLink 2.0 active caps (`0x110a` with VALID set, #165).
+        put32(
+            out,
+            base,
+            if info.active {
+                0x0000_110a
+            } else {
+                0x0000_0000
+            },
+        );
         out[base + 0x04] = 1; // phyType = NVHS
         out[base + 0x05] = 8; // subLinkWidth = 8 lanes (NVLink 2.0)
                               // +0x08 linkState: 3 = ACTIVE, 0 = INIT
@@ -225,33 +250,38 @@ pub fn encode_status_gv100(
             out[base + 0x3a] = info.remote_link;
             out[base + 0x3b] = idx as u8;
 
-            // remoteDeviceInfo at +0x60 (NV2080_CTRL_NVLINK_DEVICE_INFO, 0x30 bytes):
+            // remoteDeviceInfo at +0x60 (NV2080_CTRL_NVLINK_DEVICE_INFO, 0x38 bytes):
             //   +0x00 deviceIdFlags (1 = PCI), +0x04 domain, +0x08 bus, +0x0a device,
             //   +0x0c function, +0x10 pciDeviceId, +0x18 deviceType (2 = GPU)
             let rem_base = base + 0x60;
             let rem_domain = (info.remote_gpu_id >> 16) & 0xffff;
             let rem_bus = ((info.remote_gpu_id >> 8) & 0xff) as u16;
             let rem_dev = (info.remote_gpu_id & 0xff) as u16;
+            let rem_pci = if remote_pci_dev_ids[idx] != 0 {
+                remote_pci_dev_ids[idx]
+            } else {
+                loc_pci
+            };
             put32(out, rem_base, 1); // FLAGS_PCI
             put32(out, rem_base + 0x04, rem_domain);
             put16(out, rem_base + 0x08, rem_bus);
             put16(out, rem_base + 0x0a, rem_dev);
             put16(out, rem_base + 0x0c, 0);
-            put32(out, rem_base + 0x10, 0x1db5_10de);
+            put32(out, rem_base + 0x10, rem_pci);
             put64(out, rem_base + 0x18, 2); // DEVICE_TYPE_GPU
         } else {
             out[base + 0x38] = 0;
             out[base + 0x3b] = idx as u8;
             put64(out, base + 0x60 + 0x18, 0xff); // DEVICE_TYPE_NONE
         }
-        // localDeviceInfo at +0x90:
-        let loc_base = base + 0x90;
+        // localDeviceInfo at +0x98 (0x60 + 0x38 = 0x98, matching 580.178.04 ABI):
+        let loc_base = base + 0x98;
         put32(out, loc_base, 1); // FLAGS_PCI
         put32(out, loc_base + 0x04, local_domain);
         put16(out, loc_base + 0x08, local_bus);
         put16(out, loc_base + 0x0a, local_dev);
         put16(out, loc_base + 0x0c, 0);
-        put32(out, loc_base + 0x10, 0x1db5_10de);
+        put32(out, loc_base + 0x10, loc_pci);
         put64(out, loc_base + 0x18, 2); // DEVICE_TYPE_GPU
     }
     NvStatus::OK

@@ -1418,6 +1418,9 @@ pub const MAPPINGS: usize = 3072;
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
     pub mappings: Slab<Mapping, 0, A>,
+    /// Backings currently pinned by in-flight FD export slots (prevents premature release
+    /// when the exporting handle is freed before the peer imports the FD).
+    export_pins: Slab<(u32, Backing), 0, A>,
     scratch: DynVec<Extent, A>,
 }
 
@@ -1427,12 +1430,60 @@ impl<A: RmAlloc> Default for Table<A> {
     }
 }
 
+/// Canonical identity check for whether two memory objects share the same underlying
+/// OS pages, pinned user range, or GPU VRAM extent.
+pub fn backing_shares_resource(gpu_a: u32, a: Backing, gpu_b: u32, b: Backing) -> bool {
+    match (a, b) {
+        (Backing::System { pages: pa, .. }, Backing::System { pages: pb, .. }) => {
+            pa != 0 && pa == pb
+        }
+        (Backing::UserPages { lock: la, .. }, Backing::UserPages { lock: lb, .. }) => {
+            la != 0 && la == lb
+        }
+        (
+            Backing::Video {
+                offset: oa,
+                bytes: ba,
+                ..
+            },
+            Backing::Video {
+                offset: ob,
+                bytes: bb,
+                ..
+            },
+        ) => gpu_a == gpu_b && ba != 0 && oa == ob && ba == bb,
+        _ => false,
+    }
+}
+
 impl<A: RmAlloc> Table<A> {
     pub const fn new() -> Self {
         Self {
             objects: Slab::new(),
             mappings: Slab::new(),
+            export_pins: Slab::new(),
             scratch: DynVec::new(),
+        }
+    }
+
+    /// Pins a backing referenced by an FD export slot so freeing the source handle does not
+    /// release OS pages / VRAM / user-page locks before a peer imports it.
+    pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {
+        let Some(idx) = self.export_pins.alloc_slot() else {
+            return false;
+        };
+        self.export_pins[idx] = Some((gpu, backing));
+        true
+    }
+
+    /// Releases one export-slot pin for `(gpu, backing)`.
+    pub fn unpin_export(&mut self, gpu: u32, backing: Backing) {
+        if let Some(slot) = self
+            .export_pins
+            .iter_mut()
+            .find(|s| s.is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing)))
+        {
+            *slot = None;
         }
     }
     /// Allocates a video-memory extent in O(N log N) using `self.scratch`.
@@ -1512,31 +1563,19 @@ impl<A: RmAlloc> Table<A> {
             })
             .and_then(Option::take)
     }
-    /// Returns `true` if any remaining live memory handle still references the same
-    /// OS system-page token or GPU VRAM region, preventing UAF when an original handle
-    /// is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
+    /// Returns `true` if any remaining live memory handle or FD export slot still references
+    /// the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
+    /// when an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
     pub fn has_backing_ref(&self, gpu: u32, backing: Backing) -> bool {
         self.objects
             .iter()
             .flatten()
-            .any(|obj| match (backing, obj.backing) {
-                (Backing::System { pages: a, .. }, Backing::System { pages: b, .. }) => {
-                    a != 0 && a == b
-                }
-                (
-                    Backing::Video {
-                        offset: a,
-                        bytes: ab,
-                        ..
-                    },
-                    Backing::Video {
-                        offset: b,
-                        bytes: bb,
-                        ..
-                    },
-                ) => obj.gpu == gpu && a == b && ab == bb,
-                _ => false,
-            })
+            .any(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
+            || self
+                .export_pins
+                .iter()
+                .flatten()
+                .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
     }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
@@ -1564,16 +1603,102 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    /// Total bytes of video memory currently allocated on `gpu`.
-    pub fn video_allocated_bytes(&self, gpu: u32) -> u64 {
-        self.objects
-            .iter()
-            .flatten()
-            .filter_map(|object| match object.backing {
-                Backing::Video { bytes, .. } if object.gpu == gpu => Some(bytes),
-                _ => None,
-            })
-            .fold(0u64, u64::saturating_add)
+    /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)
+    /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
+    /// IPC-aliased handles are counted once).
+    pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
+        self.scratch.clear();
+        for object in self.objects.iter().flatten() {
+            if let Backing::Video { offset, bytes, .. } = object.backing {
+                if object.gpu == gpu && bytes != 0 {
+                    let ext = Extent {
+                        base: offset,
+                        last: offset.saturating_add(bytes - 1),
+                    };
+                    if !self.scratch.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
+            }
+        }
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let mut total = 0u64;
+        let mut current: Option<Extent> = None;
+        for &ext in self.scratch.as_slice() {
+            match &mut current {
+                Some(cur) if ext.base <= cur.last => {
+                    if ext.last > cur.last {
+                        cur.last = ext.last;
+                    }
+                }
+                Some(cur) => {
+                    total =
+                        total.saturating_add(cur.last.saturating_sub(cur.base).saturating_add(1));
+                    *cur = ext;
+                }
+                None => current = Some(ext),
+            }
+        }
+        if let Some(cur) = current {
+            total = total.saturating_add(cur.last.saturating_sub(cur.base).saturating_add(1));
+        }
+        Ok(total)
+    }
+    /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` in
+    /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
+    /// so duped or IPC-aliased handles are counted once.
+    pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
+        if region.base > region.last {
+            return Ok((0, 0));
+        }
+        self.scratch.clear();
+        for object in self.objects.iter().flatten() {
+            if let Backing::Video { offset, bytes, .. } = object.backing {
+                if object.gpu == gpu && bytes != 0 {
+                    let ext = Extent {
+                        base: offset,
+                        last: offset.saturating_add(bytes - 1),
+                    };
+                    if !self.scratch.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
+            }
+        }
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let mut cursor = region.base;
+        let mut used = 0u64;
+        let mut largest_free = 0u64;
+        let mut exhausted = false;
+        for &ext in self.scratch.as_slice() {
+            if ext.last < cursor {
+                continue;
+            }
+            if ext.base > region.last {
+                break;
+            }
+            if ext.base > cursor {
+                let gap = ext.base - cursor;
+                if gap > largest_free {
+                    largest_free = gap;
+                }
+                cursor = ext.base;
+            }
+            let end = ext.last.min(region.last);
+            used = used.saturating_add(end.saturating_sub(cursor).saturating_add(1));
+            if end == region.last {
+                exhausted = true;
+                break;
+            }
+            cursor = end + 1;
+        }
+        if !exhausted && cursor <= region.last {
+            let gap = region.last.saturating_sub(cursor).saturating_add(1);
+            if gap > largest_free {
+                largest_free = gap;
+            }
+        }
+        Ok((used, largest_free))
     }
     /// The `index`-th range the allocator of `gpu` has handed out.
     pub fn video_extent(&self, gpu: u32, index: usize) -> Option<Extent> {
@@ -1750,6 +1875,48 @@ mod tests {
     }
 
     #[test]
+    fn user_pages_backing_refs_share_the_lock_token() {
+        let shared = Backing::UserPages {
+            lock: 0x1234,
+            pages: 0x5678,
+            writable: true,
+        };
+        let object = |handle| Object {
+            client: 1,
+            handle,
+            gpu: 2,
+            size: PAGE_4K,
+            backing: shared,
+            p2p: 0,
+            duped: false,
+        };
+        let mut table: Table = Table::new();
+        table.insert(object(10)).unwrap();
+        table.insert(object(11)).unwrap();
+
+        let removed = table.remove(1, 10).unwrap();
+        assert!(table.has_backing_ref(removed.gpu, removed.backing));
+        assert!(!table.has_backing_ref(
+            removed.gpu,
+            Backing::UserPages {
+                lock: 0x9abc,
+                pages: 0x5678,
+                writable: true,
+            }
+        ));
+        assert!(!table.has_backing_ref(
+            removed.gpu,
+            Backing::System {
+                pages: 0x1234,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+            }
+        ));
+    }
+
+    #[test]
     fn workload_video_request() {
         // The first video memory request of the captured CUDA run.
         let mut block = [0u8; PARAMS];
@@ -1843,6 +2010,71 @@ mod tests {
         assert_eq!(
             os_descriptor(0x4000_1010, 0x7f00_0020_0000, u64::MAX),
             Err(status::INVALID_LIMIT)
+        );
+    }
+
+    #[test]
+    fn video_allocated_bytes_and_heap_stats_dedup_aliases_and_find_largest_gap() {
+        let region = Extent {
+            base: 0x1000_0000,
+            last: 0x3fff_ffff,
+        };
+        let mut table: Table = Table::new();
+        assert_eq!(table.video_heap_stats(7, region), Ok((0, 0x3000_0000)));
+
+        let mid = Backing::Video {
+            offset: 0x2000_0000,
+            bytes: 0x1000_0000,
+            page: PAGE_4K,
+            pte_kind: 0,
+        };
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 7,
+                size: 0x1000_0000,
+                backing: mid,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        table
+            .insert(Object {
+                client: 2,
+                handle: 2,
+                gpu: 7,
+                size: 0x1000_0000,
+                backing: mid,
+                p2p: 0,
+                duped: true,
+            })
+            .unwrap();
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x1000_0000));
+        assert_eq!(
+            table.video_heap_stats(7, region),
+            Ok((0x1000_0000, 0x1000_0000))
+        );
+        table
+            .insert(Object {
+                client: 1,
+                handle: 3,
+                gpu: 7,
+                size: 0x0400_0000,
+                backing: Backing::Video {
+                    offset: 0x1000_0000,
+                    bytes: 0x0400_0000,
+                    page: PAGE_4K,
+                    pte_kind: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x1400_0000));
+        assert_eq!(
+            table.video_heap_stats(7, region),
+            Ok((0x1400_0000, 0x1000_0000))
         );
     }
 }

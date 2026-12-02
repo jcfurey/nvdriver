@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Run original proprietary timer init; intercept only OS/MMIO/diagnostic leaves."""
 import argparse,hashlib,itertools,json,struct,warnings
 from pathlib import Path

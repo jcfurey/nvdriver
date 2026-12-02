@@ -29,7 +29,14 @@ import struct
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OBJECT = Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary")
+DEFAULT_OBJECT_CANDIDATES = (
+    Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
+    Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
+)
+DEFAULT_OBJECT = next(
+    (p for p in DEFAULT_OBJECT_CANDIDATES if p.exists()),
+    DEFAULT_OBJECT_CANDIDATES[0],
+)
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 MAGIC = b"NVRSFW01"
 # Tagged bundles selected for GV100 by the recovered ACR and SEC2 getters.
@@ -75,9 +82,25 @@ MSENC_DIRECT = (0x114acd0, 0x114ae08)
 #   0x114f3f8  tag 0x18: MINION 11-word layout header (44 B decoded / 29 B stored)
 MINION_BUNDLES = (0x1143968,)
 
+# Maxwell & Pascal pre-GSP firmware bundles recovered via REA from 580.178.04 nv-kernel.o_binary:
+#   GM20x (gm20x.fw): _nv016827rm (0x11432b8 ACR HS), _nv016823rm/_nv016824rm (0x1143200/0x1143248 ACR sigs),
+#                     _nv052064rm (0x1143330 PMU HS bl), _nv052095rm/_nv052096rm (0x11437b8/0x1143790 PMU LS)
+#   GP100 (gp100.fw): _nv016828rm (0x1143290 ACR HS), _nv016825rm (0x11431b8 ACR sigs),
+#                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
+#   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
+#                     _nv052098rm (0x1143768 PMU LS)
+LEGACY_FAMILY_BUNDLES = {
+    "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
+    "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
+    "gp10x": (0x1143150, 0x1143308, 0x1143768),
+}
+
 parser = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
 parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
+parser.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
+                    default="gv100",
+                    help="target firmware family to extract (default: gv100; 'all' extracts gv100+gm20x+gp100+gp10x)")
 parser.add_argument("--out", type=Path,
                     default=ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw")
 parser.add_argument("--manifest", type=Path,
@@ -196,20 +219,24 @@ if [pointers[0x11432e0 + 8 + 16 * index + 8] for index in range(word(0x11432e0))
             0x12, 0x23]:
     raise SystemExit("bundle 0x11432e0 is not the PMU boot loader pair")
 
-header = 48 + 64 * len(records)
-payload = bytearray()
-table = bytearray()
-for record in records:
-    while (header + len(payload)) % 8:
-        payload.append(0)
-    record["offset"] = header + len(payload)
-    payload += record["stored"]
-    table += struct.pack("<8I", record["descriptor"], record["bundle"], record["tag"],
-                         record["decoded_size"], record["stored_bytes"], record["flags"],
-                         record["offset"], 0)
-    table += hashlib.sha256(record["stored"]).digest()
-container = (MAGIC + struct.pack("<II", 1, len(records)) + bytes.fromhex(DIGEST) + bytes(table)
-             + bytes(payload))
+def pack_container(recs):
+    hdr = 48 + 64 * len(recs)
+    pay = bytearray()
+    tbl = bytearray()
+    for rec in recs:
+        while (hdr + len(pay)) % 8:
+            pay.append(0)
+        rec["offset"] = hdr + len(pay)
+        pay += rec["stored"]
+        tbl += struct.pack("<8I", rec["descriptor"], rec["bundle"], rec["tag"],
+                           rec["decoded_size"], rec["stored_bytes"], rec["flags"],
+                           rec["offset"], 0)
+        tbl += hashlib.sha256(rec["stored"]).digest()
+    return (MAGIC + struct.pack("<II", 1, len(recs)) + bytes.fromhex(DIGEST)
+            + bytes(tbl) + bytes(pay))
+
+
+container = pack_container(records)
 manifest = {
     "source_sha256": DIGEST,
     "container": "nvidia-rs/580.178.04/gv100.fw",
@@ -246,12 +273,39 @@ manifest = {
                 for record in records],
 }
 manifest_text = json.dumps(manifest, indent=1) + "\n"
-if arguments.check:
-    if (not arguments.out.exists() or arguments.out.read_bytes() != container
-            or arguments.manifest.read_text() != manifest_text):
-        raise SystemExit("the firmware container or manifest is stale")
-else:
-    arguments.out.parent.mkdir(parents=True, exist_ok=True)
-    arguments.out.write_bytes(container)
-    arguments.manifest.write_text(manifest_text)
-print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
+def build_legacy_pack(family_name):
+    fam_records = []
+    fam_seen = {}
+    for bundle in LEGACY_FAMILY_BUNDLES[family_name]:
+        for index in range(word(bundle)):
+            entry = bundle + 8 + 16 * index
+            desc_addr = pointers[entry + 8]
+            if desc_addr in fam_seen:
+                continue
+            rec = descriptor(desc_addr, bundle, word(entry))
+            fam_records.append(rec)
+            fam_seen[desc_addr] = rec
+    blob = pack_container(fam_records)
+    out_path = arguments.out.parent / f"{family_name}.fw"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(blob)
+    print(f"{family_name}.fw: {len(fam_records)} records, {len(blob)} bytes, "
+          f"sha256 {hashlib.sha256(blob).hexdigest()}")
+
+
+if arguments.family in ("gv100", "all"):
+    if arguments.check:
+        if (not arguments.out.exists() or arguments.out.read_bytes() != container
+                or arguments.manifest.read_text() != manifest_text):
+            raise SystemExit("the firmware container or manifest is stale")
+    else:
+        arguments.out.parent.mkdir(parents=True, exist_ok=True)
+        arguments.out.write_bytes(container)
+        arguments.manifest.write_text(manifest_text)
+    print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
+
+if arguments.family == "all":
+    for fam in ("gm20x", "gp100", "gp10x"):
+        build_legacy_pack(fam)
+elif arguments.family in LEGACY_FAMILY_BUNDLES:
+    build_legacy_pack(arguments.family)

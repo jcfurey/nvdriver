@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute whole original031359 GPU-instance selection in private Unicorn RAM."""
 import argparse
 import hashlib

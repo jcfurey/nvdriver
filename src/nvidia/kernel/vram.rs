@@ -21,7 +21,7 @@ use nv_rs_core::{
 };
 const CAPACITY: usize = 8;
 static NEXT: AtomicU64 = AtomicU64::new(1);
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(p: *mut c_void) -> i32;
     fn nv_rs_clock_store_process_context() -> bool;
@@ -100,52 +100,55 @@ impl VramOwner {
     /// not recursively hold this GPU's operation mutex. None of these facts is
     /// inferred from BOOT identity, LOCAL_MEMORY_RANGE or a successful probe.
     pub unsafe fn prepare_after_memory_init(gpu: GpuLease) -> Result<Self, PrepareFailure> {
-        if !nv_rs_clock_store_process_context() {
-            return Err(PrepareFailure {
-                error: Error::Kernel(-11),
-                owner: None,
-                gpu: Some(gpu),
-            });
-        }
-        let id = match NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) {
-            Ok(v) => v,
-            Err(_) => {
+        unsafe {
+            if !nv_rs_clock_store_process_context() {
                 return Err(PrepareFailure {
-                    error: Error::State,
+                    error: Error::Kernel(-11),
                     owner: None,
                     gpu: Some(gpu),
-                })
+                });
             }
-        };
-        let Some(pointer) =
-            NonNull::new(nv_rs_clock_store_alloc(mem::size_of::<Workspace>()).cast::<Workspace>())
-        else {
-            return Err(PrepareFailure {
-                error: Error::Kernel(-12),
-                owner: None,
-                gpu: Some(gpu),
-            });
-        };
-        let raw = pointer.as_ptr();
-        ptr::addr_of_mut!((*raw).gpu).write(Some(ManuallyDrop::new(gpu)));
-        ptr::addr_of_mut!((*raw).id).write(id);
-        ptr::addr_of_mut!((*raw).next).write(1);
-        ptr::addr_of_mut!((*raw).retired).write(false);
-        ptr::addr_of_mut!((*raw).heap).write(None);
-        ptr::addr_of_mut!((*raw).slots).write(None);
-        ptr::addr_of_mut!((*raw).probe).write(vram::Probe::new());
-        ptr::addr_of_mut!((*raw).window).write(pramin::Window::new());
-        let mut owner = Self {
-            pointer: Some(pointer),
-        };
-        if let Err(error) = owner.discover() {
-            return Err(PrepareFailure {
-                error,
-                owner: Some(owner),
-                gpu: None,
-            });
+            let id =
+                match NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Err(PrepareFailure {
+                            error: Error::State,
+                            owner: None,
+                            gpu: Some(gpu),
+                        })
+                    }
+                };
+            let Some(pointer) = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<Workspace>()).cast::<Workspace>(),
+            ) else {
+                return Err(PrepareFailure {
+                    error: Error::Kernel(-12),
+                    owner: None,
+                    gpu: Some(gpu),
+                });
+            };
+            let raw = pointer.as_ptr();
+            ptr::addr_of_mut!((*raw).gpu).write(Some(ManuallyDrop::new(gpu)));
+            ptr::addr_of_mut!((*raw).id).write(id);
+            ptr::addr_of_mut!((*raw).next).write(1);
+            ptr::addr_of_mut!((*raw).retired).write(false);
+            ptr::addr_of_mut!((*raw).heap).write(None);
+            ptr::addr_of_mut!((*raw).slots).write(None);
+            ptr::addr_of_mut!((*raw).probe).write(vram::Probe::new());
+            ptr::addr_of_mut!((*raw).window).write(pramin::Window::new());
+            let mut owner = Self {
+                pointer: Some(pointer),
+            };
+            if let Err(error) = owner.discover() {
+                return Err(PrepareFailure {
+                    error,
+                    owner: Some(owner),
+                    gpu: None,
+                });
+            }
+            Ok(owner)
         }
-        Ok(owner)
     }
     fn work(&self) -> Result<&Workspace, Error> {
         Ok(unsafe { self.pointer.ok_or(Error::State)?.as_ref() })
@@ -155,53 +158,55 @@ impl VramOwner {
     }
     #[inline(never)]
     unsafe fn discover(&mut self) -> Result<(), Error> {
-        let w = self.work_mut()?;
-        let gpu = w.gpu.as_ref().ok_or(Error::State)?;
-        let boot = gpu.boot().map_err(Error::Kernel)?;
-        let pci = gpu.pci_identity().map_err(Error::Kernel)?;
-        let mut guard = gpu.lock_register_io().map_err(Error::Kernel)?;
-        let virtualization = if (boot.boot1 >> 16) & 3 == 1 {
-            Some(guard.read(0x8f020).map_err(Error::Kernel)?)
-        } else {
-            None
-        };
-        Profile::from_normal_pci(&PciSelection {
-            boot42: boot.boot42,
-            boot4: boot.boot1,
-            virtualization_8f020: virtualization,
-            linux_is_virtfn: pci.is_virtfn,
-        })
-        .map_err(Error::Profile)?;
-        // Never silently re-purpose a coherent/noncoherent SYS PRAMIN window.
-        // The selected original CPU-copy leaf assumes a framebuffer window.
-        if guard.read(0x1700).map_err(Error::Kernel)? & 0x03000000 != 0 {
-            return Err(Error::Input);
+        unsafe {
+            let w = self.work_mut()?;
+            let gpu = w.gpu.as_ref().ok_or(Error::State)?;
+            let boot = gpu.boot().map_err(Error::Kernel)?;
+            let pci = gpu.pci_identity().map_err(Error::Kernel)?;
+            let mut guard = gpu.lock_register_io().map_err(Error::Kernel)?;
+            let virtualization = if (boot.boot1 >> 16) & 3 == 1 {
+                Some(guard.read(0x8f020).map_err(Error::Kernel)?)
+            } else {
+                None
+            };
+            Profile::from_normal_pci(&PciSelection {
+                boot42: boot.boot42,
+                boot4: boot.boot1,
+                virtualization_8f020: virtualization,
+                linux_is_virtfn: pci.is_virtfn,
+            })
+            .map_err(Error::Profile)?;
+            // Never silently re-purpose a coherent/noncoherent SYS PRAMIN window.
+            // The selected original CPU-copy leaf assumes a framebuffer window.
+            if guard.read(0x1700).map_err(Error::Kernel)? & 0x03000000 != 0 {
+                return Err(Error::Input);
+            }
+            let mut io = RegisterIo {
+                guard: &mut guard,
+                last: None,
+            };
+            let facts = w
+                .probe
+                .discover(&mut io)
+                .map_err(|e| io.last.map(Error::Kernel).unwrap_or(Error::Memory(e)))?;
+            let mut storage = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<[vram::Slot; CAPACITY]>())
+                    .cast::<[vram::Slot; CAPACITY]>(),
+            )
+            .ok_or(Error::Kernel(-12))?;
+            w.slots = Some(storage);
+            for index in 0..CAPACITY {
+                storage
+                    .as_ptr()
+                    .cast::<vram::Slot>()
+                    .add(index)
+                    .write(core::hint::black_box(vram::Slot::empty()));
+            }
+            // Independent CPU allocation outlives the exclusive Heap borrow. It is
+            // never aliased by Workspace references and is freed only after heap=None.
+            w.heap = Some(Heap::new(facts, storage.as_mut()).map_err(Error::Memory)?);
+            Ok(())
         }
-        let mut io = RegisterIo {
-            guard: &mut guard,
-            last: None,
-        };
-        let facts = w
-            .probe
-            .discover(&mut io)
-            .map_err(|e| io.last.map(Error::Kernel).unwrap_or(Error::Memory(e)))?;
-        let mut storage = NonNull::new(
-            nv_rs_clock_store_alloc(mem::size_of::<[vram::Slot; CAPACITY]>())
-                .cast::<[vram::Slot; CAPACITY]>(),
-        )
-        .ok_or(Error::Kernel(-12))?;
-        w.slots = Some(storage);
-        for index in 0..CAPACITY {
-            storage
-                .as_ptr()
-                .cast::<vram::Slot>()
-                .add(index)
-                .write(core::hint::black_box(vram::Slot::empty()));
-        }
-        // Independent CPU allocation outlives the exclusive Heap borrow. It is
-        // never aliased by Workspace references and is freed only after heap=None.
-        w.heap = Some(Heap::new(facts, storage.as_mut()).map_err(Error::Memory)?);
-        Ok(())
     }
     pub fn matches_gpu(&self, gpu: &GpuLease) -> bool {
         self.work()
@@ -573,58 +578,58 @@ impl Drop for VramOwner {
 #[cfg(feature = "codegen_audit")]
 mod audit {
     use super::*;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_PREPARE: unsafe fn(GpuLease) -> Result<VramOwner, PrepareFailure> =
         VramOwner::prepare_after_memory_init;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_CLOSE: fn(&mut VramOwner) -> Result<(), Error> = VramOwner::close;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_CREATE: fn(
         &mut VramOwner,
         Request,
     ) -> Result<Descriptor, ServiceError<Error>> = VramOwner::create;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_ALLOCATE: fn(
         &mut VramOwner,
         &mut Descriptor,
     ) -> Result<(), ServiceError<Error>> = VramOwner::allocate;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_MAP: fn(
         &mut VramOwner,
         &mut Descriptor,
     ) -> Result<CpuMapping, ServiceError<Error>> = VramOwner::map_cpu;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_COPY: fn(
         &mut VramOwner,
         &mut CpuMapping,
         &[u8],
     ) -> Result<(), ServiceError<Error>> = VramOwner::copy;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_UNMAP: fn(
         &mut VramOwner,
         &mut Descriptor,
         &mut CpuMapping,
         u32,
     ) -> Result<(), ServiceError<Error>> = VramOwner::unmap_cpu;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_RELEASE: fn(
         &mut VramOwner,
         &mut Descriptor,
     ) -> Result<(), ServiceError<Error>> = VramOwner::release;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_READ: fn(
         &mut VramOwner,
         &mut CpuMapping,
         &mut [u8],
     ) -> Result<(), ServiceError<Error>> = VramOwner::read;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_READ_LOCKED: fn(
         &mut VramOwner,
         &mut CpuMapping,
         &mut [u8],
         &mut LockedGpuRegisters,
     ) -> Result<(), ServiceError<Error>> = VramOwner::read_with_operation;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_VRAM_COPY_LOCKED: fn(
         &mut VramOwner,
         &mut CpuMapping,

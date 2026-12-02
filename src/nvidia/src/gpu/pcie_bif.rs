@@ -15,6 +15,7 @@ pub const NV_XVE_LINK_CONTROL_STATUS_2: u32 = 0x0008_80a8;
 pub const NV_XVE_PRIV_XV_0: u32 = 0x0008_8150;
 
 pub const LINK_CTRL_RETRAIN_BIT: u32 = 1 << 5;
+pub const LINK_STATUS_TRAINING_BIT: u32 = 1 << 27;
 pub const LINK_CTRL_ASPM_MASK: u32 = 0x3;
 
 /// Standard PCIe link generations (encoded 1..=5 in `LINK_STATUS[19:16]`).
@@ -123,6 +124,46 @@ impl PcieBifState {
         io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)
     }
 
+    /// Forces a target PCIe generation (`#168`: mining card Gen1->Gen2 / legacy host Gen3),
+    /// clamping to `min(self.max_speed, upstream_max)`, polling `LINK_STATUS_TRAINING_BIT` to
+    /// completion, and rolling back to the original target speed if training times out.
+    pub fn force_link_speed_with_retrain(
+        &self,
+        io: &mut impl RegisterIo,
+        requested: PcieSpeed,
+        upstream_max: PcieSpeed,
+        mut delay_us: impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+        let before = self.read_link_status(io)?.speed;
+        let effective = requested.min(self.max_speed).min(upstream_max);
+        if before >= effective {
+            return Ok((before, before));
+        }
+        let orig_lcs2 = io.read32(NV_XVE_LINK_CONTROL_STATUS_2)?;
+        io.write32(
+            NV_XVE_LINK_CONTROL_STATUS_2,
+            (orig_lcs2 & !0xf) | (effective as u32),
+        )?;
+        let cur1 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+        io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
+        let mut trained = false;
+        for _ in 0..200 {
+            let st = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+            if (st & LINK_STATUS_TRAINING_BIT) == 0 {
+                trained = true;
+                break;
+            }
+            delay_us(500);
+        }
+        if !trained {
+            // Roll back target link speed on training timeout.
+            let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2);
+            return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+        }
+        let after = self.read_link_status(io)?.speed;
+        Ok((before, after))
+    }
+
     /// Configures PCIe ASPM mode while respecting `RMDisableGpuASPMFlags` and `RMAspmL1War3729821`.
     pub fn configure_aspm(
         &self,
@@ -199,5 +240,30 @@ mod tests {
         bif.aspm_l1_war_3729821 = true;
         let eff = bif.configure_aspm(&mut regs, AspmMode::L0sL1).unwrap();
         assert_eq!(eff, AspmMode::L0s); // L1 masked by WAR 3729821
+    }
+
+    #[test]
+    fn force_link_speed_upgrades_gen1_to_gen2_and_rolls_back_on_timeout() {
+        let mut regs = MockBifRegs {
+            lcs: (16 << 20) | (1 << 16), // Gen1 x16
+            lcs2: 1,
+        };
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let (before, _after) = bif
+            .force_link_speed_with_retrain(&mut regs, PcieSpeed::Gen2, PcieSpeed::Gen2, |_| {})
+            .unwrap();
+        assert_eq!(before, PcieSpeed::Gen1);
+        assert_eq!(regs.lcs2 & 0xf, 2);
+
+        // Stuck LINK_STATUS_TRAINING_BIT must time out and roll back lcs2.
+        let mut stuck = MockBifRegs {
+            lcs: LINK_STATUS_TRAINING_BIT | (1 << 16),
+            lcs2: 1,
+        };
+        assert_eq!(
+            bif.force_link_speed_with_retrain(&mut stuck, PcieSpeed::Gen3, PcieSpeed::Gen3, |_| {}),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(stuck.lcs2 & 0xf, 1);
     }
 }

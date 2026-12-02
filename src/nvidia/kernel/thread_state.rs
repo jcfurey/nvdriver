@@ -15,7 +15,7 @@ use core::{
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::thread_timeout::{self, Database, Gpu, Lookup, Node, Services};
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_thread_storage_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_thread_storage_free(allocation: *mut c_void);
     fn nv_rs_thread_lock_create() -> *mut c_void;
@@ -79,14 +79,16 @@ struct CallbackValue<T> {
     value: Option<T>,
 }
 unsafe fn release_callback<T: FnOnce()>(callback: NonNull<Callback>, execute: bool) {
-    let value = callback.cast::<CallbackValue<T>>();
-    if execute {
-        if let Some(function) = (*value.as_ptr()).value.take() {
-            function();
+    unsafe {
+        let value = callback.cast::<CallbackValue<T>>();
+        if execute {
+            if let Some(function) = (*value.as_ptr()).value.take() {
+                function();
+            }
         }
+        ptr::drop_in_place(value.as_ptr());
+        nv_rs_thread_storage_free(value.as_ptr().cast());
     }
-    ptr::drop_in_place(value.as_ptr());
-    nv_rs_thread_storage_free(value.as_ptr().cast());
 }
 struct State {
     database: Database,
@@ -181,107 +183,109 @@ impl Registry {
         caller: u64,
         services: &mut S,
     ) -> Result<Option<Entry<'_>>, NvStatus> {
-        if flags & 15 != 0 {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
-        let database = self.timeout_database();
-        if database.setup_flags & thread_timeout::ENABLED == 0 {
-            return Ok(None);
-        }
-        if !nv_rs_gpu_module_get() {
-            return Err(INVALID_STATE);
-        }
-        let mut process_flags = 0;
-        let task = match NonNull::new(nv_rs_thread_task_get(&mut process_flags)) {
-            Some(task) => task,
-            None => {
-                nv_rs_gpu_module_put();
+        unsafe {
+            if flags & 15 != 0 {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            let database = self.timeout_database();
+            if database.setup_flags & thread_timeout::ENABLED == 0 {
+                return Ok(None);
+            }
+            if !nv_rs_gpu_module_get() {
                 return Err(INVALID_STATE);
             }
-        };
-        let pointer = match NonNull::new(nv_rs_thread_storage_alloc(size_of::<StoredNode>())) {
-            Some(value) => value.cast::<StoredNode>(),
-            None => {
-                nv_rs_thread_task_put(task.as_ptr());
-                nv_rs_gpu_module_put();
-                return Err(NO_MEMORY);
-            }
-        };
-        let mut entry = Entry {
-            registry: self,
-            pointer,
-            published: false,
-            _task: PhantomData,
-        };
-        ptr::write(
-            pointer.as_ptr(),
-            StoredNode {
-                next: UnsafeCell::new(None),
-                task,
-                snapshot: Snapshot {
-                    thread_id: 0,
-                    sequence: 0,
-                    cpu: 0,
-                    flags: 0,
-                },
-                payload: UnsafeCell::new(Payload {
-                    timeout: Node::default(),
-                    callbacks: None,
-                    callback_tail: None,
-                }),
-            },
-        );
-        // Original wrapper obtains process flags before common initialization.
-        let flags = flags
-            | (if process_flags & 1 != 0 { 0x200 } else { 0 })
-            | (if process_flags & 2 != 0 { 0x400 } else { 0 });
-        let sequence = self
-            .sequence
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        let context = super::thread::current().map_err(|_| INVALID_STATE)?;
-        // Header is initialized before publication and immutable afterwards.
-        (*pointer.as_ptr()).snapshot = Snapshot {
-            thread_id: context.thread_id,
-            sequence,
-            cpu: context.cpu,
-            flags,
-        };
-        let node = entry.payload_mut();
-        node.timeout.flags = flags | CALLBACKS_ENABLED;
-        // An executed timeout-init failure does not prevent map registration.
-        if node.timeout.initialize(services, &database)? == NvStatus::OK {
-            node.timeout.flags |= thread_timeout::NODE_TIMEOUT_INITIALIZED;
-        }
-        (*pointer.as_ptr()).snapshot.flags = node.timeout.flags;
-        if context.in_interrupt != 0 || context.cpu >= self.max_cpus.get() {
-            return Err(INVALID_STATE);
-        }
-        {
-            let _lock = self.lock();
-            let state = &mut *self.state.get();
-            let mut cursor = state.head;
-            while let Some(existing) = cursor {
-                if existing.as_ref().snapshot.thread_id == context.thread_id {
-                    // Original clears the rejected node's thread ID, not the
-                    // existing node or map. Sequence/time side effects remain.
-                    (*pointer.as_ptr()).snapshot.thread_id = 0;
-                    return Err(GENERIC);
+            let mut process_flags = 0;
+            let task = match NonNull::new(nv_rs_thread_task_get(&mut process_flags)) {
+                Some(task) => task,
+                None => {
+                    nv_rs_gpu_module_put();
+                    return Err(INVALID_STATE);
                 }
-                cursor = *existing.as_ref().next.get();
-            }
-            *pointer.as_ref().next.get() = state.head;
-            state.head = Some(pointer);
-            entry.published = true;
-            state.trace[state.trace_index] = Trace {
-                caller,
-                flags: pointer.as_ref().snapshot.flags,
             };
-            state.trace_index = (state.trace_index + 1) & 7;
+            let pointer = match NonNull::new(nv_rs_thread_storage_alloc(size_of::<StoredNode>())) {
+                Some(value) => value.cast::<StoredNode>(),
+                None => {
+                    nv_rs_thread_task_put(task.as_ptr());
+                    nv_rs_gpu_module_put();
+                    return Err(NO_MEMORY);
+                }
+            };
+            let mut entry = Entry {
+                registry: self,
+                pointer,
+                published: false,
+                _task: PhantomData,
+            };
+            ptr::write(
+                pointer.as_ptr(),
+                StoredNode {
+                    next: UnsafeCell::new(None),
+                    task,
+                    snapshot: Snapshot {
+                        thread_id: 0,
+                        sequence: 0,
+                        cpu: 0,
+                        flags: 0,
+                    },
+                    payload: UnsafeCell::new(Payload {
+                        timeout: Node::default(),
+                        callbacks: None,
+                        callback_tail: None,
+                    }),
+                },
+            );
+            // Original wrapper obtains process flags before common initialization.
+            let flags = flags
+                | (if process_flags & 1 != 0 { 0x200 } else { 0 })
+                | (if process_flags & 2 != 0 { 0x400 } else { 0 });
+            let sequence = self
+                .sequence
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            let context = super::thread::current().map_err(|_| INVALID_STATE)?;
+            // Header is initialized before publication and immutable afterwards.
+            (*pointer.as_ptr()).snapshot = Snapshot {
+                thread_id: context.thread_id,
+                sequence,
+                cpu: context.cpu,
+                flags,
+            };
+            let node = entry.payload_mut();
+            node.timeout.flags = flags | CALLBACKS_ENABLED;
+            // An executed timeout-init failure does not prevent map registration.
+            if node.timeout.initialize(services, &database)? == NvStatus::OK {
+                node.timeout.flags |= thread_timeout::NODE_TIMEOUT_INITIALIZED;
+            }
+            (*pointer.as_ptr()).snapshot.flags = node.timeout.flags;
+            if context.in_interrupt != 0 || context.cpu >= self.max_cpus.get() {
+                return Err(INVALID_STATE);
+            }
+            {
+                let _lock = self.lock();
+                let state = &mut *self.state.get();
+                let mut cursor = state.head;
+                while let Some(existing) = cursor {
+                    if existing.as_ref().snapshot.thread_id == context.thread_id {
+                        // Original clears the rejected node's thread ID, not the
+                        // existing node or map. Sequence/time side effects remain.
+                        (*pointer.as_ptr()).snapshot.thread_id = 0;
+                        return Err(GENERIC);
+                    }
+                    cursor = *existing.as_ref().next.get();
+                }
+                *pointer.as_ref().next.get() = state.head;
+                state.head = Some(pointer);
+                entry.published = true;
+                state.trace[state.trace_index] = Trace {
+                    caller,
+                    flags: pointer.as_ref().snapshot.flags,
+                };
+                state.trace_index = (state.trace_index + 1) & 7;
+            }
+            // Exact selected059466/059467 bodies are ENDBR64;RET; no priority
+            // allocation/free service is invented for those empty callbacks.
+            Ok(Some(entry))
         }
-        // Exact selected059466/059467 bodies are ENDBR64;RET; no priority
-        // allocation/free service is invented for those empty callbacks.
-        Ok(Some(entry))
     }
     pub fn current(&self) -> Result<Snapshot, NvStatus> {
         if !unsafe { nv_rs_thread_process_context() } {

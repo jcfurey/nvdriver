@@ -39,7 +39,7 @@ fn limits()->Limits{Limits{max_output:4*1024*1024,max_blocks:10000,max_symbols:4
   test+='assert_eq!(firmware_signature::read_debug_fuse(&mut Io('+str(word)+',false)),Ok('+str(expected!=0).lower()+'));'
  test+='}\n'
  (d/'test.rs').write_text(test)
- (d/'Cargo.toml').write_text('[package]\nname="nv-firmware-corpus"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nnv-rs-abi={path='+q(R/'src/common/abi')+'}\nnv-rs-core={path='+q(R/'src/nvidia')+'}\n[[test]]\nname="corpus"\npath="test.rs"\n')
+ (d/'Cargo.toml').write_text('[package]\nname="nv-firmware-corpus"\nversion="0.1.0"\nedition="2024"\n[dependencies]\nnv-rs-abi={path='+q(R/'src/common/abi')+'}\nnv-rs-core={path='+q(R/'src/nvidia')+'}\n[[test]]\nname="corpus"\npath="test.rs"\n')
  subprocess.run([os.environ.get('CARGO',str(Path.home()/'.cargo/bin/cargo')),'test','--manifest-path',str(d/'Cargo.toml')],check=True)
  report={'production_source_sha256':hashlib.sha256((R/'src/nvidia/src/gpu/firmware_unpack.rs').read_bytes()).hexdigest(),'independent_zlib_cases':48,'actual_original_descriptor_cases':len(inventory['records']),'each_valid_case_checks':['exact decoded bytes','untouched allocation padding','bounded consumed bytes','three truncation cuts rejected','output budget rejected'],'physical_gpu_access':False,'signature_authentication':False,'original_decoder_execution':False,'original_signature_instruction_cases':80,'original_debug_read_instruction_cases':36,'source_sha256':{str(p.relative_to(R)):hashlib.sha256(p.read_bytes()).hexdigest()for p in [R/'src/nvidia/src/gpu/firmware_unpack.rs',R/'src/nvidia/src/gpu/firmware_signature.rs',R/'src/nvidia/kernel/firmware.rs']}}
  (R/'reports/gpu-firmware-unpack-validation.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report))

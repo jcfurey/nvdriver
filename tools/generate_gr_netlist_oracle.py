@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original032983 lookup of selected GR netlist; private CPU RAM only."""
 from pathlib import Path
 import argparse,hashlib,json,struct,warnings

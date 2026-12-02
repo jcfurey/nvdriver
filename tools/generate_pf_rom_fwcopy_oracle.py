@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original PCI-ROM getter/comparison and formatted reader in isolated RAM."""
 from pathlib import Path
 import argparse,hashlib,itertools,json,struct,warnings

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Extract selected immutable legacy HAL interface labels from pinned original ELF."""
 from pathlib import Path
 import json,hashlib,argparse,struct

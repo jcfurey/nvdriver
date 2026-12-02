@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute selected original timer instructions under Unicorn with scripted MMIO.
 No native target, driver or GPU execution. Regenerates independent Rust vectors.
 """

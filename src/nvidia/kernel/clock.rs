@@ -1,6 +1,6 @@
 //! Exact Linux580 OS_TIMER services. This does not provide RM thread deadlines
 //! or GPU timer access, and therefore does not itself implement timeout::Io.
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_monotonic_ns() -> u64;
     fn nv_rs_clock_tick_resolution_ns() -> u64;
     fn nv_rs_clock_system_time(seconds: *mut u32, microseconds: *mut u32);

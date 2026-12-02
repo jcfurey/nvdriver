@@ -37,7 +37,7 @@ use nv_rs_core::{
     },
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;

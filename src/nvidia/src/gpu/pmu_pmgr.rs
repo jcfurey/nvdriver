@@ -163,6 +163,65 @@ pub fn parse_vbios_pwr_channels(table: &[u8], out: &mut [VbiosPwrChannel; 16]) -
     n
 }
 
+/// Built-in headless idle P-state governor (`#169`, `nvidia-pstated` in-kernel).
+///
+/// Tracks consecutive idle 1 Hz ticks (`gpu_util_pct == 0`) and transitions `Active -> LowPower`
+/// after `delay_secs`, waking back to `Active` immediately on any activity (`gpu_util_pct > 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdlePstateMode {
+    Active,
+    LowPower,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdlePstateGovernor {
+    mode: IdlePstateMode,
+    idle_secs: u32,
+}
+
+impl IdlePstateGovernor {
+    pub const fn new() -> Self {
+        Self {
+            mode: IdlePstateMode::Active,
+            idle_secs: 0,
+        }
+    }
+
+    pub const fn mode(&self) -> IdlePstateMode {
+        self.mode
+    }
+
+    /// Advances the governor by one 1 Hz tick; returns `Some(new_mode)` on state transitions.
+    pub fn tick(
+        &mut self,
+        enabled: bool,
+        delay_secs: u32,
+        gpu_util_pct: u32,
+    ) -> Option<IdlePstateMode> {
+        if !enabled || gpu_util_pct > 0 {
+            self.idle_secs = 0;
+            if self.mode != IdlePstateMode::Active {
+                self.mode = IdlePstateMode::Active;
+                return Some(IdlePstateMode::Active);
+            }
+            return None;
+        }
+        let threshold = if delay_secs == 0 { 1 } else { delay_secs };
+        self.idle_secs = self.idle_secs.saturating_add(1);
+        if self.mode == IdlePstateMode::Active && self.idle_secs >= threshold {
+            self.mode = IdlePstateMode::LowPower;
+            return Some(IdlePstateMode::LowPower);
+        }
+        None
+    }
+}
+
+impl Default for IdlePstateGovernor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Writes the 12-byte `RM_PMU_BOARDOBJGRP_E32` super-header (`_nv017941rm` / `_nv017939rm`).
 pub fn write_boardobjgrp_e32_header(buf: &mut [u8], class_id: u8, obj_slots: u8, obj_mask: u32) {
     if buf.len() < 12 {
@@ -414,5 +473,19 @@ mod tests {
             regs.map[&(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE)],
             PMU_IDLE_COUNT_RESET
         );
+    }
+
+    #[test]
+    fn idle_pstate_governor_steps_down_after_delay_and_wakes_immediately() {
+        let mut gov = IdlePstateGovernor::new();
+        assert_eq!(gov.mode(), IdlePstateMode::Active);
+        assert_eq!(gov.tick(false, 2, 0), None);
+        assert_eq!(gov.tick(true, 3, 0), None);
+        assert_eq!(gov.tick(true, 3, 0), None);
+        assert_eq!(gov.tick(true, 3, 0), Some(IdlePstateMode::LowPower));
+        assert_eq!(gov.mode(), IdlePstateMode::LowPower);
+        // Any activity wakes immediately back to Active.
+        assert_eq!(gov.tick(true, 3, 1), Some(IdlePstateMode::Active));
+        assert_eq!(gov.mode(), IdlePstateMode::Active);
     }
 }

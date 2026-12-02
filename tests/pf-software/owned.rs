@@ -12,7 +12,7 @@ mod wpr_policy;
 static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use core::num::NonZeroU64;
 use nv_rs_core::gpu::pf_construct::{Identity, PciSelection, Profile};
-extern "C" {
+unsafe extern "C" {
     fn fixture_process(value: bool);
     fn fixture_failure(value: u32);
     fn fixture_live() -> u32;
@@ -356,7 +356,7 @@ fn actual_named_registry_zero_is_required_for_cpu_shadow_policy() {
     unsafe {
         fixture_process(true);
         fixture_failure(0);
-        extern "C" {
+        unsafe extern "C" {
             fn fixture_registry_options(options: *const core::ffi::c_char);
         }
         let mut architectures =

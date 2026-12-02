@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original complete020153 instructions; inspect actual native constructor calls.
 Private Unicorn memory only. External queries/diagnostics/MMIO are recorders.
 """

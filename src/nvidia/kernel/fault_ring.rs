@@ -90,20 +90,22 @@ impl<R> LinuxFaultRing<R> {
         dma: LinuxDma,
         entries: u32,
     ) -> Result<(), Error> {
-        core::ptr::addr_of_mut!((*slot).dma).write(dma);
-        core::ptr::addr_of_mut!((*slot).backing).write(None);
-        core::ptr::addr_of_mut!((*slot).mapping).write(None);
-        core::ptr::addr_of_mut!((*slot).registers).write(None);
-        core::ptr::addr_of_mut!((*slot).entries).write(entries);
-        core::ptr::addr_of_mut!((*slot).active).write(false);
-        core::ptr::addr_of_mut!((*slot).readable).write(None);
-        core::ptr::addr_of_mut!((*slot).acquired).write(false);
-        core::ptr::addr_of_mut!((*slot).closed).write(false);
-        core::ptr::addr_of_mut!((*slot).retiring).write(false);
-        if entries == 0 || entries > (16 * 1024 * 1024 / 32) {
-            return Err(Error::Invalid);
+        unsafe {
+            core::ptr::addr_of_mut!((*slot).dma).write(dma);
+            core::ptr::addr_of_mut!((*slot).backing).write(None);
+            core::ptr::addr_of_mut!((*slot).mapping).write(None);
+            core::ptr::addr_of_mut!((*slot).registers).write(None);
+            core::ptr::addr_of_mut!((*slot).entries).write(entries);
+            core::ptr::addr_of_mut!((*slot).active).write(false);
+            core::ptr::addr_of_mut!((*slot).readable).write(None);
+            core::ptr::addr_of_mut!((*slot).acquired).write(false);
+            core::ptr::addr_of_mut!((*slot).closed).write(false);
+            core::ptr::addr_of_mut!((*slot).retiring).write(false);
+            if entries == 0 || entries > (16 * 1024 * 1024 / 32) {
+                return Err(Error::Invalid);
+            }
+            (*slot).allocate()
         }
-        (*slot).allocate()
     }
     /// `dma` must already have its enclosing module/GPU owner held by the caller.
     /// On failure the returned owner retains even partially allocated resources.

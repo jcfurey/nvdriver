@@ -4,6 +4,7 @@ import hashlib
 import argparse
 import json
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
@@ -17,7 +18,7 @@ parser.add_argument('--entrypoint',action='append',help='Explicit alternative re
 parser.add_argument('--scope')
 options = parser.parse_args()
 obj = options.object
-def run(*args): return subprocess.check_output(args, text=True)
+def run(*args): return subprocess.check_output(args, text=True, env=dict(os.environ, LC_ALL='C'))
 # A concurrent rebuild can replace the input between binutils invocations.
 # Inspect and hash the same private snapshot for the entire report.
 with tempfile.TemporaryDirectory() as directory:

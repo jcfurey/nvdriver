@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """Unicorn binary oracle for Maxwell (GM107-GM206) & Pascal (GP100-GP108)
 Pre-GSP Boot, MMU v1/v2, ACR/PMU/Falcon, and FIFO/CCSR/PBDMA parity against
 the original 580.178.04 `nv-kernel.o_binary`.

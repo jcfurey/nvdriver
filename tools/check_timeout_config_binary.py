@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Run whole original049687/059486/059487/059507 privately under Unicorn.
 Hypervisor detection and current-thread reset are explicit scripted boundaries;
 no native driver, kernel, GPU MMIO or original readiness is executed.

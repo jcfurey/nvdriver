@@ -19,7 +19,7 @@ struct RawMapping {
     address: u64,
     bytes: u64,
 }
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_dma_read_word(
         ctx: *mut c_void,
         b: *const RawBacking,
@@ -132,14 +132,16 @@ impl LinuxDma {
     /// The caller separately keeps this module's code alive until close (GPU
     /// lease, active driver callback, or exit-joined owner); PCI krefs do not.
     pub unsafe fn from_owned_pci(pci: *mut c_void, bits: u32) -> Result<Self, BackendError> {
-        if pci.is_null() {
-            return Err(BackendError(-22));
+        unsafe {
+            if pci.is_null() {
+                return Err(BackendError(-22));
+            }
+            let mut raw = core::ptr::null_mut();
+            status(nv_rs_dma_context_create(pci, bits, &mut raw))?;
+            Ok(Self {
+                context: Some(NonNull::new(raw).ok_or(BackendError(-5))?),
+            })
         }
-        let mut raw = core::ptr::null_mut();
-        status(nv_rs_dma_context_create(pci, bits, &mut raw))?;
-        Ok(Self {
-            context: Some(NonNull::new(raw).ok_or(BackendError(-5))?),
-        })
     }
     /// # Safety
     /// Caller must establish exclusive CPU ownership of the range or a verified
@@ -151,13 +153,15 @@ impl LinuxDma {
         offset: u64,
         destination: &mut [u8],
     ) -> Result<(), BackendError> {
-        status(nv_rs_dma_read(
-            self.context()?,
-            &backing(b),
-            offset,
-            destination.as_mut_ptr(),
-            destination.len() as u64,
-        ))
+        unsafe {
+            status(nv_rs_dma_read(
+                self.context()?,
+                &backing(b),
+                offset,
+                destination.as_mut_ptr(),
+                destination.len() as u64,
+            ))
+        }
     }
     /// # Safety
     /// No GPU walker/engine may read or write the range concurrently unless an
@@ -169,13 +173,15 @@ impl LinuxDma {
         offset: u64,
         source: &[u8],
     ) -> Result<(), BackendError> {
-        status(nv_rs_dma_write(
-            self.context()?,
-            &backing(b),
-            offset,
-            source.as_ptr(),
-            source.len() as u64,
-        ))
+        unsafe {
+            status(nv_rs_dma_write(
+                self.context()?,
+                &backing(b),
+                offset,
+                source.as_ptr(),
+                source.len() as u64,
+            ))
+        }
     }
     /// Single aligned device-shared coherent word access, without a DMA barrier.
     /// # Safety
@@ -189,15 +195,17 @@ impl LinuxDma {
         m: &DeviceMapping,
         offset: u64,
     ) -> Result<u32, BackendError> {
-        let mut value = 0;
-        status(nv_rs_dma_read_word(
-            self.context()?,
-            &backing(b),
-            &mapping(m),
-            offset,
-            &mut value,
-        ))?;
-        Ok(value)
+        unsafe {
+            let mut value = 0;
+            status(nv_rs_dma_read_word(
+                self.context()?,
+                &backing(b),
+                &mapping(m),
+                offset,
+                &mut value,
+            ))?;
+            Ok(value)
+        }
     }
     /// # Safety
     /// Same device protocol and retained mapping requirements as read_shared_word.
@@ -209,13 +217,15 @@ impl LinuxDma {
         offset: u64,
         value: u32,
     ) -> Result<(), BackendError> {
-        status(nv_rs_dma_write_word(
-            self.context()?,
-            &backing(b),
-            &mapping(m),
-            offset,
-            value,
-        ))
+        unsafe {
+            status(nv_rs_dma_write_word(
+                self.context()?,
+                &backing(b),
+                &mapping(m),
+                offset,
+                value,
+            ))
+        }
     }
     /// Actual CPU full publication fence on a retained coherent mapping. This
     /// does not touch payload bytes, invalidate GPU caches or complete GPU work.
@@ -239,11 +249,13 @@ impl LinuxDma {
     /// device that can still write through an address of this context
     /// writes into freed pages afterwards.
     pub unsafe fn force_close(&mut self) -> Result<u32, BackendError> {
-        let context = self.context()?;
-        let mut freed = 0;
-        status(nv_rs_dma_context_force_close(context, &mut freed))?;
-        self.context = None;
-        Ok(freed)
+        unsafe {
+            let context = self.context()?;
+            let mut freed = 0;
+            status(nv_rs_dma_context_force_close(context, &mut freed))?;
+            self.context = None;
+            Ok(freed)
+        }
     }
     pub fn close(mut self) -> Result<(), CloseFailure> {
         match self.close_in_place() {

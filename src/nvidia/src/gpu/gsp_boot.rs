@@ -7,6 +7,8 @@
 //! - `_nv041392rm` (`kgspInitWprMeta_TU102`: Turing / Ampere / Ada)
 //! - `_nv041391rm` (`kgspInitWprMeta_GH100`: Hopper / Blackwell)
 
+use nv_rs_abi::NvStatus;
+
 pub const GSP_FW_WPR_META_MAGIC: u64 = 0xdc3a_ae21_371a_60b3;
 pub const GSP_FW_WPR_META_REVISION: u64 = 1;
 pub const GSP_FW_WPR_META_VERIFIED: u64 = 0xa0a0_a0a0_a0a0_a0a0;
@@ -936,6 +938,154 @@ impl LibosMemoryRegionInitArgument {
     }
 }
 
+/// SEC2 Falcon register base (`NV_PSEC_BASE`) for Turing (`TU10x`/`TU11x`),
+/// Ampere (`GA100`/`GA10x`), and Ada (`AD10x`) HS Booter Load/Unload.
+pub const NV_PSEC_BASE: u32 = 0x0084_0000;
+pub const NV_PSEC_FALCON_MAILBOX0: u32 = NV_PSEC_BASE + 0x0040;
+pub const NV_PSEC_FALCON_MAILBOX1: u32 = NV_PSEC_BASE + 0x0044;
+pub const NV_PSEC_FALCON_CPUCTL: u32 = NV_PSEC_BASE + 0x0100;
+pub const NV_PSEC_FALCON_BOOTVEC: u32 = NV_PSEC_BASE + 0x0104;
+pub const NV_PSEC_FALCON_DMACTL: u32 = NV_PSEC_BASE + 0x010c;
+pub const NV_PSEC_FALCON_DMATRFBASE: u32 = NV_PSEC_BASE + 0x0110;
+pub const NV_PSEC_FALCON_DMATRFMOFFS: u32 = NV_PSEC_BASE + 0x0114;
+pub const NV_PSEC_FALCON_DMATRFCMD: u32 = NV_PSEC_BASE + 0x0118;
+pub const NV_PSEC_FALCON_DMATRFFBOFFS: u32 = NV_PSEC_BASE + 0x011c;
+pub const NV_PSEC_FALCON_DMATRFBASE1: u32 = NV_PSEC_BASE + 0x0128;
+pub const NV_PSEC_FBIF_TRANSCFG0: u32 = NV_PSEC_BASE + 0x0600;
+pub const NV_PSEC_FBIF_CTL: u32 = NV_PSEC_BASE + 0x0624;
+
+/// SEC2 HS Booter Load descriptor (matches `ga10x_gsp.rs` + 580.178.04 `kgspExecuteBooterLoad`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sec2BooterLoadDesc {
+    /// Sysmem DMA address of the patched HS booter image (256-byte aligned).
+    pub image_dma: u64,
+    /// Byte length of the non-secure/secure IMEM code segment (256-byte aligned).
+    pub imem_size: u32,
+    /// Offset in `image_dma` of the IMEM code segment.
+    pub imem_offset: u32,
+    /// Byte offset inside IMEM where secure code starts (`sec_imem_offset`).
+    pub sec_imem_offset: u32,
+    /// Byte length of the DMEM data segment (256-byte aligned).
+    pub dmem_size: u32,
+    /// Offset in `image_dma` of the DMEM data segment.
+    pub dmem_offset: u32,
+    /// Sysmem DMA address of the `GspFwWprMeta` structure passed in `MAILBOX0/1`.
+    pub wpr_meta_dma: u64,
+    /// Maximum poll iterations for DMA transfers and Falcon halt.
+    pub max_poll_iters: u32,
+}
+
+/// Executes SEC2 HS Booter Load on Turing (`TU10x`/`TU11x`), Ampere (`GA10x`), and
+/// Ada (`AD10x`) GPUs so SEC2 builds WPR2 and hands off to the GSP RISC-V bootloader.
+/// Returns `Ok(mailbox0)` on halt with `MAILBOX0 == 0`, or `Err(NvStatus)` on failure.
+pub fn execute_sec2_booter_load<R: crate::gpu::registers::RegisterIo>(
+    regs: &mut R,
+    desc: &Sec2BooterLoadDesc,
+) -> Result<u32, NvStatus> {
+    const ERR_GENERIC: NvStatus = NvStatus(0xffff);
+    const ERR_TIMEOUT: NvStatus = NvStatus(0x65);
+    if (desc.image_dma & 0xff) != 0 || desc.imem_size == 0 || desc.dmem_size == 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let limit = desc.max_poll_iters.max(1);
+    // 1. Configure SEC2 FBIF aperture 0 for coherent sysmem physical DMA.
+    regs.write32(NV_PSEC_FBIF_CTL, 0x80)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FBIF_TRANSCFG0, 0x0000_0006)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FALCON_DMACTL, 0)
+        .map_err(|_| ERR_GENERIC)?;
+
+    // 2. Program DMATRFBASE / DMATRFBASE1 (shifted right by 8 bits).
+    let base_shifted = desc.image_dma >> 8;
+    regs.write32(NV_PSEC_FALCON_DMATRFBASE, base_shifted as u32)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FALCON_DMATRFBASE1, (base_shifted >> 32) as u32)
+        .map_err(|_| ERR_GENERIC)?;
+
+    // 3. DMA-load IMEM in 256-byte chunks (marking secure pages >= sec_imem_offset).
+    let mut off = 0u32;
+    while off < desc.imem_size {
+        regs.write32(NV_PSEC_FALCON_DMATRFMOFFS, off)
+            .map_err(|_| ERR_GENERIC)?;
+        regs.write32(NV_PSEC_FALCON_DMATRFFBOFFS, desc.imem_offset + off)
+            .map_err(|_| ERR_GENERIC)?;
+        let mut cmd = (0x6 << 8) | (1 << 4); // 256B + IMEM
+        if off >= desc.sec_imem_offset {
+            cmd |= 1 << 2; // SECURE
+        }
+        regs.write32(NV_PSEC_FALCON_DMATRFCMD, cmd)
+            .map_err(|_| ERR_GENERIC)?;
+        let mut ok = false;
+        for _ in 0..limit {
+            if (regs
+                .read32(NV_PSEC_FALCON_DMATRFCMD)
+                .map_err(|_| ERR_GENERIC)?
+                & 0x2)
+                != 0
+            {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return Err(ERR_TIMEOUT);
+        }
+        off += 256;
+    }
+
+    // 4. DMA-load DMEM in 256-byte chunks.
+    let mut doff = 0u32;
+    while doff < desc.dmem_size {
+        regs.write32(NV_PSEC_FALCON_DMATRFMOFFS, doff)
+            .map_err(|_| ERR_GENERIC)?;
+        regs.write32(NV_PSEC_FALCON_DMATRFFBOFFS, desc.dmem_offset + doff)
+            .map_err(|_| ERR_GENERIC)?;
+        regs.write32(NV_PSEC_FALCON_DMATRFCMD, 0x6 << 8)
+            .map_err(|_| ERR_GENERIC)?;
+        let mut ok = false;
+        for _ in 0..limit {
+            if (regs
+                .read32(NV_PSEC_FALCON_DMATRFCMD)
+                .map_err(|_| ERR_GENERIC)?
+                & 0x2)
+                != 0
+            {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return Err(ERR_TIMEOUT);
+        }
+        doff += 256;
+    }
+
+    // 5. Pass WPR2 metadata DMA address in MAILBOX0/1, set BOOTVEC = 0, and start SEC2.
+    regs.write32(NV_PSEC_FALCON_MAILBOX0, desc.wpr_meta_dma as u32)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FALCON_MAILBOX1, (desc.wpr_meta_dma >> 32) as u32)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FALCON_BOOTVEC, 0)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FALCON_CPUCTL, 0x2)
+        .map_err(|_| ERR_GENERIC)?;
+
+    // 6. Poll CPUCTL.HALTED (bit 4) and verify MAILBOX0 == 0.
+    for _ in 0..limit {
+        let cpuctl = regs
+            .read32(NV_PSEC_FALCON_CPUCTL)
+            .map_err(|_| ERR_GENERIC)?;
+        if (cpuctl & 0x10) != 0 {
+            let mbox0 = regs
+                .read32(NV_PSEC_FALCON_MAILBOX0)
+                .map_err(|_| ERR_GENERIC)?;
+            return if mbox0 == 0 { Ok(0) } else { Err(ERR_GENERIC) };
+        }
+    }
+    Err(ERR_TIMEOUT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1545,7 +1695,29 @@ pub enum GspFirmwareChipFamily {
     Gb20y = 12,
 }
 
+/// Hardware boot mechanism used by a GSP-RM chip family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspBootMode {
+    /// VBIOS PROM FWSEC-FRTS + SEC2 Booter Load + RISC-V bootloader (Turing, Ampere, Ada).
+    FwsecBooter,
+    /// Direct RISC-V FMC BootROM handshake (Hopper, Blackwell).
+    Fmc,
+}
+
 impl GspFirmwareChipFamily {
+    /// Returns the hardware boot mechanism for this GSP-RM family, or `None` for `Null`.
+    pub const fn boot_mode(self) -> Option<GspBootMode> {
+        match self {
+            Self::Null => None,
+            Self::Tu10x | Self::Tu11x | Self::Ga100 | Self::Ga10x | Self::Ad10x => {
+                Some(GspBootMode::FwsecBooter)
+            }
+            Self::Gh100 | Self::Gb10x | Self::Gb20x | Self::Gb10y | Self::Gb20y => {
+                Some(GspBootMode::Fmc)
+            }
+        }
+    }
+
     /// Resolves the 580.178.04 `nv_firmware_chip_family_t` from a decoded [`super::chip_arch::BootId`].
     pub const fn from_boot_id(boot: &super::chip_arch::BootId) -> Self {
         use super::chip_arch::ArchFamily;

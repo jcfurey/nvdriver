@@ -28,7 +28,7 @@ use nv_rs_core::{
     },
     mmu::init::{Key, Registry, RegistryRead},
 };
-extern "C" {
+unsafe extern "C" {
     fn fixture_process(value: bool);
     fn fixture_failure(value: u32);
     fn fixture_live() -> u32;

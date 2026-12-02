@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Record original ELF relocations establishing gmmu-walk callback identity."""
 import hashlib,json
 from pathlib import Path

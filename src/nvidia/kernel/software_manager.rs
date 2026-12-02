@@ -26,7 +26,7 @@ const INSTANCES: u8 = 1;
 const ARCH: u8 = 2;
 const OS: u8 = 4;
 const PFM: u8 = 8;
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_software_manager_lock() -> i32;
     fn nv_rs_software_manager_unlock();
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;

@@ -8,7 +8,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 use nv_rs_core::mmu::system_os::State;
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_process_context() -> bool;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;

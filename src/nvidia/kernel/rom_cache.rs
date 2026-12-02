@@ -3,7 +3,7 @@
 use core::{ffi::c_void, ptr::NonNull};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::rom_cache::Storage;
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rom_buffer_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_rom_buffer_free(buffer: *mut c_void);
 }

@@ -21,7 +21,7 @@ use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
@@ -53,6 +53,29 @@ extern "C" {
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
+    fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
+    fn nv_rs_unlock_ada_tensor() -> bool;
+    fn nv_rs_force_pcie_gen() -> u32;
+    fn nv_rs_vram_limit_mb() -> u32;
+}
+
+/// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
+struct PciRegIo(*mut c_void);
+
+impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        let mut v = 0u32;
+        if unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut v) } != 0 {
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        Ok(v)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        if unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) } != 0 {
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) const EIO: i32 = -5;
@@ -70,7 +93,6 @@ const GSP: u32 = 0x11_0000;
 const SEC2: u32 = 0x84_0000;
 /// falcon2 / RISC-V registers: falcon base + 0x1000.
 const RV: u32 = 0x1000;
-const GSP_RM_FIRMWARE: &[u8] = b"nvidia/580.178.04/gsp_ga10x.bin\0";
 const GSP_RM_VERSION: &str = "580.178.04";
 const QUEUE_BYTES: u64 = 0x4_0000;
 const IMAGE_RUN: u64 = 0x20_0000;
@@ -99,10 +121,16 @@ pub(crate) struct PciInfo {
     pub subsystem_vendor: u16,
     pub subsystem_device: u16,
     pub revision: u8,
-    pub pad: [u8; 3],
+    pub flr_supported: u8,
+    pub bar0_64b: u8,
+    pub behind_bridge: u8,
     pub dev_id: u32,
     pub max_user_va: u64,
     pub page_size: u64,
+    pub domain: u32,
+    pub link_cap: u32,
+    pub is_passthru: u8,
+    pub pad2: [u8; 7],
 }
 
 // ---- logging: a static message and up to four values ----
@@ -200,7 +228,9 @@ impl<T> Heap<T> {
     /// # Safety
     /// The all-zero bit pattern must be a valid `T`.
     pub unsafe fn zeroed() -> Option<Self> {
-        NonNull::new(nv_rs_clock_store_alloc(core::mem::size_of::<T>()).cast::<T>()).map(Self)
+        unsafe {
+            NonNull::new(nv_rs_clock_store_alloc(core::mem::size_of::<T>()).cast::<T>()).map(Self)
+        }
     }
 
     pub fn get(&mut self) -> &mut T {
@@ -376,6 +406,9 @@ pub(crate) struct Ga10xGsp {
     logs: [DmaBuf; fw::boot_615::LOGS.len()],
     rmargs: DmaBuf,
     shm: DmaBuf,
+    /// Persistent 4 KiB coherent DMA page programmed into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
+    /// (`0x100c10`/`0x100c40`) before GSP launch to prevent strict-IOMMU `IO_PAGE_FAULT`.
+    sysmem_flush: DmaBuf,
     /// One element's worth of scratch, for building and for receiving.
     elem: *mut u8,
     cmdq_seq: u32,
@@ -385,8 +418,11 @@ pub(crate) struct Ga10xGsp {
     stale: [(u32, u32); 8],
     stale_next: usize,
     pub running: bool,
+    pub in_lockdown: bool,
     pub last_os_error: u32,
     seq_mismatch: u32,
+    pub boot_id: nv_rs_core::gpu::chip_arch::BootId,
+    pub fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
 }
 
 impl Ga10xGsp {
@@ -776,13 +812,62 @@ impl Ga10xGsp {
     }
 
     /// Booter Load (slot 0) or Unload (slot 1) in a new system-memory image.
+    /// Uses bundled GA102 images for `Ga10x`, and loads per-family firmware via
+    /// `request_firmware` (patching its fuse signature immediately) for Turing, GA100, and Ada.
     #[inline(never)]
     fn booter_build(&mut self, which: u8) -> Result<(), i32> {
-        let blob = if which == 1 {
-            BOOTER_UNLOAD
-        } else {
-            BOOTER_LOAD
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+        if self.fw_family == GspFirmwareChipFamily::Ga10x {
+            let blob = if which == 1 {
+                BOOTER_UNLOAD
+            } else {
+                BOOTER_LOAD
+            };
+            return self.booter_build_from_blob(which, blob, false);
+        }
+        let (load_name, unload_name) =
+            nv_rs_core::gpu::gsp_ucode::booter_firmware_names(self.fw_family)
+                .ok_or(EOPNOTSUPP)?;
+        let path = if which == 1 { unload_name } else { load_name };
+        let (data, size, handle) = self.request_fw_path(path)?;
+        let blob = unsafe { core::slice::from_raw_parts(data, size) };
+        let res = self.booter_build_from_blob(which, blob, true);
+        unsafe { nv_rs_firmware_release(handle) };
+        res
+    }
+
+    #[inline(never)]
+    fn request_fw_path(&mut self, path: &str) -> Result<(*const u8, usize, *mut c_void), i32> {
+        let raw = path.as_bytes();
+        if raw.is_empty() || raw.len() >= 96 {
+            return Err(EINVAL);
+        }
+        let mut buf = core::mem::MaybeUninit::<[u8; 96]>::uninit();
+        let dst = buf.as_mut_ptr().cast::<u8>();
+        for (i, &b) in raw.iter().enumerate() {
+            unsafe { ptr::write_volatile(dst.add(i), b) };
+        }
+        unsafe { ptr::write_volatile(dst.add(raw.len()), 0) };
+        let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
+        let rc = unsafe {
+            nv_rs_firmware_request(self.pci, dst.cast_const(), &mut data, &mut size, &mut handle)
         };
+        if rc != 0 || data.is_null() {
+            if !handle.is_null() {
+                unsafe { nv_rs_firmware_release(handle) };
+            }
+            return Err(if rc != 0 { rc } else { EIO });
+        }
+        Ok((data, size, handle))
+    }
+
+    #[inline(never)]
+    fn booter_build_from_blob(
+        &mut self,
+        which: u8,
+        blob: &[u8],
+        patch_now: bool,
+    ) -> Result<(), i32> {
         let b = fw::parse_booter(blob).map_err(fw_errno)?;
         let data =
             fw::span(blob, b.data_off as usize, b.ucode.image_len as usize).map_err(fw_errno)?;
@@ -795,6 +880,18 @@ impl Ga10xGsp {
         if let Err(e) = h.buf.write(dma, 0, data) {
             h.buf.free(dma);
             return Err(e);
+        }
+        if patch_now {
+            let u = b.ucode;
+            let reg = u.fuse_register().map_err(fw_errno)?;
+            let fuse = self.rd(reg);
+            let idx = u.signature_index(fuse).map_err(fw_errno)?;
+            let size = u.sig_size as usize;
+            let at = b.sigs_off as usize + idx as usize * size;
+            let sig = fw::span(blob, at, size).map_err(fw_errno)?;
+            let (h, dma) = self.hs_and_dma(which);
+            h.buf.write(dma, u64::from(u.sig_base_img), sig)?;
+            h.patched = true;
         }
         Ok(())
     }
@@ -813,35 +910,54 @@ impl Ga10xGsp {
     // ---- GSP-RM image, bootloader, LibOS, queues ----
     #[inline(never)]
     fn bootloader_load(&mut self) -> Result<(), i32> {
-        let u = nv_rs_core::gpu::gsp_ucode::bootloader_for(
-            nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x,
-        )
-        .ok_or(EOPNOTSUPP)?;
-        self.boot.alloc_into(&mut self.dma, u.image.len() as u64)?;
-        self.boot.write(&mut self.dma, 0, u.image)?;
-        self.boot_code = u.code_offset;
-        self.boot_data = u.data_offset;
-        self.boot_manifest = u.manifest_offset;
-        Ok(())
+        if let Some(u) = nv_rs_core::gpu::gsp_ucode::bootloader_for(self.fw_family) {
+            self.boot.alloc_into(&mut self.dma, u.image.len() as u64)?;
+            self.boot.write(&mut self.dma, 0, u.image)?;
+            self.boot_code = u.code_offset;
+            self.boot_data = u.data_offset;
+            self.boot_manifest = u.manifest_offset;
+            return Ok(());
+        }
+        let path = nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family);
+        let (data, size, handle) = self.request_fw_path(path)?;
+        let bytes = unsafe { core::slice::from_raw_parts(data, size) };
+        let res = (|| {
+            let (img, code_off, data_off, manifest_off) =
+                fw::parse_riscv_bootloader(bytes).map_err(fw_errno)?;
+            self.boot.alloc_into(&mut self.dma, img.len() as u64)?;
+            self.boot.write(&mut self.dma, 0, img)?;
+            self.boot_code = code_off;
+            self.boot_data = data_off;
+            self.boot_manifest = manifest_off;
+            Ok(())
+        })();
+        unsafe { nv_rs_firmware_release(handle) };
+        res
     }
     #[inline(never)]
     fn gsprm_load(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_image::{self, GspFwRelease};
+        // `ga10x_gsp.rs` speaks the 580.178.04 XOR-framed RPC protocol (`GspSystemInfo` 0x3a8,
+        // `GspStaticConfigInfo` 0x700), so request the 580.178.04 firmware matching `self.fw_family`
+        // directly (never cross-loading `gsp_ga10x.bin` on Turing/GA100/Hopper/Blackwell or R620).
+        let Some(name) = gsp_image::firmware_filename_cstr_for_release(
+            self.fw_family,
+            GspFwRelease::V580_178_04,
+        ) else {
+            self.error(b"gsp firmware: no 580.178.04 image for family\0", 0, 0, 0, 0);
+            return Err(EOPNOTSUPP);
+        };
         let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
         let rc = unsafe {
-            nv_rs_firmware_request(
-                self.pci,
-                GSP_RM_FIRMWARE.as_ptr(),
-                &mut data,
-                &mut size,
-                &mut handle,
-            )
+            nv_rs_firmware_request(self.pci, name.as_ptr(), &mut data, &mut size, &mut handle)
         };
         if rc != 0 || data.is_null() {
-            self.error(b"gsp_ga10x.bin: request_firmware\0", rc as u64, 0, 0, 0);
+            let err = if rc != 0 { rc } else { EIO };
+            self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
             if !handle.is_null() {
                 unsafe { nv_rs_firmware_release(handle) };
             }
-            return Err(if rc != 0 { rc } else { EIO });
+            return Err(err);
         }
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
         unsafe { nv_rs_firmware_release(handle) };
@@ -851,11 +967,12 @@ impl Ga10xGsp {
     fn gsprm_copy(&mut self, file: &[u8]) -> Result<(), i32> {
         let elf = GspFirmware::parse(file).map_err(|_| EINVAL)?;
         if !elf.validate_version(GSP_RM_VERSION) {
-            self.error(b"gsp_ga10x.bin: .fwversion is not 580.178.04\0", 0, 0, 0, 0);
+            self.error(b"gsp firmware: unsupported .fwversion (want 580.178.04)\0", 0, 0, 0, 0);
             return Err(EINVAL);
         }
         let image = elf.fwimage().ok_or(EINVAL)?;
-        let sig = elf.section(".fwsignature_ga10x").ok_or(EINVAL)?;
+        let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
+        let sig = elf.signature_for(&profile, false).ok_or(EINVAL)?;
         let r3 = fw::Radix3::new(image.len() as u64).map_err(fw_errno)?;
         let runs = (image.len() as u64).div_ceil(IMAGE_RUN) as usize;
         if runs > MAX_IMAGE_RUNS {
@@ -1041,7 +1158,8 @@ impl Ga10xGsp {
             _ => return self.drop_message(rptr, &head),
         };
         // GSP-RM moves its write pointer once the whole element is in place; a message longer than that is no good
-        let pages = (fw::ELEMENT_HEADER_BYTES + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32;
+        let pages =
+            (fw::ELEMENT_HEADER_BYTES + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32;
         if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
             return self.drop_message(rptr, &head);
         }
@@ -1125,6 +1243,20 @@ impl Ga10xGsp {
         loop {
             let left = end.saturating_sub(now_ns()) / 1000;
             if left == 0 {
+                // which side stalled: GSP-RM not consuming commands, or replies not arriving
+                let q = self.queues;
+                let cmd_r = u64::from(self.shm.rd32(&self.dma, q.cmdq_read_ptr()));
+                let cmd_w = u64::from(self.shm.rd32(&self.dma, q.cmdq_write_ptr()));
+                let msg_r = u64::from(self.shm.rd32(&self.dma, q.msgq_read_ptr()));
+                let msg_w = u64::from(self.shm.rd32(&self.dma, q.msgq_write_ptr()));
+                self.error(
+                    b"rpc timeout (fn, seq, cmdq r|w, msgq r|w)\0",
+                    u64::from(function),
+                    u64::from(seq),
+                    (cmd_r << 32) | cmd_w,
+                    (msg_r << 32) | msg_w,
+                );
+                self.dump(b"rpc timeout regs\0");
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
@@ -1165,6 +1297,17 @@ impl Ga10xGsp {
                 return Ok((m.result, n));
             }
             if self.take_stale(m.function, m.sequence) {
+                // a reply to a request sent without waiting (GSP_SET_SYSTEM_INFO, SET_REGISTRY) or given up on:
+                // dropped, but an error in it is worth seeing
+                if m.result != 0 {
+                    self.error(
+                        b"rpc: dropped reply carried an error (function, result, private, seq)\0",
+                        u64::from(m.function),
+                        u64::from(m.result),
+                        u64::from(m.result_private),
+                        u64::from(m.sequence),
+                    );
+                }
                 continue;
             }
             if let Err(e) = self.event(&m) {
@@ -1223,8 +1366,19 @@ impl Ga10xGsp {
             function::EVENT_MMU_FAULT_QUEUED => {
                 self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0)
             }
+            function::EVENT_GSP_LOCKDOWN_NOTICE => {
+                if n >= 4 {
+                    self.in_lockdown = fw::rd32(p, 0).unwrap_or(0) != 0;
+                    self.note(
+                        b"GSP-RM: lockdown notice (lockdown)\0",
+                        u64::from(self.in_lockdown),
+                        0,
+                        0,
+                        0,
+                    );
+                }
+            }
             function::EVENT_GSP_POST_NOCAT_RECORD
-            | function::EVENT_GSP_LOCKDOWN_NOTICE
             | function::EVENT_UCODE_LIBOS_PRINT
             | function::EVENT_PERF_BRIDGELESS_INFO_UPDATE
             | function::EVENT_POST_EVENT
@@ -1419,7 +1573,11 @@ impl Ga10xGsp {
     // ---- boot ----
     #[inline(never)]
     fn prepare_frts(&mut self) -> Result<(), i32> {
-        if self.rd(0x1f_a828) != 0 {
+        if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga100 {
+            // `_nv041327rm`: GA100 has no VBIOS FRTS carveout (`frts_size == 0`).
+            return Ok(());
+        }
+        if (self.rd(0x1f_a828) >> 4) != 0 {
             self.error(
                 b"WPR2 already up: not running FWSEC-FRTS (lo, hi)\0",
                 u64::from(self.rd(0x1f_a824)),
@@ -1435,6 +1593,9 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn fwsec_frts(&mut self) -> Result<(), i32> {
+        if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga100 {
+            return Ok(());
+        }
         let r = (|| -> Result<(), i32> {
             let (m0, m1) = self.hs_run(GSP, 3, 0, None)?;
             if m0 != 0 {
@@ -1476,12 +1637,22 @@ impl Ga10xGsp {
     /// Everything up to the boot that needs no change on the card: the VBIOS, FWSEC, the FB layout, the Booters.
     #[inline(never)]
     fn init(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::chip_arch::BootId;
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
         let boot0 = self.rd(0);
-        let chip = (boot0 >> 20) & 0x1ff;
-        // Accept all GA10x consumer/workstation chips (GA102=0x172, GA103=0x173, GA104=0x174,
-        // GA106=0x176, GA107=0x177).
-        if !matches!(chip, 0x172 | 0x173 | 0x174 | 0x176 | 0x177) {
-            self.error(b"PMC_BOOT_0: not a GA10x\0", u64::from(boot0), 0, 0, 0);
+        let boot42 = self.rd(0xa00);
+        self.boot_id = BootId::from_pmc_boot(boot0, boot42);
+        self.fw_family = GspFirmwareChipFamily::from_boot_id(&self.boot_id);
+        // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
+        // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
+        if self.fw_family.boot_mode().is_none() {
+            self.error(
+                b"PMC_BOOT_0: unsupported GSP booter family\0",
+                u64::from(boot0),
+                u64::from(boot42),
+                0,
+                0,
+            );
             return Err(EOPNOTSUPP);
         }
         self.note(
@@ -1496,22 +1667,49 @@ impl Ga10xGsp {
             return Err(ENOMEM);
         }
         self.elem = e;
-        self.vbios_load()?;
-        self.layout = fw::fb_layout(self.rd(0x11_83a4), self.rd(0x62_5f04)).map_err(|e| {
+        if !self.is_fmc_boot() {
+            self.vbios_load()?;
+        }
+        // Match `kmemsysReadUsableFbSize_GA102`: `NV_USABLE_FB_SIZE_IN_MB` (`0x1183a4`) reports
+        // the exact usable FB size (e.g. 8188 MiB on RTX 4060 AD107 vs 8192 MiB in `0x100ce0`),
+        // preventing `FWSEC-FRTS` error `0xbf`. Fall back to `read_vram_bytes_for_family` when
+        // `0x1183a4` is unpopulated (e.g. Turing).
+        let usable_fb_mb = self.rd(0x11_83a4);
+        let raw_fb_mb = if usable_fb_mb != 0 && usable_fb_mb != u32::MAX {
+            usable_fb_mb
+        } else {
+            self.boot_id
+                .arch_family()
+                .and_then(|fam| {
+                    nv_rs_core::mmu::vram::read_vram_bytes_for_family(fam, |reg| Some(self.rd(reg)))
+                })
+                .map(|bytes| (bytes >> 20) as u32)
+                .unwrap_or(0)
+        };
+        let vram_lim = unsafe { nv_rs_vram_limit_mb() };
+        let fb_mb = (nv_rs_core::mmu::vram::clamp_vram_bytes(
+            u64::from(raw_fb_mb) << 20,
+            vram_lim,
+        ) >> 20) as u32;
+        let has_frts =
+            !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
+        self.layout = fw::fb_layout_for_family(fb_mb, self.rd(0x62_5f04), has_frts).map_err(|e| {
             self.error(
                 b"usable FB size register\0",
-                u64::from(self.rd(0x11_83a4)),
+                u64::from(fb_mb),
                 0,
                 0,
                 0,
             );
             fw_errno(e)
         })?;
-        self.booter_build(0)?;
-        self.booter_build(1)?;
-        self.fwsec_build(fw::FWSEC_CMD_SB, 2)?;
-        // FWSEC-SB runs at unload, when the VBIOS copy is gone: its signature goes in now
-        self.hs_patch(2)?;
+        if !self.is_fmc_boot() {
+            self.booter_build(0)?;
+            self.booter_build(1)?;
+            self.fwsec_build(fw::FWSEC_CMD_SB, 2)?;
+            // FWSEC-SB runs at unload, when the VBIOS copy is gone: its signature goes in now
+            self.hs_patch(2)?;
+        }
         Ok(())
     }
     #[inline(never)]
@@ -1520,6 +1718,10 @@ impl Ga10xGsp {
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut info) } != 0 {
             return Err(ENODEV);
         }
+        let (mirror_base, mirror_size) = fw::pci_config_mirror_for_family(self.fw_family);
+        let bdf = (u64::from(info.domain) << 32)
+            | u64::from(info.dev_id & 0xff00)
+            | u64::from((info.dev_id >> 3) & 0x1f);
         Ok(fw::SystemInfo {
             bar0: info.bar[0],
             bar1: info.bar[1],
@@ -1529,13 +1731,20 @@ impl Ga10xGsp {
             } else {
                 0
             },
-            bdf: u64::from(info.dev_id),
+            bdf,
             max_user_va: info.max_user_va,
+            pci_config_mirror_base: mirror_base,
+            pci_config_mirror_size: mirror_size,
             vendor: info.vendor,
             device: info.device,
             subsystem_vendor: info.subsystem_vendor,
             subsystem_device: info.subsystem_device,
             revision: info.revision,
+            behind_bridge: info.behind_bridge != 0,
+            flr_supported: info.flr_supported != 0,
+            bar0_64b: info.bar0_64b != 0,
+            is_passthru: info.is_passthru != 0,
+            link_cap: info.link_cap,
             host_page_size: info.page_size,
         })
     }
@@ -1544,13 +1753,99 @@ impl Ga10xGsp {
         let s = self.pci_system_info()?;
         let mut b = Bytes::zeroed(fw::SYSTEM_INFO_BYTES)?;
         fw::write_system_info(b.get(), &s).map_err(fw_errno)?;
+        // acpiMethodData (_DOD, JT and Optimus _DSM) and bIsPrimary, as nouveau and OpenRM fill them on Optimus
+        unsafe {
+            nv_rs_ga10x_fill_acpi_sysinfo(
+                self.pci,
+                b.get().as_mut_ptr(),
+                fw::SYSTEM_INFO_BYTES as u32,
+            );
+        }
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
         let mut r = Bytes::zeroed(256)?;
         let n = fw::write_registry(r.get()).map_err(fw_errno)?;
         self.send(function::SET_REGISTRY, &r.get()[..n])
     }
+    #[inline]
+    fn is_fmc_boot(&self) -> bool {
+        self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
+    }
+
+    /// Programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
+    /// (`0x100c40`/`0x100c10`, matching `kmemsysProgramSysmemFlushBuffer_GA100`) so `SYS_MEMBAR`
+    /// and GSP boot flushes never trigger strict-IOMMU (`AMD-Vi`/`DMAR`) `IO_PAGE_FAULT`.
+    #[inline(never)]
+    fn program_sysmem_flush(&mut self) -> Result<(), i32> {
+        self.sysmem_flush.alloc_into(&mut self.dma, GSP_PAGE)?;
+        let addr = self.sysmem_flush.addr();
+        self.wr(0x10_0c40, (addr >> 40) as u32);
+        self.wr(0x10_0c10, (addr >> 8) as u32);
+        self.note(
+            b"sysmem flush buffer programmed (dma, hi, lo)\0",
+            addr,
+            (addr >> 40) & 0xffff_ffff,
+            (addr >> 8) & 0xffff_ffff,
+            0,
+        );
+        Ok(())
+    }
+
+    /// Runs `SecurescrubUcode_AD10X` on SEC2 before `FWSEC-FRTS` on cold-boot Ada Lovelace
+    /// (`kgspExecuteScrubberIfNeeded_AD102`: `NV_PGC6_BSI_SECURE_SCRATCH_15 <= 0x5fff_ffff`).
+    #[inline(never)]
+    fn run_ad10x_scrubber_if_needed(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_boot::{ad102_scrubber_needed, GspFirmwareChipFamily};
+        if self.fw_family != GspFirmwareChipFamily::Ad10x {
+            return Ok(());
+        }
+        let mut io = PciRegIo(self.pci);
+        if !ad102_scrubber_needed(&mut io).unwrap_or(false) {
+            return Ok(());
+        }
+        let primary = nv_rs_core::gpu::gsp_ucode::scrubber_firmware_name(self.fw_family)
+            .unwrap_or("nvidia/ad102/gsp/scrubber-580.bin");
+        let (data, size, handle) = match self
+            .request_fw_path(primary)
+            .or_else(|_| self.request_fw_path("nvidia/ad102/sec2/scrubber-580.bin"))
+        {
+            Ok(fw) => fw,
+            Err(e) => {
+                self.note(
+                    b"ad10x scrubber firmware not installed (errno, scratch15)\0",
+                    e as u64,
+                    u64::from(self.rd(0x11_80fc)),
+                    0,
+                    0,
+                );
+                return Ok(());
+            }
+        };
+        let blob = unsafe { core::slice::from_raw_parts(data, size) };
+        // Reuse slot 3 (`frts`) before `fwsec_frts()` builds into it.
+        let build_res = self.booter_build_from_blob(3, blob, true);
+        unsafe { nv_rs_firmware_release(handle) };
+        build_res?;
+        let run_res = self.run(3, SEC2, 0, Some(0));
+        self.frts.buf.free(&mut self.dma);
+        let (m0, m1) = run_res?;
+        let scratch15 = self.rd(0x11_80fc);
+        self.note(
+            b"ad10x scrubber done (mbox0, mbox1, scratch15)\0",
+            u64::from(m0),
+            u64::from(m1),
+            u64::from(scratch15),
+            0,
+        );
+        // Match `_nv041258rm` (`kgspExecuteScrubberIfNeeded_AD102`): verify post-scrub `scratch15 > 0x5fff_ffff`.
+        if m0 != 0 || scratch15 <= 0x5fff_ffff {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
+        self.program_sysmem_flush()?;
         self.bootloader_load()?;
         self.gsprm_load()?;
         self.libos_init()?;
@@ -1573,19 +1868,61 @@ impl Ga10xGsp {
             u64::from(self.boot_data),
             u64::from(self.boot_manifest),
         );
-        let layout = &self.layout;
-        layout.fill_wpr_meta(
-            &mut self.wpr,
-            radix3,
-            image_len,
-            boot,
-            boot_len,
-            code,
-            data,
-            manifest,
-            sig,
-            sig_len,
-        );
+        if self.is_fmc_boot() {
+            use nv_rs_core::gpu::gsp_boot::{
+                calculate_wpr_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100,
+                wpr_params_for_profile, Gh100WprInputs,
+            };
+            let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
+            let wp = wpr_params_for_profile(&profile, false);
+            let heap_size = calculate_wpr_heap_size(
+                self.layout.fb_size,
+                0,
+                wp.heap_min_mb,
+                wp.heap_max_mb,
+                wp.heap_max_mb,
+                wp.heap_extra_bytes,
+                0,
+            );
+            let inp = Gh100WprInputs {
+                pmu_reserved_size: wp.pmu_reserved_size as u32,
+                sysmem_addr_of_radix3_elf: radix3,
+                size_of_radix3_elf: image_len,
+                sysmem_addr_of_bootloader: boot,
+                size_of_bootloader: boot_len,
+                bootloader_code_offset: code,
+                bootloader_data_offset: data,
+                bootloader_manifest_offset: manifest,
+                sysmem_addr_of_signature: sig,
+                size_of_signature: sig_len,
+                non_wpr_heap_size: wp.non_wpr_heap_size,
+                gsp_fw_heap_size: heap_size,
+                frts_size: wp.frts_size,
+                vf_partition_count: 0,
+                sysmem_addr_of_crash_report: 0,
+                size_of_crash_report: 0,
+                sriov_enabled: false,
+            };
+            self.wpr = if profile.boot42_impl == 0xb {
+                init_wpr_meta_gb10b(&inp)
+            } else {
+                init_wpr_meta_gh100(&inp)
+            };
+        } else {
+            let layout = &self.layout;
+            layout.fill_wpr_meta(
+                &mut self.wpr,
+                radix3,
+                image_len,
+                boot,
+                boot_len,
+                code,
+                data,
+                manifest,
+                sig,
+                sig_len,
+            );
+        }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let bytes = &mut elem[..256];
         fw::zero(bytes);
@@ -1593,8 +1930,90 @@ impl Ga10xGsp {
         self.wpr_meta.alloc_into(&mut self.dma, GSP_PAGE)?;
         self.wpr_meta.write(&mut self.dma, 0, bytes)?;
 
-        self.prepare_frts()?;
-        let t0 = self.launch_signed(false)?;
+        let t0 = now_ns();
+        let meta_dma = self.wpr_meta.addr();
+        // Opt-in pre-GSP Ada SM Speed-Select FP32-accumulate Tensor unlock (#173) on default ga10x_gsp=1 path.
+        if unsafe { nv_rs_unlock_ada_tensor() } {
+            let mut io = PciRegIo(self.pci);
+            let st = nv_rs_core::gpu::ada_tensor_unlock::try_unlock_ada_tensor(&mut io);
+            let tag = match st {
+                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::Unlocked { .. } => 1u64,
+                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::AlreadyUnlocked => 2,
+                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::PlmLocked { .. } => 3,
+                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::UnsupportedArch { .. } => 4,
+                nv_rs_core::gpu::ada_tensor_unlock::AdaUnlockStatus::BusError => 5,
+            };
+            self.note(b"pre-GSP tensor speed-select (status)\0", tag, 0, 0, 0);
+        }
+        // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
+        let req_gen = unsafe { nv_rs_force_pcie_gen() };
+        if let Some(target) = nv_rs_core::gpu::pcie_bif::PcieSpeed::from_raw(req_gen as u8) {
+            if target >= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen2 {
+                let mut io = PciRegIo(self.pci);
+                let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
+                    nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
+                );
+                if let Ok((before, after)) =
+                    bif.force_link_speed_with_retrain(&mut io, target, target, sleep_us)
+                {
+                    self.note(
+                        b"PCIe link speed override (before, target, after)\0",
+                        before as u64,
+                        target as u64,
+                        after as u64,
+                        0,
+                    );
+                }
+            }
+        }
+        if self.is_fmc_boot() {
+            // Hopper (GH100) & Blackwell (GB10x/GB20x): FMC BootROM handshake (`_nv041419rm` / `_nv041222rm`).
+            let mut io = PciRegIo(self.pci);
+            nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).map_err(|_| EIO)?;
+            let args = nv_rs_core::gpu::gsp_boot::GspRiscvBootstrapArgs {
+                class: nv_rs_core::gpu::gsp_boot::GspBootstrapClass::Gh100Blackwell,
+                wpr_meta_dma: meta_dma,
+                libos_args_dma: self.libos.addr(),
+                bootloader_dma: boot,
+                bootloader_code_offset: self.boot_code,
+                bootloader_data_offset: self.boot_data,
+                bootloader_manifest_offset: self.boot_manifest,
+                os_version: 0,
+                cc_scratch_val: 0,
+            };
+            nv_rs_core::gpu::gsp_boot::bootstrap_riscv_os_early(&mut io, &args)
+                .map_err(|_| EIO)?;
+            let mut fmc_ok = false;
+            let fmc_end = now_ns() + 5_000_000_000;
+            loop {
+                match nv_rs_core::gpu::gsp_boot::poll_gh100_bcr_boot_done(&mut io, meta_dma) {
+                    Ok(true) => {
+                        fmc_ok = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        self.dump(b"FMC boot error\0");
+                        return Err(EIO);
+                    }
+                }
+                if now_ns() > fmc_end {
+                    break;
+                }
+                sleep_us(1000);
+            }
+            if !fmc_ok {
+                self.dump(b"FMC boot timed out\0");
+                return Err(ETIMEDOUT);
+            }
+            self.fwr(GSP, 0x040, self.libos.addr() as u32);
+            self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
+            self.fwr(GSP, 0x080, 0);
+        } else {
+            self.run_ad10x_scrubber_if_needed()?;
+            self.prepare_frts()?;
+            self.launch_signed(false)?;
+        }
         self.running = true;
         let seq = u32::MAX; // GSP_INIT_DONE is an event; it carries no sequence of ours
         let mut none = [0u8; 0];
@@ -1604,20 +2023,28 @@ impl Ga10xGsp {
             &mut none,
             INIT_DONE_TIMEOUT_MS,
         ) {
-            Ok(_) => {}
+            Ok((res, _)) => {
+                self.note(
+                    b"GSP-RM up: ms after booter-load, result\0",
+                    (now_ns() - t0) / 1_000_000,
+                    u64::from(res),
+                    0,
+                    0,
+                );
+                // GSP_INIT_DONE carries GSP-RM's init status: a failed init (e.g. NV_ERR_INVALID_STATE 0x40) answers
+                // no RPC afterwards, so the first one would only time out
+                if res != 0 {
+                    self.running = false;
+                    self.dump(b"GSP_INIT_DONE reported an error\0");
+                    return Err(EIO);
+                }
+            }
             Err(e) => {
                 self.running = false;
                 self.dump(b"no GSP_INIT_DONE\0");
                 return Err(e);
             }
         }
-        self.note(
-            b"GSP-RM up: ms after booter-load\0",
-            (now_ns() - t0) / 1_000_000,
-            0,
-            0,
-            0,
-        );
         // the VBIOS copy is no longer needed (FWSEC-SB is built)
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
@@ -1709,7 +2136,7 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn stop_falcons(&mut self) -> bool {
-        if self.rd(0x1f_a828) != 0 && self.booter_unload.buf.live {
+        if !self.is_fmc_boot() && (self.rd(0x1f_a828) >> 4) != 0 && self.booter_unload.buf.live {
             let _ = self.flcn_reset(GSP);
             if self.fwsec_sb.buf.live {
                 let r = self.run(2, GSP, 0, None);
@@ -1733,6 +2160,14 @@ impl Ga10xGsp {
                 u64::from(self.rd(0x1f_a828)),
                 mailbox.into(),
             );
+        }
+        if self.is_fmc_boot() {
+            // Wait for GSP RISC-V core to halt/idle after UNLOADING_GUEST_DRIVER before resetting falcon.
+            let _ = poll_sleep(500_000, || {
+                self.frd(GSP, RV + 0x388) & 0x80 == 0 || self.frd(GSP, 0x040) == 0x8000_0000
+            });
+            let mut io = PciRegIo(self.pci);
+            return nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok();
         }
         // the falcons must not touch system memory any more: both reset and their state checked
         let gsp = self.flcn_reset(GSP);
@@ -1768,6 +2203,7 @@ impl Ga10xGsp {
             &mut self.libos,
             &mut self.rmargs,
             &mut self.shm,
+            &mut self.sysmem_flush,
         ] {
             b.free(dma);
         }
@@ -1799,6 +2235,12 @@ impl Ga10xGsp {
             if self.bus_master {
                 unsafe { nv_rs_pci_bus_master(self.pci, false) };
                 self.bus_master = false;
+            }
+            // the falcons are stopped: point the flush registers away from the page before it is freed, so no stale
+            // IOVA is left for a later flush (a fault under a translating IOMMU)
+            if self.sysmem_flush.live && self.rd(0) != u32::MAX {
+                self.wr(0x10_0c10, 0);
+                self.wr(0x10_0c40, 0);
             }
             self.free_all();
             if self.dma_open && self.dma.close_in_place().is_ok() {

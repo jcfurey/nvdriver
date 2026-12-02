@@ -7,7 +7,7 @@ pub struct Context {
     pub cpu: u32,
     pub in_interrupt: u32,
 }
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_thread_current(context: *mut Context) -> i32;
 }
 pub fn current() -> Result<Context, i32> {

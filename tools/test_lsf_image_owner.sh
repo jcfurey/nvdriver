@@ -7,7 +7,7 @@ cat > "$work/Cargo.toml" <<EOF
 [package]
 name="nv-lsf-image-owner-test"
 version="0.1.0"
-edition="2021"
+edition="2024"
 [features]
 codegen_audit=[]
 [dependencies]

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute actual original017001 and020551 instructions in private Unicorn RAM.
 Only OS allocation/memset/registry/diagnostics/register leaf services scripted.
 No physical GPU access or original-driver heap is consumed by Rust production.

@@ -15,7 +15,7 @@ use nv_rs_core::{
         Architecture, Pte,
     },
 };
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(p: *mut c_void) -> i32;
     fn nv_rs_clock_store_process_context() -> bool;
@@ -137,37 +137,39 @@ impl LinuxArena {
         arch: Architecture,
         ats: bool,
     ) -> Result<Self, Failure> {
-        if !nv_rs_clock_store_process_context() || !(5..=4096).contains(&count) {
-            return Err(Failure {
-                error: Error::State,
-                owner: None,
-            });
+        unsafe {
+            if !nv_rs_clock_store_process_context() || !(5..=4096).contains(&count) {
+                return Err(Failure {
+                    error: Error::State,
+                    owner: None,
+                });
+            }
+            let Some(pointer) = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<Workspace>()).cast::<Workspace>(),
+            ) else {
+                return Err(Failure {
+                    error: Error::Memory(-12),
+                    owner: None,
+                });
+            };
+            let raw = pointer.as_ptr();
+            ptr::addr_of_mut!((*raw).tree).write(None);
+            ptr::addr_of_mut!((*raw).nodes).write(None);
+            ptr::addr_of_mut!((*raw).count).write(count);
+            ptr::addr_of_mut!((*raw).edits).write(None);
+            ptr::addr_of_mut!((*raw).new_nodes).write(None);
+            ptr::addr_of_mut!((*raw).pending).write(None);
+            let mut owner = Self {
+                pointer: Some(pointer),
+            };
+            if let Err(error) = owner.build(pci, bits, arch, ats) {
+                return Err(Failure {
+                    error,
+                    owner: Some(owner),
+                });
+            }
+            Ok(owner)
         }
-        let Some(pointer) =
-            NonNull::new(nv_rs_clock_store_alloc(mem::size_of::<Workspace>()).cast::<Workspace>())
-        else {
-            return Err(Failure {
-                error: Error::Memory(-12),
-                owner: None,
-            });
-        };
-        let raw = pointer.as_ptr();
-        ptr::addr_of_mut!((*raw).tree).write(None);
-        ptr::addr_of_mut!((*raw).nodes).write(None);
-        ptr::addr_of_mut!((*raw).count).write(count);
-        ptr::addr_of_mut!((*raw).edits).write(None);
-        ptr::addr_of_mut!((*raw).new_nodes).write(None);
-        ptr::addr_of_mut!((*raw).pending).write(None);
-        let mut owner = Self {
-            pointer: Some(pointer),
-        };
-        if let Err(error) = owner.build(pci, bits, arch, ats) {
-            return Err(Failure {
-                error,
-                owner: Some(owner),
-            });
-        }
-        Ok(owner)
     }
     fn work(&self) -> Result<&Workspace, Error> {
         Ok(unsafe { self.pointer.ok_or(Error::State)?.as_ref() })
@@ -182,66 +184,68 @@ impl LinuxArena {
         arch: Architecture,
         ats: bool,
     ) -> Result<(), Error> {
-        let w = self.work_mut()?;
-        let bytes = mem::size_of::<NodeSlot<Page>>()
-            .checked_mul(w.count)
-            .ok_or(Error::State)?;
-        let nodes = NonNull::new(nv_rs_clock_store_alloc(bytes).cast::<NodeSlot<Page>>())
-            .ok_or(Error::Memory(-12))?;
-        w.nodes = Some(nodes);
-        for i in 0..w.count {
-            nodes
-                .as_ptr()
-                .add(i)
-                .write(core::hint::black_box(NodeSlot::empty()));
-        }
-        let mut edits = NonNull::new(
-            nv_rs_clock_store_alloc(mem::size_of::<[EditSlot; 5]>()).cast::<[EditSlot; 5]>(),
-        )
-        .ok_or(Error::Memory(-12))?;
-        w.edits = Some(edits);
-        for i in 0..5 {
-            edits
-                .as_ptr()
-                .cast::<EditSlot>()
-                .add(i)
-                .write(core::hint::black_box(EditSlot::empty()));
-        }
-        let mut new_nodes = NonNull::new(
-            nv_rs_clock_store_alloc(mem::size_of::<[NewSlot; 5]>()).cast::<[NewSlot; 5]>(),
-        )
-        .ok_or(Error::Memory(-12))?;
-        w.new_nodes = Some(new_nodes);
-        for i in 0..5 {
-            new_nodes
-                .as_ptr()
-                .cast::<NewSlot>()
-                .add(i)
-                .write(core::hint::black_box(NewSlot::empty()));
-        }
-        let pool = LinuxPool {
-            dma: LinuxDma::from_owned_pci(pci, bits).map_err(Error::Backend)?,
-        };
-        let tree = match Tree::new(
-            pool,
-            slice::from_raw_parts_mut(nodes.as_ptr(), w.count),
-            edits.as_mut(),
-            new_nodes.as_mut(),
-            arch,
-            ats,
-        ) {
-            Ok(t) => t,
-            Err(f) => {
-                w.pending = Some(f.pool);
-                return Err(Error::Tree(f.error));
+        unsafe {
+            let w = self.work_mut()?;
+            let bytes = mem::size_of::<NodeSlot<Page>>()
+                .checked_mul(w.count)
+                .ok_or(Error::State)?;
+            let nodes = NonNull::new(nv_rs_clock_store_alloc(bytes).cast::<NodeSlot<Page>>())
+                .ok_or(Error::Memory(-12))?;
+            w.nodes = Some(nodes);
+            for i in 0..w.count {
+                nodes
+                    .as_ptr()
+                    .add(i)
+                    .write(core::hint::black_box(NodeSlot::empty()));
             }
-        };
-        w.tree = Some(tree);
-        w.tree
-            .as_mut()
-            .ok_or(Error::State)?
-            .initialize()
-            .map_err(Error::Tree)
+            let mut edits = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<[EditSlot; 5]>()).cast::<[EditSlot; 5]>(),
+            )
+            .ok_or(Error::Memory(-12))?;
+            w.edits = Some(edits);
+            for i in 0..5 {
+                edits
+                    .as_ptr()
+                    .cast::<EditSlot>()
+                    .add(i)
+                    .write(core::hint::black_box(EditSlot::empty()));
+            }
+            let mut new_nodes = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<[NewSlot; 5]>()).cast::<[NewSlot; 5]>(),
+            )
+            .ok_or(Error::Memory(-12))?;
+            w.new_nodes = Some(new_nodes);
+            for i in 0..5 {
+                new_nodes
+                    .as_ptr()
+                    .cast::<NewSlot>()
+                    .add(i)
+                    .write(core::hint::black_box(NewSlot::empty()));
+            }
+            let pool = LinuxPool {
+                dma: LinuxDma::from_owned_pci(pci, bits).map_err(Error::Backend)?,
+            };
+            let tree = match Tree::new(
+                pool,
+                slice::from_raw_parts_mut(nodes.as_ptr(), w.count),
+                edits.as_mut(),
+                new_nodes.as_mut(),
+                arch,
+                ats,
+            ) {
+                Ok(t) => t,
+                Err(f) => {
+                    w.pending = Some(f.pool);
+                    return Err(Error::Tree(f.error));
+                }
+            };
+            w.tree = Some(tree);
+            w.tree
+                .as_mut()
+                .ok_or(Error::State)?
+                .initialize()
+                .map_err(Error::Tree)
+        }
     }
     pub fn state(&self) -> Result<arena_tables::State, Error> {
         Ok(self.work()?.tree.as_ref().ok_or(Error::State)?.state())

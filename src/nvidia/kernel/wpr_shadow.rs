@@ -17,7 +17,7 @@ use nv_rs_core::gpu::{
     acr_image::{ServiceError, VramIo},
     wpr_shadow::{CpuCopyIo, Region, RequestInfo},
 };
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_registry_open(out: *mut *mut c_void) -> i32;
     fn nv_rs_registry_read(
         context: *mut c_void,
@@ -341,15 +341,15 @@ impl CpuCopyIo for SingleDeviceIo<'_, '_, '_, '_> {
 mod audit {
     use super::*;
     use nv_rs_core::gpu::wpr_shadow;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_NATIVE_WPR_POLICY_READ: fn(
         GpuLease,
     )
         -> Result<NativeCpuPolicy, PolicyFailure> = NativeCpuPolicy::read;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_NATIVE_WPR_POLICY_CLOSE: fn(&mut NativeCpuPolicy) -> Result<(), Error> =
         NativeCpuPolicy::close;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_NATIVE_WPR_GATHER: fn(
         &mut wpr_shadow::Gather<SingleDeviceIo<'_, '_, '_, '_>>,
         &mut [u8; 0x78],

@@ -1,12 +1,16 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["src/common/abi", "src/nvidia"]
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 license = "MIT"
 rust-version = "1.100"
 version = "0.1.0"
+
+# Edition 2024 makes clippy suggest let chains for every nested `if`; keep the migration behavior-neutral.
+[workspace.lints.clippy]
+collapsible_if = "allow"
 
 [profile.release]
 panic = "abort"

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Selected original580 CE method-buffer sizing instructions, CPU RAM only."""
 from pathlib import Path
 import argparse,hashlib,json,struct,warnings

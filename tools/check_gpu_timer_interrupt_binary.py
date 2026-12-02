@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute four original timer interrupt leaves with scripted MMIO only."""
 import argparse
 import hashlib

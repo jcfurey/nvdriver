@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute actual shipped Linux registry leaves, without substituting statuses."""
 from pathlib import Path
 import hashlib,json,warnings

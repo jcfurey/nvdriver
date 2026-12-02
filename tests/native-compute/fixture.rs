@@ -1,6 +1,6 @@
 use core::num::NonZeroU32;
 use nv_rs_core::compute::gv100::*;
-extern "C" {
+unsafe extern "C" {
     fn native_qmd_oracle(
         qmd: *mut u32,
         constants: *mut u32,

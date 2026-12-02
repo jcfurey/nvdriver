@@ -198,7 +198,7 @@ impl<T, S: rm_tlb::FlushServices> rm_tlb::FlushServices for SplitFlush<'_, T, S>
 }
 const MAPPINGS: usize = 8;
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(p: *mut c_void) -> i32;
     fn nv_rs_clock_store_process_context() -> bool;
@@ -405,202 +405,211 @@ impl<R> SharedBar2<R> {
         plan: BoardPlan,
         gpu_id: GpuId,
     ) -> Result<Self, Failure<R>> {
-        if !nv_rs_clock_store_process_context() {
-            return Err(Failure {
-                error: Error::Memory(-11),
-                owner: None,
-                fault: Some(fault),
-            });
-        }
-        if fault
-            .default_size_progress()
-            .is_none_or(|s| s.phase() != nv_rs_core::mmu::fault_setup::Phase::Complete)
-        {
-            return Err(Failure {
-                error: Error::Dependency(Dependency::ActualDefaultFaultSize),
-                owner: None,
-                fault: Some(fault),
-            });
-        }
-        let gpu = match fault.gpu_reference() {
-            Ok(g) => g,
-            Err(e) => {
+        unsafe {
+            if !nv_rs_clock_store_process_context() {
                 return Err(Failure {
-                    error: Error::Fault(e),
+                    error: Error::Memory(-11),
                     owner: None,
                     fault: Some(fault),
-                })
+                });
             }
-        };
-        if !gpu.matches_pci(pci) || bits != 32 {
-            return Err(Failure {
-                error: Error::Foreign,
-                owner: None,
-                fault: Some(fault),
-            });
-        }
-        let id = match NEXT_ROOT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-        {
-            Ok(v) => v,
-            Err(_) => {
+            if fault
+                .default_size_progress()
+                .is_none_or(|s| s.phase() != nv_rs_core::mmu::fault_setup::Phase::Complete)
+            {
                 return Err(Failure {
-                    error: Error::State,
+                    error: Error::Dependency(Dependency::ActualDefaultFaultSize),
                     owner: None,
                     fault: Some(fault),
-                })
+                });
             }
-        };
-        let Some(pointer) =
-            NonNull::new(nv_rs_clock_store_alloc(mem::size_of::<Stored<R>>()).cast::<Stored<R>>())
-        else {
-            return Err(Failure {
-                error: Error::Memory(-12),
-                owner: None,
-                fault: Some(fault),
-            });
-        };
-        let raw = pointer.as_ptr();
-        ptr::addr_of_mut!((*raw).references).write(AtomicU32::new(1));
-        ptr::addr_of_mut!((*raw).closing).write(AtomicBool::new(false));
-        ptr::addr_of_mut!((*raw).busy).write(AtomicBool::new(false));
-        ptr::addr_of_mut!((*raw).phase).write(AtomicU8::new(Phase::Constructing as u8));
-        ptr::addr_of_mut!((*raw).id).write(id);
-        ptr::addr_of_mut!((*raw).gpu).write(ManuallyDrop::new(gpu));
-        let state = ptr::addr_of_mut!((*raw).state).cast::<State<R>>();
-        ptr::addr_of_mut!((*state).fault).write(Some(ManuallyDrop::new(fault)));
-        ptr::addr_of_mut!((*state).arena).write(None);
-        ptr::addr_of_mut!((*state).instance).write(None);
-        ptr::addr_of_mut!((*state).instance_pin).write(None);
-        ptr::addr_of_mut!((*state).pending_dma).write(None);
-        ptr::addr_of_mut!((*state).plan).write(plan);
-        ptr::addr_of_mut!((*state).gpu_id).write(gpu_id);
-        ptr::addr_of_mut!((*state).fault_start).write(plan.hidden().start());
-        ptr::addr_of_mut!((*state).fault_bytes).write(0);
-        for i in 0..MAPPINGS {
-            ptr::addr_of_mut!((*state).mappings)
-                .cast::<Option<Record>>()
-                .add(i)
-                .write(core::hint::black_box(None));
+            let gpu = match fault.gpu_reference() {
+                Ok(g) => g,
+                Err(e) => {
+                    return Err(Failure {
+                        error: Error::Fault(e),
+                        owner: None,
+                        fault: Some(fault),
+                    })
+                }
+            };
+            if !gpu.matches_pci(pci) || bits != 32 {
+                return Err(Failure {
+                    error: Error::Foreign,
+                    owner: None,
+                    fault: Some(fault),
+                });
+            }
+            let id = match NEXT_ROOT
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    return Err(Failure {
+                        error: Error::State,
+                        owner: None,
+                        fault: Some(fault),
+                    })
+                }
+            };
+            let Some(pointer) = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<Stored<R>>()).cast::<Stored<R>>(),
+            ) else {
+                return Err(Failure {
+                    error: Error::Memory(-12),
+                    owner: None,
+                    fault: Some(fault),
+                });
+            };
+            let raw = pointer.as_ptr();
+            ptr::addr_of_mut!((*raw).references).write(AtomicU32::new(1));
+            ptr::addr_of_mut!((*raw).closing).write(AtomicBool::new(false));
+            ptr::addr_of_mut!((*raw).busy).write(AtomicBool::new(false));
+            ptr::addr_of_mut!((*raw).phase).write(AtomicU8::new(Phase::Constructing as u8));
+            ptr::addr_of_mut!((*raw).id).write(id);
+            ptr::addr_of_mut!((*raw).gpu).write(ManuallyDrop::new(gpu));
+            let state = ptr::addr_of_mut!((*raw).state).cast::<State<R>>();
+            ptr::addr_of_mut!((*state).fault).write(Some(ManuallyDrop::new(fault)));
+            ptr::addr_of_mut!((*state).arena).write(None);
+            ptr::addr_of_mut!((*state).instance).write(None);
+            ptr::addr_of_mut!((*state).instance_pin).write(None);
+            ptr::addr_of_mut!((*state).pending_dma).write(None);
+            ptr::addr_of_mut!((*state).plan).write(plan);
+            ptr::addr_of_mut!((*state).gpu_id).write(gpu_id);
+            ptr::addr_of_mut!((*state).fault_start).write(plan.hidden().start());
+            ptr::addr_of_mut!((*state).fault_bytes).write(0);
+            for i in 0..MAPPINGS {
+                ptr::addr_of_mut!((*state).mappings)
+                    .cast::<Option<Record>>()
+                    .add(i)
+                    .write(core::hint::black_box(None));
+            }
+            ptr::addr_of_mut!((*state).next_mapping).write(1);
+            ptr::addr_of_mut!((*state).hardware_attempted).write(false);
+            ptr::addr_of_mut!((*state).retired).write(false);
+            ptr::addr_of_mut!((*state).bind).write(None);
+            ptr::addr_of_mut!((*state).tlb).write(None);
+            ptr::addr_of_mut!((*state).failure).write(None);
+            let mut owner = Self {
+                pointer: Some(pointer),
+            };
+            if let Err(error) = owner.build(pci, bits) {
+                let s = pointer.as_ref();
+                set_phase(s, Phase::Failed);
+                (*s.state.get()).failure = Some(error);
+                return Err(Failure {
+                    error,
+                    owner: Some(owner),
+                    fault: None,
+                });
+            }
+            Ok(owner)
         }
-        ptr::addr_of_mut!((*state).next_mapping).write(1);
-        ptr::addr_of_mut!((*state).hardware_attempted).write(false);
-        ptr::addr_of_mut!((*state).retired).write(false);
-        ptr::addr_of_mut!((*state).bind).write(None);
-        ptr::addr_of_mut!((*state).tlb).write(None);
-        ptr::addr_of_mut!((*state).failure).write(None);
-        let mut owner = Self {
-            pointer: Some(pointer),
-        };
-        if let Err(error) = owner.build(pci, bits) {
-            let s = pointer.as_ref();
-            set_phase(s, Phase::Failed);
-            (*s.state.get()).failure = Some(error);
-            return Err(Failure {
-                error,
-                owner: Some(owner),
-                fault: None,
-            });
-        }
-        Ok(owner)
     }
     fn stored(&self) -> Result<&Stored<R>, Error> {
         Ok(unsafe { self.pointer.ok_or(Error::State)?.as_ref() })
     }
     unsafe fn build(&mut self, pci: *mut c_void, bits: u32) -> Result<(), Error> {
-        let stored = self.stored()?;
-        let operation = stored.gpu.lock_register_io().map_err(Error::Gpu)?;
-        let guard = lock_state(stored, Some(&operation), true)?;
-        let state = &mut *guard.state;
-        let fault = state.fault.as_ref().ok_or(Error::State)?;
-        let extent = fault.unpublished_extent().map_err(Error::Fault)?;
-        let logical = fault.unpublished_logical_bytes().map_err(Error::Fault)?;
-        if logical != u64::from(state.plan.demand().nonreplayable_bytes())
-            || state.plan.format().version() != 2
-            || extent.1 > state.plan.hidden().bytes()
-        {
-            return Err(Error::Board(bar2::Error::Demand));
-        }
-        state.fault_bytes = extent.1;
-        state.arena = Some(
-            match LinuxArena::prepare(pci, bits, capacity(state.plan)?, Architecture::Volta, false)
+        unsafe {
+            let stored = self.stored()?;
+            let operation = stored.gpu.lock_register_io().map_err(Error::Gpu)?;
+            let guard = lock_state(stored, Some(&operation), true)?;
+            let state = &mut *guard.state;
+            let fault = state.fault.as_ref().ok_or(Error::State)?;
+            let extent = fault.unpublished_extent().map_err(Error::Fault)?;
+            let logical = fault.unpublished_logical_bytes().map_err(Error::Fault)?;
+            if logical != u64::from(state.plan.demand().nonreplayable_bytes())
+                || state.plan.format().version() != 2
+                || extent.1 > state.plan.hidden().bytes()
             {
-                Ok(a) => a,
-                Err(f) => {
-                    state.arena = f.owner;
-                    return Err(Error::Tables(f.error));
+                return Err(Error::Board(bar2::Error::Demand));
+            }
+            state.fault_bytes = extent.1;
+            state.arena = Some(
+                match LinuxArena::prepare(
+                    pci,
+                    bits,
+                    capacity(state.plan)?,
+                    Architecture::Volta,
+                    false,
+                ) {
+                    Ok(a) => a,
+                    Err(f) => {
+                        state.arena = f.owner;
+                        return Err(Error::Tables(f.error));
+                    }
+                },
+            );
+            let arena = state.arena.as_mut().ok_or(Error::State)?;
+            for window in [state.plan.visible(), Some(state.plan.hidden())]
+                .into_iter()
+                .flatten()
+            {
+                for va in (window.start()..window.end_exclusive()).step_by(4096) {
+                    arena.sparsify_4k(va).map_err(Error::Tables)?;
                 }
-            },
-        );
-        let arena = state.arena.as_mut().ok_or(Error::State)?;
-        for window in [state.plan.visible(), Some(state.plan.hidden())]
-            .into_iter()
-            .flatten()
-        {
-            for va in (window.start()..window.end_exclusive()).step_by(4096) {
-                arena.sparsify_4k(va).map_err(Error::Tables)?;
             }
-        }
-        for offset in (0..extent.1).step_by(4096) {
-            arena
-                .map_4k(
-                    state.fault_start + offset,
-                    Pte {
-                        address: extent.0 + offset,
-                        aperture: Aperture::SystemCoherent,
-                        protection: Protection::ReadWriteAtomic,
-                        cached: false,
-                        access_counters_disabled: false,
-                    },
-                )
-                .map_err(Error::Tables)?;
-        }
-        let dma = LinuxDma::from_owned_pci(pci, bits).map_err(Error::Backend)?;
-        let manager = match Manager::new_retaining(
-            dma,
-            Constraints {
-                dma_bits: bits as u8,
-                max_segment_bytes: 4096,
-                segment_boundary_mask: u64::MAX,
-            },
-        ) {
-            Ok(m) => m,
-            Err((e, b)) => {
-                state.pending_dma = Some(b);
-                return Err(Error::Dma(e));
+            for offset in (0..extent.1).step_by(4096) {
+                arena
+                    .map_4k(
+                        state.fault_start + offset,
+                        Pte {
+                            address: extent.0 + offset,
+                            aperture: Aperture::SystemCoherent,
+                            protection: Protection::ReadWriteAtomic,
+                            cached: false,
+                            access_counters_disabled: false,
+                        },
+                    )
+                    .map_err(Error::Tables)?;
             }
-        };
-        state.instance = Some(LinuxInstance::new(manager));
-        let instance = state.instance.as_mut().ok_or(Error::State)?;
-        instance.initialize().map_err(Error::Instance)?;
-        let pdb = ramin::encode_pdb(
-            Some(RootDescriptor {
-                dma_address: arena.root_address().map_err(Error::Tables)?,
-                aperture: RootAperture::SystemCoherent,
-                volatile: true,
-            }),
-            Target::Base,
-            false,
-            BaseFeatures {
-                version2: true,
-                big_page_64k: state.plan.format().big_page_size() == 65536,
-            },
-        )
-        .map_err(Error::Ramin)?;
-        instance
-            .commit(Update {
-                pdb,
-                va_limit: Some(VaLimit {
-                    offset: 0x208,
-                    value: state.plan.va_limit() | 4095,
+            let dma = LinuxDma::from_owned_pci(pci, bits).map_err(Error::Backend)?;
+            let manager = match Manager::new_retaining(
+                dma,
+                Constraints {
+                    dma_bits: bits as u8,
+                    max_segment_bytes: 4096,
+                    segment_boundary_mask: u64::MAX,
+                },
+            ) {
+                Ok(m) => m,
+                Err((e, b)) => {
+                    state.pending_dma = Some(b);
+                    return Err(Error::Dma(e));
+                }
+            };
+            state.instance = Some(LinuxInstance::new(manager));
+            let instance = state.instance.as_mut().ok_or(Error::State)?;
+            instance.initialize().map_err(Error::Instance)?;
+            let pdb = ramin::encode_pdb(
+                Some(RootDescriptor {
+                    dma_address: arena.root_address().map_err(Error::Tables)?,
+                    aperture: RootAperture::SystemCoherent,
+                    volatile: true,
                 }),
-                ats: None,
-                magic: None,
-            })
-            .map_err(Error::Instance)?;
-        instance.flush_system_memory().map_err(Error::Instance)?;
-        set_phase(stored, Phase::Staged);
-        Ok(())
+                Target::Base,
+                false,
+                BaseFeatures {
+                    version2: true,
+                    big_page_64k: state.plan.format().big_page_size() == 65536,
+                },
+            )
+            .map_err(Error::Ramin)?;
+            instance
+                .commit(Update {
+                    pdb,
+                    va_limit: Some(VaLimit {
+                        offset: 0x208,
+                        value: state.plan.va_limit() | 4095,
+                    }),
+                    ats: None,
+                    magic: None,
+                })
+                .map_err(Error::Instance)?;
+            instance.flush_system_memory().map_err(Error::Instance)?;
+            set_phase(stored, Phase::Staged);
+            Ok(())
+        }
     }
     pub fn phase(&self) -> Result<Phase, Error> {
         Ok(phase(self.stored()?))
@@ -863,19 +872,21 @@ impl<R> SharedBar2<R> {
         timing: &mut T,
         session: &mut Session,
     ) -> Result<(), Error> {
-        let gpu = {
-            let stored = self.stored()?;
-            let guard = lock_state(stored, Some(operation), true)?;
-            guard.state.gpu_id
-        };
-        self.begin_tlb_on(
-            &mut SplitWait {
-                operation,
-                timing,
-                gpu,
-            },
-            session,
-        )
+        unsafe {
+            let gpu = {
+                let stored = self.stored()?;
+                let guard = lock_state(stored, Some(operation), true)?;
+                guard.state.gpu_id
+            };
+            self.begin_tlb_on(
+                &mut SplitWait {
+                    operation,
+                    timing,
+                    gpu,
+                },
+                session,
+            )
+        }
     }
     /// # Safety
     /// Same admission as begin_tlb: actual selected single-GPU invalidate route,
@@ -1003,33 +1014,35 @@ impl<R> SharedBar2<R> {
         &mut self,
         operation: Option<&mut LockedGpuRegisters>,
     ) -> Result<(), Error> {
-        let stored = self.stored()?;
-        let guard = lock_state(stored, operation.as_deref(), false)?;
-        let s = &mut *guard.state;
-        if s.arena
-            .as_ref()
-            .is_some_and(|a| a.state() == Ok(arena_tables::State::Frozen))
-        {
-            s.arena
-                .as_mut()
-                .ok_or(Error::State)?
-                .thaw_after_gpu_quiescence()
-                .map_err(Error::Tables)?;
-        }
-        if let Some(pin) = s.instance_pin.take() {
-            if let Err((e, pin)) = s
-                .instance
-                .as_mut()
-                .ok_or(Error::State)?
-                .thaw_after_gpu_quiescence(pin)
+        unsafe {
+            let stored = self.stored()?;
+            let guard = lock_state(stored, operation.as_deref(), false)?;
+            let s = &mut *guard.state;
+            if s.arena
+                .as_ref()
+                .is_some_and(|a| a.state() == Ok(arena_tables::State::Frozen))
             {
-                s.instance_pin = Some(pin);
-                return Err(Error::Instance(e));
+                s.arena
+                    .as_mut()
+                    .ok_or(Error::State)?
+                    .thaw_after_gpu_quiescence()
+                    .map_err(Error::Tables)?;
             }
+            if let Some(pin) = s.instance_pin.take() {
+                if let Err((e, pin)) = s
+                    .instance
+                    .as_mut()
+                    .ok_or(Error::State)?
+                    .thaw_after_gpu_quiescence(pin)
+                {
+                    s.instance_pin = Some(pin);
+                    return Err(Error::Instance(e));
+                }
+            }
+            s.retired = true;
+            set_phase(stored, Phase::Retired);
+            Ok(())
         }
-        s.retired = true;
-        set_phase(stored, Phase::Retired);
-        Ok(())
     }
     pub fn close(&mut self) -> Result<(), Error> {
         let Some(pointer) = self.pointer else {

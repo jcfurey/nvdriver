@@ -15,7 +15,7 @@ use nv_rs_core::{
     },
     hardware::RegisterReader,
 };
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_pci_open(pdev: *mut c_void, result: *mut *mut c_void) -> i32;
     fn nv_rs_pci_read_config32(
         pci: *mut c_void,
@@ -446,8 +446,10 @@ impl LinuxPci {
         state: &mut lpwr::mutex::Mutex,
         incoming: u32,
     ) -> Result<lpwr::Attempt, NvStatus> {
-        let _guard = self.pmu_mutex_guard();
-        state.try_acquire(&mut self.irq_registers(), incoming)
+        unsafe {
+            let _guard = self.pmu_mutex_guard();
+            state.try_acquire(&mut self.irq_registers(), incoming)
+        }
     }
 
     /// # Safety
@@ -457,8 +459,10 @@ impl LinuxPci {
         state: &mut lpwr::mutex::Mutex,
         incoming: u32,
     ) -> Result<(), NvStatus> {
-        let _guard = self.pmu_mutex_guard();
-        state.release(&mut self.irq_registers(), incoming)
+        unsafe {
+            let _guard = self.pmu_mutex_guard();
+            state.release(&mut self.irq_registers(), incoming)
+        }
     }
 
     /// # Safety
@@ -471,32 +475,34 @@ impl LinuxPci {
         owner: &mut O,
         poll: &mut PmuPoll<'_, '_>,
     ) -> Result<(), NvStatus> {
-        stall_scope::pmu_wait_pass(
-            &mut self.irq_registers(),
-            routes,
-            registered,
-            owner,
-            |owner| {
-                if let Some(policy) = owner.pmu_message_policy()? {
-                    if policy.selects_worker() {
-                        // This entry owns the legacy DMEM transport. A worker
-                        // route requires a separately constructed descriptor.
-                        return Err(NvStatus::NOT_SUPPORTED);
+        unsafe {
+            stall_scope::pmu_wait_pass(
+                &mut self.irq_registers(),
+                routes,
+                registered,
+                owner,
+                |owner| {
+                    if let Some(policy) = owner.pmu_message_policy()? {
+                        if policy.selects_worker() {
+                            // This entry owns the legacy DMEM transport. A worker
+                            // route requires a separately constructed descriptor.
+                            return Err(NvStatus::NOT_SUPPORTED);
+                        }
+                        let pending = self.service_pmu_irq(poll).map_err(pmu_irq::Error::status)?;
+                        // _nv052485rm resamples Falcon pending after any handled
+                        // source, reporting residual status to its registry.
+                        let residual = if pending != 0 {
+                            pmu_irq::read_pending(&mut self.irq_registers())?
+                        } else {
+                            0
+                        };
+                        owner.record_pmu_residual(residual)?;
+                        return Ok(ExecutedStatus::completed(NvStatus(residual)));
                     }
-                    let pending = self.service_pmu_irq(poll).map_err(pmu_irq::Error::status)?;
-                    // _nv052485rm resamples Falcon pending after any handled
-                    // source, reporting residual status to its registry.
-                    let residual = if pending != 0 {
-                        pmu_irq::read_pending(&mut self.irq_registers())?
-                    } else {
-                        0
-                    };
-                    owner.record_pmu_residual(residual)?;
-                    return Ok(ExecutedStatus::completed(NvStatus(residual)));
-                }
-                Ok(ExecutedStatus::completed(NvStatus::OK))
-            },
-        )
+                    Ok(ExecutedStatus::completed(NvStatus::OK))
+                },
+            )
+        }
     }
 
     /// # Safety
@@ -507,22 +513,24 @@ impl LinuxPci {
         &self,
         poll: &mut PmuPoll<'_, '_>,
     ) -> Result<u32, pmu_irq::Error> {
-        let mut messages = PmuMessages {
-            pci: self,
-            receiver: &mut poll.mailbox.receiver,
-            replies: &mut poll.mailbox.replies,
-            boot: &mut poll.mailbox.boot,
-            sequences: &mut poll.mailbox.sequences,
-            post_init: poll.post_init,
-            power_route: poll.power_route,
-            dmem_bytes: poll.dmem_bytes,
-            scratch: poll.scratch,
-            reply_scratch: poll.reply_scratch,
-            runtime: poll.runtime,
-        };
-        poll.mailbox
-            .irq
-            .run(&mut self.irq_registers(), poll.handlers, &mut messages)
+        unsafe {
+            let mut messages = PmuMessages {
+                pci: self,
+                receiver: &mut poll.mailbox.receiver,
+                replies: &mut poll.mailbox.replies,
+                boot: &mut poll.mailbox.boot,
+                sequences: &mut poll.mailbox.sequences,
+                post_init: poll.post_init,
+                power_route: poll.power_route,
+                dmem_bytes: poll.dmem_bytes,
+                scratch: poll.scratch,
+                reply_scratch: poll.reply_scratch,
+                runtime: poll.runtime,
+            };
+            poll.mailbox
+                .irq
+                .run(&mut self.irq_registers(), poll.handlers, &mut messages)
+        }
     }
 
     /// # Safety
@@ -535,8 +543,10 @@ impl LinuxPci {
         dmem_bytes: u32,
         scratch: &mut [u8; pmu_init::MAX_FRAME],
     ) -> Result<pmu_init::Init, pmu_init::Error> {
-        let _guard = self.pmu_dmem_guard();
-        pmu_dmem::receive_init(receiver, &mut self.irq_registers(), dmem_bytes, scratch)
+        unsafe {
+            let _guard = self.pmu_dmem_guard();
+            pmu_dmem::receive_init(receiver, &mut self.irq_registers(), dmem_bytes, scratch)
+        }
     }
 
     /// # Safety
@@ -549,14 +559,16 @@ impl LinuxPci {
         offset: u32,
         bytes: &[u8],
     ) -> Result<(), NvStatus> {
-        let init = mailbox.boot.runtime_state()?.ok_or(NvStatus(0x40))?;
-        let _guard = self.pmu_dmem_guard();
-        pmu_dmem::write_command(
-            &mut self.irq_registers(),
-            &init.command_memory,
-            offset,
-            bytes,
-        )
+        unsafe {
+            let init = mailbox.boot.runtime_state()?.ok_or(NvStatus(0x40))?;
+            let _guard = self.pmu_dmem_guard();
+            pmu_dmem::write_command(
+                &mut self.irq_registers(),
+                &init.command_memory,
+                offset,
+                bytes,
+            )
+        }
     }
 
     /// # Safety
@@ -569,19 +581,21 @@ impl LinuxPci {
         queue_index: u8,
         frame: &[u8],
     ) -> Result<(), pmu_queue::Error> {
-        let init = mailbox
-            .boot
-            .runtime_state()
-            .map_err(pmu_queue::Error::Unpublished)?
-            .ok_or(pmu_queue::Error::Unpublished(NvStatus(0x40)))?;
-        let queue = init
-            .queues
-            .get(usize::from(queue_index))
-            .ok_or(pmu_queue::Error::Unpublished(NvStatus(0x1f)))?;
-        let _guard = self.pmu_dmem_guard();
-        mailbox
-            .publisher
-            .publish(&mut self.irq_registers(), *queue, frame)
+        unsafe {
+            let init = mailbox
+                .boot
+                .runtime_state()
+                .map_err(pmu_queue::Error::Unpublished)?
+                .ok_or(pmu_queue::Error::Unpublished(NvStatus(0x40)))?;
+            let queue = init
+                .queues
+                .get(usize::from(queue_index))
+                .ok_or(pmu_queue::Error::Unpublished(NvStatus(0x1f)))?;
+            let _guard = self.pmu_dmem_guard();
+            mailbox
+                .publisher
+                .publish(&mut self.irq_registers(), *queue, frame)
+        }
     }
 
     /// # Safety
@@ -592,33 +606,39 @@ impl LinuxPci {
         mailbox: &mut PmuMailbox,
         request: pmu_sequence::Request<'_>,
     ) -> Result<pmu_sequence::Submitted, pmu_sequence::Error> {
-        let init = mailbox
-            .boot
-            .runtime_state()
-            .map_err(pmu_sequence::Error::Rejected)?
-            .ok_or(pmu_sequence::Error::Rejected(NvStatus(0x40)))?;
-        let _guard = self.pmu_dmem_guard();
-        mailbox.sequences.submit(
-            init,
-            &mut mailbox.publisher,
-            &mut self.irq_registers(),
-            request,
-        )
+        unsafe {
+            let init = mailbox
+                .boot
+                .runtime_state()
+                .map_err(pmu_sequence::Error::Rejected)?
+                .ok_or(pmu_sequence::Error::Rejected(NvStatus(0x40)))?;
+            let _guard = self.pmu_dmem_guard();
+            mailbox.sequences.submit(
+                init,
+                &mut mailbox.publisher,
+                &mut self.irq_registers(),
+                request,
+            )
+        }
     }
 
     unsafe fn pmu_dmem_guard(&self) -> IrqGuard<'_> {
-        IrqGuard {
-            pci: self,
-            flags: nv_rs_pci_pmu_dmem_lock(self.raw.as_ptr()),
-            unlock: nv_rs_pci_pmu_dmem_unlock,
+        unsafe {
+            IrqGuard {
+                pci: self,
+                flags: nv_rs_pci_pmu_dmem_lock(self.raw.as_ptr()),
+                unlock: nv_rs_pci_pmu_dmem_unlock,
+            }
         }
     }
 
     unsafe fn pmu_mutex_guard(&self) -> IrqGuard<'_> {
-        IrqGuard {
-            pci: self,
-            flags: nv_rs_pci_pmu_mutex_lock(self.raw.as_ptr()),
-            unlock: nv_rs_pci_pmu_mutex_unlock,
+        unsafe {
+            IrqGuard {
+                pci: self,
+                flags: nv_rs_pci_pmu_mutex_lock(self.raw.as_ptr()),
+                unlock: nv_rs_pci_pmu_mutex_unlock,
+            }
         }
     }
 
@@ -633,23 +653,27 @@ impl LinuxPci {
         policy: &preempt::Policy,
         restricted: impl FnMut(u8) -> Result<bool, NvStatus>,
     ) -> Result<ExecutedStatus, NvStatus> {
-        if command.phase() != context::Phase::New {
-            return Err(NvStatus(0x40));
+        unsafe {
+            if command.phase() != context::Phase::New {
+                return Err(NvStatus(0x40));
+            }
+            self.with_fifo_context_registers(|io| command.submit_locked(io, policy, restricted))
         }
-        self.with_fifo_context_registers(|io| command.submit_locked(io, policy, restricted))
     }
 
     unsafe fn with_fifo_context_registers<R>(
         &self,
         operation: impl FnOnce(&mut IrqRegisters<'_>) -> R,
     ) -> R {
-        nv_rs_pci_context_wc_flush();
-        let _guard = IrqGuard {
-            pci: self,
-            flags: nv_rs_pci_context_irq_lock(self.raw.as_ptr()),
-            unlock: nv_rs_pci_context_irq_unlock,
-        };
-        operation(&mut self.irq_registers())
+        unsafe {
+            nv_rs_pci_context_wc_flush();
+            let _guard = IrqGuard {
+                pci: self,
+                flags: nv_rs_pci_context_irq_lock(self.raw.as_ptr()),
+                unlock: nv_rs_pci_context_irq_unlock,
+            };
+            operation(&mut self.irq_registers())
+        }
     }
 
     /// # Safety
@@ -661,12 +685,14 @@ impl LinuxPci {
         input: context::DispatchInput<'_>,
         owner: &mut dyn context::DispatchServices,
     ) -> Result<ExecutedStatus, NvStatus> {
-        transaction.run(input, owner, |command, owner| {
-            self.with_fifo_context_registers(|registers| {
-                let policy = owner.restriction_policy();
-                command.submit_locked(registers, &policy, |runlist| owner.restricted(runlist))
+        unsafe {
+            transaction.run(input, owner, |command, owner| {
+                self.with_fifo_context_registers(|registers| {
+                    let policy = owner.restriction_policy();
+                    command.submit_locked(registers, &policy, |runlist| owner.restricted(runlist))
+                })
             })
-        })
+        }
     }
 
     /// # Safety
@@ -681,26 +707,30 @@ impl LinuxPci {
     /// pdev must point to the currently probing device owned by nvidia_rs. The
     /// caller is responsible for matching chip/HAL admission and PCI remove.
     pub unsafe fn from_probe(pdev: *mut c_void) -> Result<Self, i32> {
-        let mut raw = core::ptr::null_mut();
-        status(nv_rs_pci_open(pdev, &mut raw))?;
-        Ok(Self {
-            raw: NonNull::new(raw).ok_or(-5)?,
-        })
+        unsafe {
+            let mut raw = core::ptr::null_mut();
+            status(nv_rs_pci_open(pdev, &mut raw))?;
+            Ok(Self {
+                raw: NonNull::new(raw).ok_or(-5)?,
+            })
+        }
     }
     /// # Safety
     /// The IRQ owner retains this lease, masks/quiesces/synchronizes handlers
     /// before removal, and serializes chip-specific RMW registers itself.
     /// Unlike process-context read(), this path never takes a sleeping mutex.
     pub unsafe fn read_in_irq(&self, offset: u64) -> Result<u32, i32> {
-        let mut value = 0;
-        status(nv_rs_pci_read32_irq(self.raw.as_ptr(), offset, &mut value))?;
-        Ok(value)
+        unsafe {
+            let mut value = 0;
+            status(nv_rs_pci_read32_irq(self.raw.as_ptr(), offset, &mut value))?;
+            Ok(value)
+        }
     }
     /// # Safety
     /// Same lifetime/serialization requirements as read_in_irq, plus the HAL
     /// must establish that this register write is valid for its IRQ state.
     pub unsafe fn write_in_irq(&self, offset: u64, value: u32) -> Result<(), i32> {
-        status(nv_rs_pci_write32_irq(self.raw.as_ptr(), offset, value))
+        unsafe { status(nv_rs_pci_write32_irq(self.raw.as_ptr(), offset, value)) }
     }
     pub fn try_lease(&self) -> Result<Self, i32> {
         if unsafe { nv_rs_pci_get(self.raw.as_ptr()) } {
@@ -781,13 +811,13 @@ impl LinuxPci {
     /// Engine/IRQ ownership, DMA mappings and shutdown ordering must be valid
     /// before enabling bus mastering or disabling a device with pending work.
     pub unsafe fn bus_master(&mut self, enabled: bool) -> Result<(), i32> {
-        status(nv_rs_pci_bus_master(self.raw.as_ptr(), enabled))
+        unsafe { status(nv_rs_pci_bus_master(self.raw.as_ptr(), enabled)) }
     }
     /// # Safety
     /// Caller has quiesced all hardware work and interrupts. Existing DMA leases
     /// may perform cleanup, but subsequent MMIO/new DMA operations must fail.
     pub unsafe fn mark_removed(&mut self) {
-        nv_rs_pci_mark_removed(self.raw.as_ptr())
+        unsafe { nv_rs_pci_mark_removed(self.raw.as_ptr()) }
     }
     pub fn lease_pointer(&self) -> *mut c_void {
         self.raw.as_ptr()

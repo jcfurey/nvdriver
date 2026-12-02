@@ -20,7 +20,7 @@ use nv_rs_core::gpu::{
     clock_registry::Arguments,
     gv100::power::FusePolicy,
 };
-extern "C" {
+unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_module_pins() -> u32;
@@ -38,11 +38,13 @@ struct Owner {
     pci: *mut c_void,
 }
 unsafe extern "C" fn destroy(raw: *mut c_void) {
-    let owner = Box::from_raw(raw.cast::<Owner>());
-    assert_eq!(LOCKED.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture_pci_close(owner.pci), 0);
-    drop(Box::from_raw(owner.gpu));
-    DESTROYED.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        let owner = Box::from_raw(raw.cast::<Owner>());
+        assert_eq!(LOCKED.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture_pci_close(owner.pci), 0);
+        drop(Box::from_raw(owner.gpu));
+        DESTROYED.fetch_add(1, Ordering::SeqCst);
+    }
 }
 unsafe extern "C" fn retry(_: *mut c_void) {
     panic!("unexpected retry")
@@ -55,36 +57,38 @@ unsafe extern "C" fn unlock(_: *mut c_void) {
     assert_eq!(LOCKED.swap(0, Ordering::SeqCst), 1);
 }
 unsafe fn prepare() -> (*mut gpu::KernelGpu, gpu::GpuLease, *mut c_void) {
-    let pci = fixture_pci_create();
-    let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
-    let owner = Box::into_raw(Box::new(Owner { gpu: storage, pci }));
-    let info = gpu::ProbeInfo {
-        vendor: 0x10de,
-        device: 0x1db5,
-        subvendor: 0x10de,
-        subdevice: 0,
-        boot0: 0x140000a1,
-        boot1: 0,
-        boot42: 0x14000000,
-    };
-    assert_eq!(
-        gpu::nv_rs_gpu_prepare_owned(
-            pci,
-            &info,
+    unsafe {
+        let pci = fixture_pci_create();
+        let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
+        let owner = Box::into_raw(Box::new(Owner { gpu: storage, pci }));
+        let info = gpu::ProbeInfo {
+            vendor: 0x10de,
+            device: 0x1db5,
+            subvendor: 0x10de,
+            subdevice: 0,
+            boot0: 0x140000a1,
+            boot1: 0,
+            boot42: 0x14000000,
+        };
+        assert_eq!(
+            gpu::nv_rs_gpu_prepare_owned(
+                pci,
+                &info,
+                storage.cast(),
+                owner.cast(),
+                Some(destroy),
+                Some(retry),
+                Some(lock),
+                Some(unlock)
+            ),
+            0
+        );
+        (
             storage.cast(),
-            owner.cast(),
-            Some(destroy),
-            Some(retry),
-            Some(lock),
-            Some(unlock)
-        ),
-        0
-    );
-    (
-        storage.cast(),
-        gpu::GpuLease::acquire_pinned(storage.cast()).unwrap(),
-        pci,
-    )
+            gpu::GpuLease::acquire_pinned(storage.cast()).unwrap(),
+            pci,
+        )
+    }
 }
 const GPU: u64 = 0x24000000;
 const CLOCK: u64 = GPU + 0x10000;
@@ -293,90 +297,92 @@ unsafe fn adopt(
     vector: &RegistryVector,
     missing: bool,
 ) -> Result<ClockStore<Facts>, clock_store::CreationFailure<Facts>> {
-    use nv_rs_core::gpu::clock_assemble as typed;
-    let mut backing = inputs(vector);
-    for (address, role, writable, bytes) in &mut backing {
-        *role = match *address {
-            GPU => Role::GpuClockFacts,
-            CLOCK => Role::ClockManagerFacts,
-            MEMORY => Role::MemorySystemClockFacts,
-            DISPLAY => Role::DisplayClockFacts,
-            FUSE => Role::FuseClockFacts,
-            BUS => Role::BusClockFacts,
-            _ => continue,
+    unsafe {
+        use nv_rs_core::gpu::clock_assemble as typed;
+        let mut backing = inputs(vector);
+        for (address, role, writable, bytes) in &mut backing {
+            *role = match *address {
+                GPU => Role::GpuClockFacts,
+                CLOCK => Role::ClockManagerFacts,
+                MEMORY => Role::MemorySystemClockFacts,
+                DISPLAY => Role::DisplayClockFacts,
+                FUSE => Role::FuseClockFacts,
+                BUS => Role::BusClockFacts,
+                _ => continue,
+            };
+            *writable = true;
+            // No captured RM heap bytes: all required fields are encoded from the
+            // typed independently supplied Rust facts below. Padding is unavailable.
+            bytes.fill(0xa7);
+        }
+        let object = |address| ObjectOwner {
+            gpu: NonZeroU32::new(1).unwrap(),
+            identity: NonZeroU64::new(address).unwrap(),
         };
-        *writable = true;
-        // No captured RM heap bytes: all required fields are encoded from the
-        // typed independently supplied Rust facts below. Padding is unavailable.
-        bytes.fill(0xa7);
+        let facts = typed::Inputs {
+            gpu: typed::Gpu {
+                object: object(GPU),
+                memory: object(MEMORY),
+                fuse: object(FUSE),
+                bus: object(BUS),
+                display: (vector.display != 0).then(|| object(DISPLAY)),
+                notification_owner_2068: 0,
+                skip_1078_921: false,
+            },
+            clock: typed::Clock {
+                object: object(CLOCK),
+                resource_head: NonZeroU64::new(RESOURCE).unwrap(),
+                tables: [Some(object(TABLE)); 18],
+                pll_settle_time: NonZeroU32::new(64000).unwrap(),
+                protected_slots_1498: vector.protected,
+                diagnostic_field_14a0: 0x12345678,
+                mode_7e0: false,
+                field_7d3: 0,
+                flags_1070: 0,
+            },
+            memory: typed::MemorySystem {
+                object: object(MEMORY),
+                engine_mask_method: NonZeroU64::new(0x06770000).unwrap(),
+                kind_4384: vector.word,
+            },
+            fuse: typed::Fuse {
+                object: object(FUSE),
+                query_118_method: NonZeroU64::new(0x06700760).unwrap(),
+            },
+            bus: typed::Bus {
+                object: object(BUS),
+                count_664: 6,
+            },
+            display: (vector.display != 0).then(|| typed::Display {
+                object: object(DISPLAY),
+                field_190a: vector.display == 2,
+            }),
+        };
+        let regions: Vec<_> = backing
+            .iter()
+            .map(|(address, role, writable, bytes)| InitialRegion {
+                address: NonZeroU64::new(*address).unwrap(),
+                role: *role,
+                writable: *writable,
+                bytes,
+            })
+            .collect();
+        ClockStore::adopt_typed(
+            lease,
+            Facts {
+                pci,
+                seed: vector.seed,
+                mask: vector.mask,
+                registry_failure: vector.registry_failure,
+                query_failure: vector.query_failure,
+                missing,
+            },
+            &regions,
+            capacity(),
+            args(),
+            &facts,
+        )
     }
-    let object = |address| ObjectOwner {
-        gpu: NonZeroU32::new(1).unwrap(),
-        identity: NonZeroU64::new(address).unwrap(),
-    };
-    let facts = typed::Inputs {
-        gpu: typed::Gpu {
-            object: object(GPU),
-            memory: object(MEMORY),
-            fuse: object(FUSE),
-            bus: object(BUS),
-            display: (vector.display != 0).then(|| object(DISPLAY)),
-            notification_owner_2068: 0,
-            skip_1078_921: false,
-        },
-        clock: typed::Clock {
-            object: object(CLOCK),
-            resource_head: NonZeroU64::new(RESOURCE).unwrap(),
-            tables: [Some(object(TABLE)); 18],
-            pll_settle_time: NonZeroU32::new(64000).unwrap(),
-            protected_slots_1498: vector.protected,
-            diagnostic_field_14a0: 0x12345678,
-            mode_7e0: false,
-            field_7d3: 0,
-            flags_1070: 0,
-        },
-        memory: typed::MemorySystem {
-            object: object(MEMORY),
-            engine_mask_method: NonZeroU64::new(0x06770000).unwrap(),
-            kind_4384: vector.word,
-        },
-        fuse: typed::Fuse {
-            object: object(FUSE),
-            query_118_method: NonZeroU64::new(0x06700760).unwrap(),
-        },
-        bus: typed::Bus {
-            object: object(BUS),
-            count_664: 6,
-        },
-        display: (vector.display != 0).then(|| typed::Display {
-            object: object(DISPLAY),
-            field_190a: vector.display == 2,
-        }),
-    };
-    let regions: Vec<_> = backing
-        .iter()
-        .map(|(address, role, writable, bytes)| InitialRegion {
-            address: NonZeroU64::new(*address).unwrap(),
-            role: *role,
-            writable: *writable,
-            bytes,
-        })
-        .collect();
-    ClockStore::adopt_typed(
-        lease,
-        Facts {
-            pci,
-            seed: vector.seed,
-            mask: vector.mask,
-            registry_failure: vector.registry_failure,
-            query_failure: vector.query_failure,
-            missing,
-        },
-        &regions,
-        capacity(),
-        args(),
-        &facts,
-    )
 }
 #[test]
 fn kernel_clock_owned_storage_real_gpu_leases_operation_guards_resume_failures_and_cleanup() {

@@ -238,6 +238,14 @@ impl GpuTable {
         gpu.facts = Some(facts);
         Ok(())
     }
+    /// GPU ID of an attached GPU instance (`device_id` in class `0x80` alloc params).
+    pub fn gpu_id_of_instance(&self, instance: u32) -> Option<u32> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.attached.is_some_and(|a| a.gpu_instance == instance))
+            .map(|gpu| gpu.card.gpu_id)
+    }
     /// GPU instance of an attached GPU.
     pub fn instance_of(&self, gpu_id: u32) -> Option<u32> {
         self.gpus

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute exact selected fault-buffer HAL instructions; mock only MMIO/memset/logging."""
 import argparse,hashlib,json,struct,warnings
 from pathlib import Path

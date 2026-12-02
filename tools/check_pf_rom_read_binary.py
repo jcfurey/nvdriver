@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original PROM read helper in isolated RAM; only MMIO leaf intercepted."""
 from pathlib import Path
 import hashlib,json,struct,warnings

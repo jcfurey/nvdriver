@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original pure GPIO/DISP assignment instructions, no target execution/hardware."""
 from pathlib import Path
 import hashlib,json,struct,warnings

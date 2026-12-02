@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Exact580 original method identities and relocation-backed template headers."""
 from pathlib import Path
 import argparse,hashlib,json,struct

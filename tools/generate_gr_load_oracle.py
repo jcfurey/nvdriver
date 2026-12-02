@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute complete original033664; dependencies are explicit scripted services."""
 import argparse,hashlib,json,struct,warnings
 from pathlib import Path

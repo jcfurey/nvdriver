@@ -35,11 +35,12 @@ help:
 
 # Honor the active toolchain on PATH and retain the rustup fallback.
 CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
-REA_PYTHON ?= $(HOME)/.local/opt/rea-python/bin/python
+REA_PYTHON ?= $(or $(wildcard $(HOME)/.local/opt/rea-python/bin/python),python3)
+NV_RS_ANALYSIS_ROOT ?= $(HOME)/nvidia-driver/analysis-580.178.04
 # Captured ioctl payloads of the original driver for the RM API replay test.
-RMAPI_CAPTURE_DIR ?= $(HOME)/nvidia-driver/analysis-580.178.04/reports
+RMAPI_CAPTURE_DIR ?= $(NV_RS_ANALYSIS_ROOT)/reports
 RMAPI_CAPTURES ?= $(RMAPI_CAPTURE_DIR)/cuda-compute-exact-allocation-ioctl-payloads.jsonl:$(RMAPI_CAPTURE_DIR)/cuda-compute-allocation-ioctl-payloads.jsonl:$(RMAPI_CAPTURE_DIR)/cuda-compute-ioctl-payloads.jsonl
-.PHONY: test check
+.PHONY: test check check-maintainer
 # Run from repository root so rustup selects the pinned toolchain.
 test:
 	cd $(ROOT) && $(CARGO) test --workspace
@@ -72,17 +73,27 @@ check-gsp-615:
 native-hello: $(ROOT)/target/hardware-hello/native-hello $(ROOT)/target/hardware-hello/native_hello.sm70.cubin
 $(ROOT)/target/hardware-hello/native-hello: $(ROOT)/tests/hardware/native_hello.rs
 	@mkdir -p $(dir $@)
-	cd $(ROOT) && $(RUSTC) --edition 2021 -D warnings $< -o $@
+	cd $(ROOT) && $(RUSTC) --edition 2024 -D warnings $< -o $@
 $(ROOT)/target/hardware-hello/native_hello.sm70.cubin: $(ROOT)/tests/hardware/native_hello.cu
 	@mkdir -p $(dir $@)
 	nvcc --cubin -arch=sm_70 $< -o $@
 test-native-hello: native-hello
 	@test -n "$(PCI_BDF)" -a -n "$(EXPECT_PCI_DRIVER)" -a -n "$(EVIDENCE_LABEL)" || { echo "Set PCI_BDF, EXPECT_PCI_DRIVER and EVIDENCE_LABEL"; exit 2; }
 	cd $(ROOT) && python3 tools/run_native_hello.py --pci "$(PCI_BDF)" --expect-pci-driver "$(EXPECT_PCI_DRIVER)" --label "$(EVIDENCE_LABEL)"
+# Portable verification gate: works on any contributor host without proprietary analysis artifacts (#161).
+# Runs maintainer binary/header oracles automatically when NV_RS_ANALYSIS_ROOT/extracted/kernel is present.
 check:
 	cd $(ROOT) && $(CARGO) fmt --all -- --check
 	cd $(ROOT) && $(CARGO) clippy --workspace --all-targets -- -D warnings
+	cd $(ROOT) && $(CARGO) test --workspace --lib
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
+	@if [ -d "$(NV_RS_ANALYSIS_ROOT)/extracted/kernel" ]; then \
+		$(MAKE) check-maintainer; \
+	else \
+		echo "NOTE: skipping maintainer binary/header oracles (set NV_RS_ANALYSIS_ROOT to run 'make check-maintainer')"; \
+	fi
+check-maintainer:
 	cd $(ROOT) && python3 tools/generate_gpfifo_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_native_gpfifo_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_native_method_size_oracle.py --check

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute original ordinary thread registration and timeout initialization.
 
 This is an original-behavior oracle, not proof of an implemented Rust registry.

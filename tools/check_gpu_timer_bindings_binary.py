@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Evaluate the original timer setter and assert selected GV100 time-read bindings."""
 import hashlib,json,struct,warnings
 from pathlib import Path

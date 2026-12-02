@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original engine-info instructions in isolated Unicorn with initialized fixture tables."""
 import hashlib,json,struct,warnings
 from pathlib import Path

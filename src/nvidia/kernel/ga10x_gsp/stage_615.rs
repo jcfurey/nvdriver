@@ -98,7 +98,7 @@ pub(crate) fn first_open(lease: &GpuLease, instance: u32) -> Result<(), i32> {
     result.and(closed)
 }
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_ga10x_drain_master(pci: *mut core::ffi::c_void) -> i32;
 }
 

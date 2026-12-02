@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Barrier, Mutex},
 };
 use thread_state::Registry;
-extern "C" {
+unsafe extern "C" {
     fn fixture_context(pid: u64, cpu: u32, context: u32, flags: u32);
     fn fixture_fail(allocation: bool, module: bool);
     fn fixture_outstanding() -> u64;

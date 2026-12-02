@@ -177,22 +177,24 @@ impl<'a> DeadlineTimer<'a> {
         register_read_limit: NonZeroU32,
         diagnostic: &'a mut dyn FnMut(DeadlineDiagnostic),
     ) -> Result<Self, NvStatus> {
-        if state.time.runtime != RuntimeVariant::PfMonolithic {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
-        Ok(Self {
-            io: DeadlineIo {
-                io: TimeIo {
-                    registers: pci.irq_registers(),
-                    diagnostic,
-                    recovery_required: &mut state.recovery_required,
+        unsafe {
+            if state.time.runtime != RuntimeVariant::PfMonolithic {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            Ok(Self {
+                io: DeadlineIo {
+                    io: TimeIo {
+                        registers: pci.irq_registers(),
+                        diagnostic,
+                        recovery_required: &mut state.recovery_required,
+                    },
+                    fields,
+                    time: &mut state.time,
+                    register_read_limit,
                 },
-                fields,
-                time: &mut state.time,
-                register_read_limit,
-            },
-            alarm: &mut state.alarm,
-        })
+                alarm: &mut state.alarm,
+            })
+        }
     }
 
     fn check_state(&self) -> Result<(), NvStatus> {
@@ -241,7 +243,7 @@ pub(crate) unsafe fn service_interrupt<F: FnOnce()>(
     kind: interrupt::Kind,
     callback: Option<F>,
 ) -> Result<bool, NvStatus> {
-    interrupt::service_legacy(&mut pci.irq_registers(), kind, callback)
+    unsafe { interrupt::service_legacy(&mut pci.irq_registers(), kind, callback) }
 }
 
 /// Service PTIMER when the live legacy FIFO deadline callback is registered.
@@ -257,13 +259,15 @@ pub(crate) unsafe fn service_fifo_interrupt(
     fifo: &mut impl deadline::Owner,
     mode: deadline::Mode,
 ) -> Result<Option<Result<(), NvStatus>>, NvStatus> {
-    let mut expiry = None;
-    service_interrupt(
-        pci,
-        kind,
-        Some(|| expiry = Some(deadline::service(fifo, mode))),
-    )?;
-    Ok(expiry)
+    unsafe {
+        let mut expiry = None;
+        service_interrupt(
+            pci,
+            kind,
+            Some(|| expiry = Some(deadline::service(fifo, mode))),
+        )?;
+        Ok(expiry)
+    }
 }
 
 pub trait Diagnostics {
@@ -306,14 +310,16 @@ impl<D: Diagnostics> InitBackend<D> {
         runtime: RuntimeVariant,
         diagnostics: D,
     ) -> Result<Self, i32> {
-        if runtime != RuntimeVariant::PfMonolithic || gpu.identity()? != (0x14, 0) {
-            return Err(-95);
+        unsafe {
+            if runtime != RuntimeVariant::PfMonolithic || gpu.identity()? != (0x14, 0) {
+                return Err(-95);
+            }
+            Ok(Self {
+                registers: gpu.lock_register_io()?,
+                clock: LinuxClock,
+                diagnostics,
+            })
         }
-        Ok(Self {
-            registers: gpu.lock_register_io()?,
-            clock: LinuxClock,
-            diagnostics,
-        })
     }
 }
 impl<D: Diagnostics> RegisterIo for InitBackend<D> {

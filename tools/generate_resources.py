@@ -10,4 +10,4 @@ out+= ['];','pub fn lookup(class: u32) -> Option<&\'static ResourceDescriptor> {
 (root/'src/nvidia/src/resources.rs').write_text('\n'.join(out)+'\n');(root/'reports/resource-metadata-provenance.json').write_text(json.dumps({'source':str(args.input),'source_sha256':j['input_sha256'],'record_count':len(rows),'scope':j['scope']},indent=2)+'\n')
 
 import subprocess
-subprocess.run([str(Path.home()/".cargo/bin/rustfmt"),"--edition","2021",str(Path(__file__).resolve().parents[1]/"src/nvidia/src/resources.rs")],check=True)
+subprocess.run([str(Path.home()/".cargo/bin/rustfmt"),"--edition","2024",str(Path(__file__).resolve().parents[1]/"src/nvidia/src/resources.rs")],check=True)

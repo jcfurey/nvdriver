@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Compile literal original inferred C policy selectors, with relocation-backed tables."""
 from pathlib import Path
 import argparse,hashlib,json,struct,subprocess

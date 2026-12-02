@@ -5,7 +5,7 @@ use nv_rs_core::gpu::{rom::PromSelection, RuntimeVariant};
 use nv_rs_core::gpu::{
     rom_bit, rom_dcb_factory, rom_descriptors, rom_patch, rom_transform, rom_validate,
 };
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rom_buffer_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_rom_buffer_free(buffer: *mut c_void);
 }
@@ -68,34 +68,36 @@ impl PromSnapshot {
         runtime: RuntimeVariant,
         bytes: usize,
     ) -> Result<Self, i32> {
-        let (architecture, implementation) = owner.identity()?;
-        let source =
-            PromSelection::select(architecture, implementation, runtime).map_err(|_| -95)?;
-        source
-            .validate_length(bytes)
-            .map_err(|status| if status.0 == 0x57 { -61 } else { -95 })?;
-        let owner = owner.try_clone()?;
-        let buffer = NonNull::new(nv_rs_rom_buffer_alloc(bytes).cast::<u8>()).ok_or(-12)?;
-        // The unpublished snapshot owns allocation immediately: any subsequent
-        // failure drops it and retains no partial bytes outside this function.
-        let snapshot = Self {
-            owner,
-            buffer,
-            bytes,
-            capacity: bytes,
-            source,
-        };
-        {
-            let mut registers = snapshot.owner.lock_register_io()?;
-            let destination = core::slice::from_raw_parts_mut(snapshot.buffer.as_ptr(), bytes);
+        unsafe {
+            let (architecture, implementation) = owner.identity()?;
+            let source =
+                PromSelection::select(architecture, implementation, runtime).map_err(|_| -95)?;
             source
-                .capture(&mut registers, destination)
-                .map_err(|_| -5)?;
-            // Check for removal before publication, while still holding the
-            // operation mutex that removal drains before dropping PCI storage.
-            snapshot.owner.identity()?;
+                .validate_length(bytes)
+                .map_err(|status| if status.0 == 0x57 { -61 } else { -95 })?;
+            let owner = owner.try_clone()?;
+            let buffer = NonNull::new(nv_rs_rom_buffer_alloc(bytes).cast::<u8>()).ok_or(-12)?;
+            // The unpublished snapshot owns allocation immediately: any subsequent
+            // failure drops it and retains no partial bytes outside this function.
+            let snapshot = Self {
+                owner,
+                buffer,
+                bytes,
+                capacity: bytes,
+                source,
+            };
+            {
+                let mut registers = snapshot.owner.lock_register_io()?;
+                let destination = core::slice::from_raw_parts_mut(snapshot.buffer.as_ptr(), bytes);
+                source
+                    .capture(&mut registers, destination)
+                    .map_err(|_| -5)?;
+                // Check for removal before publication, while still holding the
+                // operation mutex that removal drains before dropping PCI storage.
+                snapshot.owner.identity()?;
+            }
+            Ok(snapshot)
         }
-        Ok(snapshot)
     }
     /// Historical immutable data, with availability checked at this call.
     /// Removal may begin after this check; storage remains owned by self.
@@ -187,10 +189,12 @@ impl PromSnapshot {
         bit_offset: u32,
         registers: &mut R,
     ) -> Result<nv_rs_abi::NvStatus, ImageError> {
-        self.owner.identity().map_err(ImageError::Unavailable)?;
-        let data = core::slice::from_raw_parts_mut(self.buffer.as_ptr(), self.capacity);
-        rom_transform::transform(data, &mut self.bytes, bit_offset, registers)
-            .map_err(ImageError::Transform)
+        unsafe {
+            self.owner.identity().map_err(ImageError::Unavailable)?;
+            let data = core::slice::from_raw_parts_mut(self.buffer.as_ptr(), self.capacity);
+            rom_transform::transform(data, &mut self.bytes, bit_offset, registers)
+                .map_err(ImageError::Transform)
+        }
     }
     /// Complete recovered GV100 PF DCB selection, without caller-chosen routes.
     ///

@@ -374,12 +374,18 @@ impl HbmAutoBackoff {
 }
 
 /// GV100 FBPA ECC register offsets (16 partitions at `0x0090_0000 + i * 0x4000`,
-/// matching 580.178.04 GV100 FBPA ECC counters).
+/// 2 subpartitions per partition at `+4 * s`, matching 580.178.04 `dev_fbpa.h` and
+/// physical Tesla V100 BAR0 readback):
+/// - `+0x0478 + 4*s`: `NV_PFB_FBPA_ECC_STATUS`
+/// - `+0x0480 + 4*s`: `NV_PFB_FBPA_ECC_SEC_COUNT`
+/// - `+0x0488 + 4*s`: `NV_PFB_FBPA_ECC_DED_COUNT`
 pub const FBPA_ECC_BASE: u32 = 0x0090_0000;
 pub const FBPA_ECC_STRIDE: u32 = 0x0000_4000;
-pub const FBPA_ECC_SEC_COUNT_OFF: u32 = 0x0478;
-pub const FBPA_ECC_DED_COUNT_OFF: u32 = 0x0480;
-pub const FBPA_ECC_STATUS_OFF: u32 = 0x0488;
+pub const FBPA_ECC_SUBPARTITIONS: u32 = 2;
+pub const FBPA_ECC_SUBP_STRIDE: u32 = 4;
+pub const FBPA_ECC_STATUS_OFF: u32 = 0x0478;
+pub const FBPA_ECC_SEC_COUNT_OFF: u32 = 0x0480;
+pub const FBPA_ECC_DED_COUNT_OFF: u32 = 0x0488;
 
 /// Live snapshot of GV100 BAR0 FBPA DRAM ECC counters across all 16 partitions.
 /// GV100 FBPA hardware ECC counters are 16-bit saturating (`& 0xffff`).
@@ -409,7 +415,8 @@ fn is_valid_bar0_word(v: u32) -> bool {
     v != 0xffff_ffff && (v >> 20) != 0xbad
 }
 
-/// Polls all 16 GV100 FBPA ECC registers (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488}`).
+/// Polls all 16 GV100 FBPA ECC partitions across both subpartitions
+/// (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
 /// Floorswept or `0xbadf` partitions are skipped safely.
 pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
     let mut snap = FbpaEccSnapshot {
@@ -421,29 +428,38 @@ pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
     };
     for i in 0..FBPA_COUNT {
         let base = FBPA_ECC_BASE + (i as u32) * FBPA_ECC_STRIDE;
-        let Ok(status) = io.read32(base + FBPA_ECC_STATUS_OFF) else {
-            continue;
-        };
-        if !is_valid_bar0_word(status) {
-            continue;
+        let mut part_valid = false;
+        let mut part_sbe = 0u16;
+        let mut part_dbe = 0u16;
+        for s in 0..FBPA_ECC_SUBPARTITIONS {
+            let subp = s * FBPA_ECC_SUBP_STRIDE;
+            let Ok(status) = io.read32(base + FBPA_ECC_STATUS_OFF + subp) else {
+                continue;
+            };
+            if !is_valid_bar0_word(status) {
+                continue;
+            }
+            let Ok(sec) = io.read32(base + FBPA_ECC_SEC_COUNT_OFF + subp) else {
+                continue;
+            };
+            let Ok(ded) = io.read32(base + FBPA_ECC_DED_COUNT_OFF + subp) else {
+                continue;
+            };
+            if !is_valid_bar0_word(sec) || !is_valid_bar0_word(ded) {
+                continue;
+            }
+            part_valid = true;
+            // Lower 16 bits hold the saturated subpartition error counter on GV100 FBPA.
+            part_sbe = part_sbe.saturating_add((sec & 0xffff) as u16);
+            part_dbe = part_dbe.saturating_add((ded & 0xffff) as u16);
         }
-        let Ok(sec) = io.read32(base + FBPA_ECC_SEC_COUNT_OFF) else {
-            continue;
-        };
-        let Ok(ded) = io.read32(base + FBPA_ECC_DED_COUNT_OFF) else {
-            continue;
-        };
-        if !is_valid_bar0_word(sec) || !is_valid_bar0_word(ded) {
-            continue;
+        if part_valid {
+            snap.per_fbpa_sbe[i] = part_sbe;
+            snap.per_fbpa_dbe[i] = part_dbe;
+            snap.total_sbe = snap.total_sbe.saturating_add(u64::from(part_sbe));
+            snap.total_dbe = snap.total_dbe.saturating_add(u64::from(part_dbe));
+            snap.valid_partitions += 1;
         }
-        // Lower 16 bits hold the saturated partition error counter on GV100 FBPA.
-        let sbe = (sec & 0xffff) as u16;
-        let dbe = (ded & 0xffff) as u16;
-        snap.per_fbpa_sbe[i] = sbe;
-        snap.per_fbpa_dbe[i] = dbe;
-        snap.total_sbe = snap.total_sbe.saturating_add(u64::from(sbe));
-        snap.total_dbe = snap.total_dbe.saturating_add(u64::from(dbe));
-        snap.valid_partitions += 1;
     }
     snap
 }
@@ -600,6 +616,7 @@ impl HbmSession {
     }
 
     /// Applies an explicit sysfs `v100_hbm_ndiv` update if not write-inhibited.
+    /// Writing `0` actively restores the surveyed hardware baseline NDIV.
     pub fn on_user_request(
         &mut self,
         io: &mut impl RegisterIo,
@@ -609,7 +626,14 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
-        let target = self.backoff.on_user_request(requested_ndiv)?;
+        let mut target = self.backoff.on_user_request(requested_ndiv)?;
+        if requested_ndiv == 0 {
+            if let Some(base) = self.baseline {
+                target = base.ndiv();
+                self.backoff.ceiling_ndiv = target;
+                self.backoff.active_ndiv = target;
+            }
+        }
         Some(self.step_to(io, target, delay_us))
     }
 
@@ -636,6 +660,163 @@ impl HbmSession {
             }
         }
     }
+}
+
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn parse_dec_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn parse_hex_u16(s: &[u8]) -> Option<u16> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut acc = 0u16;
+    for &b in s {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        acc = acc.checked_mul(16)?.checked_add(u16::from(d))?;
+    }
+    Some(acc)
+}
+
+fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
+    let mut i = s.len();
+    while i > 0 {
+        i -= 1;
+        if s[i] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Pure byte-slice parser for comma-separated per-PCI-BDF clock overrides such as
+/// `b"0000:81:00.0=67,82:00.0=82"` (avoids pulling prebuilt `libcore` `from_utf8`/`memchr`
+/// into `#![no_std]` kernel objects under `-Z function-return=thunk-extern`).
+pub fn parse_bdf_clock_override_bytes(
+    spec: &[u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> Option<u32> {
+    let mut matched = None;
+    let mut rest = spec;
+    while !rest.is_empty() {
+        let (entry_raw, next) = match find_byte(rest, b',') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        let entry = trim_ascii_bytes(entry_raw);
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(eq_pos) = find_byte(entry, b'=') else {
+            continue;
+        };
+        let bdf = trim_ascii_bytes(&entry[..eq_pos]);
+        let Some(val) = parse_dec_u32(trim_ascii_bytes(&entry[eq_pos + 1..])) else {
+            continue;
+        };
+        let Some(dot_pos) = rfind_byte(bdf, b'.') else {
+            continue;
+        };
+        let Some(f) = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok()) else {
+            continue;
+        };
+        if f != func {
+            continue;
+        }
+        let dev_part = &bdf[..dot_pos];
+        let Some(c1) = find_byte(dev_part, b':') else {
+            continue;
+        };
+        let after_c1 = &dev_part[c1 + 1..];
+        let (dom_ok, b_bytes, d_bytes) = match find_byte(after_c1, b':') {
+            Some(c2) => {
+                let d_tail = &after_c1[c2 + 1..];
+                if find_byte(d_tail, b':').is_some() {
+                    continue;
+                }
+                let Some(dom) = parse_hex_u16(&dev_part[..c1]) else {
+                    continue;
+                };
+                (dom == domain, &after_c1[..c2], d_tail)
+            }
+            None => (true, &dev_part[..c1], after_c1),
+        };
+        if !dom_ok {
+            continue;
+        }
+        let (Some(b), Some(d)) = (
+            parse_hex_u16(b_bytes).and_then(|v| u8::try_from(v).ok()),
+            parse_hex_u16(d_bytes).and_then(|v| u8::try_from(v).ok()),
+        ) else {
+            continue;
+        };
+        if b == bus && d == dev {
+            matched = Some(val);
+        }
+    }
+    matched
+}
+
+/// Parses a comma-separated per-PCI-BDF clock override specification such as
+/// `"0000:81:00.0=67,82:00.0=82"` (case-insensitive hex BDF, decimal NDIV value)
+/// and returns the override for `(domain, bus, dev, func)` if present.
+/// Supports both full `dddd:bb:dd.f=val` and short `bb:dd.f=val` (matches any domain).
+pub fn parse_bdf_clock_override(
+    spec: &str,
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> Option<u32> {
+    parse_bdf_clock_override_bytes(spec.as_bytes(), domain, bus, dev, func)
 }
 
 #[cfg(test)]
@@ -777,6 +958,17 @@ mod tests {
         assert!(sess.restore(&mut gpu, |_| {}));
         assert_eq!(sess.current_khz, 877_500);
 
+        // 1b. Non-65 surveyed hardware baseline is restored verbatim when user writes 0.
+        let mut custom_gpu = MockGv100::new(66);
+        let (mut custom_sess, _) = HbmSession::begin(&mut custom_gpu, 80, |_| {});
+        assert_eq!(custom_sess.current_khz, 1_080_000);
+        let st_zero = custom_sess.on_user_request(&mut custom_gpu, 0, |_| {});
+        assert!(matches!(
+            st_zero,
+            Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 66
+        ));
+        assert_eq!(custom_sess.current_khz, 891_000);
+
         // 2. Survey failure enters SurveyFailed with write-inhibit and current_khz == 0.
         let mut bad = MockGv100::new(65);
         bad.cfg[0] = 0; // unlocked PLL -> survey_gv100_hbm returns None
@@ -789,10 +981,14 @@ mod tests {
         assert!(bad_sess.on_instability(&mut bad, |_| {}).is_none());
         assert_eq!(bad.writes, writes_before);
 
-        // 3. FBPA ECC register polling skips 0xbadf partitions and sums live SBE/DBE counts.
+        // 3. FBPA ECC register polling skips 0xbadf partitions and sums both subpartitions
+        //    at exact GV100 offsets: +0x478/+0x47c status, +0x480/+0x484 SEC, +0x488/+0x48c DED.
+        assert_eq!(FBPA_ECC_STATUS_OFF, 0x0478);
+        assert_eq!(FBPA_ECC_SEC_COUNT_OFF, 0x0480);
+        assert_eq!(FBPA_ECC_DED_COUNT_OFF, 0x0488);
         struct MockEcc {
-            sbe: [u32; FBPA_COUNT],
-            dbe: [u32; FBPA_COUNT],
+            sbe: [[u32; 2]; FBPA_COUNT],
+            dbe: [[u32; 2]; FBPA_COUNT],
             floorswept_mask: u16,
         }
         impl RegisterIo for MockEcc {
@@ -805,9 +1001,11 @@ mod tests {
                             return Ok(0xbadf_5040);
                         }
                         return Ok(match reg {
-                            FBPA_ECC_STATUS_OFF => 0x0000_0001,
-                            FBPA_ECC_SEC_COUNT_OFF => self.sbe[idx],
-                            FBPA_ECC_DED_COUNT_OFF => self.dbe[idx],
+                            0x0478 | 0x047c => 0x0000_0002,
+                            0x0480 => self.sbe[idx][0],
+                            0x0484 => self.sbe[idx][1],
+                            0x0488 => self.dbe[idx][0],
+                            0x048c => self.dbe[idx][1],
                             _ => 0,
                         });
                     }
@@ -819,21 +1017,36 @@ mod tests {
             }
         }
         let mut mock_ecc = MockEcc {
-            sbe: [0; FBPA_COUNT],
-            dbe: [0; FBPA_COUNT],
+            sbe: [[0; 2]; FBPA_COUNT],
+            dbe: [[0; 2]; FBPA_COUNT],
             floorswept_mask: 1u16 << 15,
         };
-        mock_ecc.sbe[0] = 3;
-        mock_ecc.sbe[7] = 5;
-        mock_ecc.dbe[7] = 1;
-        mock_ecc.sbe[15] = 99; // floorswept -> ignored
+        mock_ecc.sbe[0][0] = 3;
+        mock_ecc.sbe[6][0] = 137;
+        mock_ecc.sbe[6][1] = 2;
+        mock_ecc.sbe[7][0] = 5;
+        mock_ecc.dbe[7][1] = 1;
+        mock_ecc.sbe[15][0] = 99; // floorswept -> ignored
         let snap = poll_gv100_fbpa_ecc(&mut mock_ecc);
         assert_eq!(snap.valid_partitions, 15);
-        assert_eq!(snap.total_sbe, 8);
+        assert_eq!(snap.total_sbe, 147);
         assert_eq!(snap.total_dbe, 1);
         assert_eq!(snap.per_fbpa_sbe[0], 3);
+        assert_eq!(snap.per_fbpa_sbe[6], 139);
         assert_eq!(snap.per_fbpa_sbe[7], 5);
         assert_eq!(snap.per_fbpa_dbe[7], 1);
         assert_eq!(snap.per_fbpa_sbe[15], 0);
+    }
+
+    #[test]
+    fn per_bdf_clock_override_parses_full_and_short_bdfs() {
+        let spec = "0000:81:00.0=67, 82:00.0=82, 0001:b3:00.0=0, bogus, 81:00.1=74";
+        assert_eq!(parse_bdf_clock_override(spec, 0, 0x81, 0, 0), Some(67));
+        assert_eq!(parse_bdf_clock_override(spec, 0, 0x82, 0, 0), Some(82));
+        assert_eq!(parse_bdf_clock_override(spec, 1, 0xb3, 0, 0), Some(0));
+        assert_eq!(parse_bdf_clock_override(spec, 0, 0xb3, 0, 0), None);
+        assert_eq!(parse_bdf_clock_override(spec, 0, 0x81, 0, 1), Some(74));
+        assert_eq!(parse_bdf_clock_override(spec, 0, 0xc1, 0, 0), None);
+        assert_eq!(parse_bdf_clock_override("", 0, 0x81, 0, 0), None);
     }
 }

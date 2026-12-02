@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Compare captured runtime code to modulefile at existing PT decode errors.
 Reads only cached code, never /proc/kcore; does not decode/capture or mutateperf.
 """

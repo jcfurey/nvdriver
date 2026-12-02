@@ -36,7 +36,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 static LOCK: Mutex<()> = Mutex::new(());
-extern "C" {
+unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(p: *mut c_void) -> i32;
     fn fixture_pci_remove(p: *mut c_void);
@@ -66,69 +66,77 @@ struct Owner {
     counts: Arc<Counts>,
 }
 unsafe extern "C" fn destroy(p: *mut c_void) {
-    let o = Box::from_raw(p.cast::<Owner>());
-    assert_eq!(fixture_pci_close(o.pci), 0);
-    fixture_operation_destroy(o.operation);
-    o.counts.destroyed.fetch_add(1, Ordering::AcqRel);
-    drop(Box::from_raw(o.gpu));
+    unsafe {
+        let o = Box::from_raw(p.cast::<Owner>());
+        assert_eq!(fixture_pci_close(o.pci), 0);
+        fixture_operation_destroy(o.operation);
+        o.counts.destroyed.fetch_add(1, Ordering::AcqRel);
+        drop(Box::from_raw(o.gpu));
+    }
 }
 unsafe extern "C" fn retry(p: *mut c_void) {
-    (&(*p.cast::<Owner>()).counts)
-        .retries
-        .fetch_add(1, Ordering::AcqRel);
+    unsafe {
+        (&(*p.cast::<Owner>()).counts)
+            .retries
+            .fetch_add(1, Ordering::AcqRel);
+    }
 }
 unsafe extern "C" fn lock(p: *mut c_void) -> i32 {
-    fixture_operation_lock((*p.cast::<Owner>()).operation)
+    unsafe { fixture_operation_lock((*p.cast::<Owner>()).operation) }
 }
 unsafe extern "C" fn unlock(p: *mut c_void) {
-    fixture_operation_unlock((*p.cast::<Owner>()).operation)
+    unsafe { fixture_operation_unlock((*p.cast::<Owner>()).operation) }
 }
 unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
-    let pci = fixture_pci_create();
-    let raw = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
-    let counts = Arc::new(Counts {
-        destroyed: AtomicU32::new(0),
-        retries: AtomicU32::new(0),
-    });
-    let owner = Box::into_raw(Box::new(Owner {
-        gpu: raw,
-        pci,
-        operation: fixture_operation_create(),
-        counts: counts.clone(),
-    }));
-    let info = gpu::ProbeInfo {
-        vendor: 0x10de,
-        device: 0x1db5,
-        subvendor: 0x10de,
-        subdevice: 0,
-        boot0: 0x140000a1,
-        boot1: 0,
-        boot42: 0x14000000,
-    };
-    assert_eq!(
-        gpu::nv_rs_gpu_prepare_owned(
+    unsafe {
+        let pci = fixture_pci_create();
+        let raw = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
+        let counts = Arc::new(Counts {
+            destroyed: AtomicU32::new(0),
+            retries: AtomicU32::new(0),
+        });
+        let owner = Box::into_raw(Box::new(Owner {
+            gpu: raw,
             pci,
-            &info,
-            raw.cast(),
-            owner.cast(),
-            Some(destroy),
-            Some(retry),
-            Some(lock),
-            Some(unlock)
-        ),
-        0
-    );
-    // Identical PCI tuples deliberately do not collapse distinct storage owners.
-    assert_eq!(
-        gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, 0x1a, 0, 0, 0),
-        0
-    );
-    (raw.cast(), pci, counts)
+            operation: fixture_operation_create(),
+            counts: counts.clone(),
+        }));
+        let info = gpu::ProbeInfo {
+            vendor: 0x10de,
+            device: 0x1db5,
+            subvendor: 0x10de,
+            subdevice: 0,
+            boot0: 0x140000a1,
+            boot1: 0,
+            boot42: 0x14000000,
+        };
+        assert_eq!(
+            gpu::nv_rs_gpu_prepare_owned(
+                pci,
+                &info,
+                raw.cast(),
+                owner.cast(),
+                Some(destroy),
+                Some(retry),
+                Some(lock),
+                Some(unlock)
+            ),
+            0
+        );
+        // Identical PCI tuples deliberately do not collapse distinct storage owners.
+        assert_eq!(
+            gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, 0x1a, 0, 0, 0),
+            0
+        );
+        (raw.cast(), pci, counts)
+    }
 }
 unsafe fn remove(raw: *mut gpu::KernelGpu, pci: *mut c_void) {
-    gpu::nv_rs_gpu_mark_removed(raw);
-    fixture_pci_remove(pci);
-    gpu::nv_rs_gpu_release_driver(raw);
+    unsafe {
+        gpu::nv_rs_gpu_mark_removed(raw);
+        fixture_pci_remove(pci);
+        gpu::nv_rs_gpu_release_driver(raw);
+    }
 }
 struct Clock(u64);
 impl Services for Clock {

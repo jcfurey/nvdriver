@@ -86,6 +86,34 @@ impl Stage {
     }
 }
 
+/// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`) or Pascal (`0x130`)
+/// class ID, or returns `None` when the class does not exist on that architecture (e.g. `0xc361`
+/// Volta doorbell / `0xc369` fault buffer on Maxwell).
+pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
+    match arch[0] {
+        // Maxwell (GM10x / GM20x)
+        0x110 | 0x120 => match class {
+            0xc36f => Some(0xb06f), // MAXWELL_CHANNEL_GPFIFO_A
+            0xc3c0 => Some(if arch[0] == 0x110 { 0xb0c0 } else { 0xb1c0 }), // MAXWELL_COMPUTE_A/B
+            0xc397 => Some(if arch[0] == 0x110 { 0xb097 } else { 0xb197 }), // MAXWELL_A/B
+            0xc3b5 => Some(0xb0b5), // MAXWELL_DMA_COPY_A
+            0xc361 | 0xc369 => None, // No Volta doorbell or replayable fault buffer on Maxwell
+            other => Some(other),
+        },
+        // Pascal (GP100 / GP102..GP108)
+        0x130 => match class {
+            0xc36f => Some(0xc06f), // PASCAL_CHANNEL_GPFIFO_A
+            0xc3c0 => Some(if arch[1] == 0 { 0xc0c0 } else { 0xc1c0 }), // PASCAL_COMPUTE_A/B
+            0xc397 => Some(if arch[1] == 0 { 0xc097 } else { 0xc197 }), // PASCAL_A/B
+            0xc3b5 => Some(if arch[1] == 0 { 0xc0b5 } else { 0xc1b5 }), // PASCAL_DMA_COPY_A/B
+            0xc369 => Some(0xb069), // MAXWELL_FAULT_BUFFER_A
+            0xc361 => None,         // No Volta doorbell on Pascal (`_nv040435rm` returns 0x56)
+            other => Some(other),
+        },
+        _ => Some(class),
+    }
+}
+
 /// The database records in order: `_nv030181rm`, then the deletions of the stage.
 pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     DESCRIPTORS.iter().copied().filter(move |(class, engine)| {
@@ -93,15 +121,31 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     })
 }
 
+/// Architecture-aware class database records (Maxwell, Pascal, Volta).
+pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
+    records(stage).filter_map(move |(class, engine)| {
+        map_class_for_arch(arch, class).map(|mapped| (mapped, engine))
+    })
+}
+
 /// `gpuGetClassList` `_nv030463rm` with a list buffer and every engine accepted: writes the
 /// classes to `list` (four bytes each) and returns their number, or status 0x3a when
 /// more than `capacity` classes exist (the first `capacity` are still written).
 pub fn class_list(stage: Stage, capacity: u32, list: &mut [u8]) -> Result<u32, NvStatus> {
+    class_list_for_arch([0x140, 0, 0], stage, capacity, list)
+}
+
+pub fn class_list_for_arch(
+    arch: [u32; 3],
+    stage: Stage,
+    capacity: u32,
+    list: &mut [u8],
+) -> Result<u32, NvStatus> {
     let mut count = 0u32;
     // The original's "previous class" starts at 0.
     let mut previous = 0u32;
     let mut overflow = false;
-    for (class, _) in records(stage) {
+    for (class, _) in records_for_arch(arch, stage) {
         if class == previous {
             continue;
         }

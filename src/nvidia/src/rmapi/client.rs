@@ -643,20 +643,29 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
             let idx = a * 8 + b;
             if id_a == id_b {
                 put(params, 72 + 4 * idx, 0x67);
-            } else if system.nvlink_link_mask(id_a, id_b) != 0 {
-                // Active GV100 NVLink 2.0 peer: READ | WRITE | NVLINK | ATOMICS (0x1b)
-                // and optimal 2-PCE NVLink P2P LCEs (LCE 4 = PCE 2+3, LCE 5 = PCE 4+5 -> 0x30).
-                put(params, 72 + 4 * idx, 0x1b);
-                put(params, 328 + 4 * idx, 0x30); // p2pOptimalReadCEs
-                put(params, 584 + 4 * idx, 0x30); // p2pOptimalWriteCEs
             } else {
-                let peer_caps = 0x47
-                    | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
-                        P2P_CAPS_ATOMICS_SUPPORTED
+                let nvl_mask = system.nvlink_link_mask(id_a, id_b);
+                if nvl_mask != 0 {
+                    // Active GV100 NVLink 2.0 peer: READ | WRITE | NVLINK | ATOMICS (0x1b).
+                    // Dual-V100 NV6 (6 links to 1 peer, #165): LCE 4 has 5 PCEs (`0x10`).
+                    // Multi-peer SXM2 mesh (2 links/peer): LCE 4 + LCE 5 (`0x30`).
+                    let ce_mask = if nvl_mask.count_ones() >= 6 {
+                        0x10
                     } else {
-                        0
+                        0x30
                     };
-                put(params, 72 + 4 * idx, peer_caps);
+                    put(params, 72 + 4 * idx, 0x1b);
+                    put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
+                    put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
+                } else {
+                    let peer_caps = 0x47
+                        | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
+                            P2P_CAPS_ATOMICS_SUPPORTED
+                        } else {
+                            0
+                        };
+                    put(params, 72 + 4 * idx, peer_caps);
+                }
             }
         }
     }

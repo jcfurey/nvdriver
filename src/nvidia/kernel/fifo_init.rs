@@ -81,7 +81,7 @@ impl DiscoveredCapacity {
     /// must close this self-pinning child before releasing its driver base ref.
     /// Caller must release the borrowed discovery operation guard first.
     pub unsafe fn into_namespace(self) -> Result<FifoNamespace, fifo_ids::CreationFailure> {
-        FifoNamespace::attach_gv100(self.gpu, self.capacity.groups as u16)
+        unsafe { FifoNamespace::attach_gv100(self.gpu, self.capacity.groups as u16) }
     }
 }
 fn validate(gpu: &GpuLease, operation: &LockedGpuRegisters) -> Result<(), Error> {
@@ -108,23 +108,25 @@ pub(crate) unsafe fn preempt_runlist(
     services: &mut dyn preempt::Services,
     poll_limit: Option<NonZeroU32>,
 ) -> Result<preempt::Wait, NvStatus> {
-    if gpu.identity() != Ok((0x14, 0)) || !gpu.matches_pci(pci.token()) {
-        return Err(NvStatus(0x40));
-    }
-    let mut registers = pci.irq_registers();
-    match request.phase() {
-        preempt::Phase::New => {
-            let issued = request.issue(&mut registers, policy, services)?;
-            if issued.status() != NvStatus::OK {
-                return Ok(preempt::Wait::Complete(issued));
-            }
+    unsafe {
+        if gpu.identity() != Ok((0x14, 0)) || !gpu.matches_pci(pci.token()) {
+            return Err(NvStatus(0x40));
         }
-        preempt::Phase::Issued => {}
-        _ => return Err(NvStatus(0x40)),
-    }
-    match poll_limit {
-        Some(limit) => request.wait(&mut registers, services, limit),
-        None => Ok(preempt::Wait::Pending),
+        let mut registers = pci.irq_registers();
+        match request.phase() {
+            preempt::Phase::New => {
+                let issued = request.issue(&mut registers, policy, services)?;
+                if issued.status() != NvStatus::OK {
+                    return Ok(preempt::Wait::Complete(issued));
+                }
+            }
+            preempt::Phase::Issued => {}
+            _ => return Err(NvStatus(0x40)),
+        }
+        match poll_limit {
+            Some(limit) => request.wait(&mut registers, services, limit),
+            None => Ok(preempt::Wait::Pending),
+        }
     }
 }
 
@@ -141,10 +143,12 @@ pub(crate) unsafe fn expire_group(
     members: &mut [timeslice::Member],
     fallback: &mut timeslice::Member,
 ) -> Result<switch::Outcome, NvStatus> {
-    if gpu.identity() != Ok((0x14, 0)) || !gpu.matches_pci(pci.token()) {
-        return Err(NvStatus(0x40));
+    unsafe {
+        if gpu.identity() != Ok((0x14, 0)) || !gpu.matches_pci(pci.token()) {
+            return Err(NvStatus(0x40));
+        }
+        switch::expire(&mut pci.irq_registers(), ops, group, members, fallback)
     }
-    switch::expire(&mut pci.irq_registers(), ops, group, members, fallback)
 }
 /// Actual selected028025 register children +660/1d0/128. This does not execute
 /// the global interrupt-tree reset helpers or establish controller readiness.

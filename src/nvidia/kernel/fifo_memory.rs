@@ -38,63 +38,66 @@ impl FifoMemory {
     /// grant initialized FIFO/GR authority or authorize physical submission.
     #[allow(clippy::result_large_err)] // retain complete OS/GPU cleanup ownership
     pub unsafe fn prepare(lease: GpuLease, pci: *mut c_void, bits: u8) -> Result<Self, Failure> {
-        let mut owner = Self {
-            pool: None,
-            unmanaged: None,
-            handles: [None; 2],
-            pins: [None, None],
-            configured: false,
-            closing: false,
-            closed: false,
-            entries: 0,
-            lease: Some(ManuallyDrop::new(lease)),
-        };
-        let result = (|| {
-            let lease = owner.lease.as_ref().ok_or(Error::State)?;
-            if !lease.matches_pci(pci) {
-                return Err(Error::Lifetime(-22));
-            }
-            lease.identity().map_err(Error::Lifetime)?;
-            let _operation = lease.lock_register_io().map_err(Error::Lifetime)?;
-            if bits == 0 || bits > 40 {
-                return Err(Error::Lifetime(-22));
-            }
-            let backend = LinuxDma::from_owned_pci(pci, u32::from(bits)).map_err(Error::Backend)?;
-            match Manager::new_retaining(
-                backend,
-                Constraints {
-                    dma_bits: bits,
-                    max_segment_bytes: 4096,
-                    segment_boundary_mask: u64::MAX,
-                },
-            ) {
-                Ok(pool) => owner.pool = Some(pool),
-                Err((error, backend)) => {
-                    owner.unmanaged = Some(backend);
-                    return Err(Error::Dma(error));
+        unsafe {
+            let mut owner = Self {
+                pool: None,
+                unmanaged: None,
+                handles: [None; 2],
+                pins: [None, None],
+                configured: false,
+                closing: false,
+                closed: false,
+                entries: 0,
+                lease: Some(ManuallyDrop::new(lease)),
+            };
+            let result = (|| {
+                let lease = owner.lease.as_ref().ok_or(Error::State)?;
+                if !lease.matches_pci(pci) {
+                    return Err(Error::Lifetime(-22));
                 }
-            }
-            let pool = owner.pool.as_mut().ok_or(Error::State)?;
-            for slot in &mut owner.handles {
-                match pool.allocate(4096, 4096) {
-                    Ok(handle) => *slot = Some(handle),
-                    Err(failure) => {
-                        *slot = failure.retained;
-                        return Err(Error::Dma(failure.error));
+                lease.identity().map_err(Error::Lifetime)?;
+                let _operation = lease.lock_register_io().map_err(Error::Lifetime)?;
+                if bits == 0 || bits > 40 {
+                    return Err(Error::Lifetime(-22));
+                }
+                let backend =
+                    LinuxDma::from_owned_pci(pci, u32::from(bits)).map_err(Error::Backend)?;
+                match Manager::new_retaining(
+                    backend,
+                    Constraints {
+                        dma_bits: bits,
+                        max_segment_bytes: 4096,
+                        segment_boundary_mask: u64::MAX,
+                    },
+                ) {
+                    Ok(pool) => owner.pool = Some(pool),
+                    Err((error, backend)) => {
+                        owner.unmanaged = Some(backend);
+                        return Err(Error::Dma(error));
                     }
                 }
+                let pool = owner.pool.as_mut().ok_or(Error::State)?;
+                for slot in &mut owner.handles {
+                    match pool.allocate(4096, 4096) {
+                        Ok(handle) => *slot = Some(handle),
+                        Err(failure) => {
+                            *slot = failure.retained;
+                            return Err(Error::Dma(failure.error));
+                        }
+                    }
+                }
+                pool.write_cpu(
+                    owner.handles[0].ok_or(Error::State)?,
+                    0,
+                    &[0; fifo::USERD_BYTES],
+                )
+                .map_err(Error::Dma)?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => Ok(owner),
+                Err(error) => Err(Failure { error, owner }),
             }
-            pool.write_cpu(
-                owner.handles[0].ok_or(Error::State)?,
-                0,
-                &[0; fifo::USERD_BYTES],
-            )
-            .map_err(Error::Dma)?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => Ok(owner),
-            Err(error) => Err(Failure { error, owner }),
         }
     }
     pub fn matches_gpu(&self, gpu: &GpuLease) -> bool {
@@ -200,58 +203,62 @@ impl FifoMemory {
     /// The channel is owned/initialized and GPU GET writes obey the GV100 USERD
     /// coherent32-bit protocol. Reading GET is not compute/engine completion.
     pub unsafe fn read_gp_get(&self) -> Result<u32, Error> {
-        self.active()?;
-        if !self.frozen() {
-            return Err(Error::State);
+        unsafe {
+            self.active()?;
+            if !self.frozen() {
+                return Err(Error::State);
+            }
+            let _operation = self
+                .lease
+                .as_ref()
+                .ok_or(Error::State)?
+                .lock_register_io()
+                .map_err(Error::Lifetime)?;
+            let pool = self.pool.as_ref().ok_or(Error::State)?;
+            let info = pool
+                .info(self.handles[0].ok_or(Error::State)?)
+                .map_err(Error::Dma)?;
+            pool.backend()
+                .read_shared_word(
+                    &info.backing,
+                    &info.mapping.ok_or(Error::State)?,
+                    fifo::USERD_GP_GET,
+                )
+                .map_err(Error::Backend)
         }
-        let _operation = self
-            .lease
-            .as_ref()
-            .ok_or(Error::State)?
-            .lock_register_io()
-            .map_err(Error::Lifetime)?;
-        let pool = self.pool.as_ref().ok_or(Error::State)?;
-        let info = pool
-            .info(self.handles[0].ok_or(Error::State)?)
-            .map_err(Error::Dma)?;
-        pool.backend()
-            .read_shared_word(
-                &info.backing,
-                &info.mapping.ok_or(Error::State)?,
-                fifo::USERD_GP_GET,
-            )
-            .map_err(Error::Backend)
     }
     /// # Safety
     /// Caller owns the producer lock, has checked ring capacity against actual
     /// GET and published all GPFIFO/pushbuffer writes. GPU never writes GP_PUT.
     /// Doorbell submission remains a separate owned hardware operation.
     pub unsafe fn write_gp_put(&self, value: u32) -> Result<(), Error> {
-        self.active()?;
-        if !self.frozen() || value >= self.entries {
-            return Err(Error::State);
+        unsafe {
+            self.active()?;
+            if !self.frozen() || value >= self.entries {
+                return Err(Error::State);
+            }
+            let _operation = self
+                .lease
+                .as_ref()
+                .ok_or(Error::State)?
+                .lock_register_io()
+                .map_err(Error::Lifetime)?;
+            let pool = self.pool.as_ref().ok_or(Error::State)?;
+            let info = pool
+                .info(self.handles[0].ok_or(Error::State)?)
+                .map_err(Error::Dma)?;
+            pool.backend()
+                .write_shared_word(
+                    &info.backing,
+                    &info.mapping.ok_or(Error::State)?,
+                    fifo::USERD_GP_PUT,
+                    value,
+                )
+                .map_err(Error::Backend)?;
+            pool.backend()
+                .flush_backing(&info.backing)
+                .map_err(Error::Backend)
         }
-        let _operation = self
-            .lease
-            .as_ref()
-            .ok_or(Error::State)?
-            .lock_register_io()
-            .map_err(Error::Lifetime)?;
-        let pool = self.pool.as_ref().ok_or(Error::State)?;
-        let info = pool
-            .info(self.handles[0].ok_or(Error::State)?)
-            .map_err(Error::Dma)?;
-        pool.backend()
-            .write_shared_word(
-                &info.backing,
-                &info.mapping.ok_or(Error::State)?,
-                fifo::USERD_GP_PUT,
-                value,
-            )
-            .map_err(Error::Backend)?;
-        pool.backend()
-            .flush_backing(&info.backing)
-            .map_err(Error::Backend)
     }
     /// # Safety
     /// The channel/runlist/instance, all engine/context fetches and IRQ/deferred

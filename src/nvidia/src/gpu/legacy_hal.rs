@@ -161,6 +161,20 @@ pub mod chip {
             }
         }
 
+        /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
+        /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
+        /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
+        pub const fn acr_firmware_bundles(self) -> Option<(u32, u32)> {
+            match self {
+                Self::Gm107 | Self::Gm108 => None,
+                Self::Gm200 | Self::Gm204 | Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
+                Self::Gp100 => Some((0x0114_3290, 0x0114_31b8)),
+                Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => {
+                    Some((0x0114_3150, 0x0114_3150))
+                }
+            }
+        }
+
         pub const fn is_maxwell_gen2(self) -> bool {
             matches!(self, Self::Gm200 | Self::Gm204 | Self::Gm206)
         }

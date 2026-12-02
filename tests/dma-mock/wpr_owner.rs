@@ -10,7 +10,7 @@ fn actual_native_registry_policy_and_same_guard_pramin_shadow_copy() {
         acr_image::{Request, VramIo},
         wpr_shadow::{self, CpuCopyIo, Region},
     };
-    extern "C" {
+    unsafe extern "C" {
         fn fixture_native_registry_options(value: *const core::ffi::c_char);
         fn fixture_native_registry_process(value: bool);
         fn fixture_vram_enable(scrub: bool);

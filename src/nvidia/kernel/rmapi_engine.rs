@@ -36,7 +36,7 @@ use nv_rs_core::uvm::replayable_faults::{
     CoalescedFault, FaultPageMapper, ReplayType, ReplayableFaultRing, ServiceSummary,
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -166,8 +166,8 @@ fn lookup_cold_irq_handle(pci: *mut c_void) -> (*mut c_void, u64) {
     for i in 0..MAX_LIVE_GPUS {
         if COLD_IRQ_PCI[i].load(Ordering::Acquire) == pci {
             let handle = COLD_IRQ_HANDLE[i].load(Ordering::Acquire);
-            let gen = COLD_IRQ_GEN[i].load(Ordering::Acquire);
-            return (handle, gen);
+            let r#gen = COLD_IRQ_GEN[i].load(Ordering::Acquire);
+            return (handle, r#gen);
         }
     }
     (core::ptr::null_mut(), 0)
@@ -199,51 +199,62 @@ impl RegisterIo for IrqTopIo {
 }
 
 unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
-    if ctx.is_null() {
-        return -22;
+    unsafe {
+        if ctx.is_null() {
+            return -22;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        eng.irq_armed = false;
+        if !eng.pci.is_null() {
+            let mut irq_io = IrqTopIo(eng.pci);
+            let _ = StormGuardedServicer::mask_all(&mut irq_io);
+        }
+        0
     }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    eng.irq_armed = false;
-    if !eng.pci.is_null() {
-        let mut irq_io = IrqTopIo(eng.pci);
-        let _ = StormGuardedServicer::mask_all(&mut irq_io);
-    }
-    0
 }
 
 unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
-    if ctx.is_null() {
-        return -22;
+    unsafe {
+        if ctx.is_null() {
+            return -22;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        if eng.pci.is_null()
+            || eng.irq_servicer.active_mask == 0
+            || eng.irq_servicer.stuck_mask != 0
+        {
+            return -5;
+        }
+        let mut irq_io = IrqTopIo(eng.pci);
+        let _ = irq_io.write32(XVE_EOI, 0);
+        let _ = irq_io.write32(PMC_INTR_EN_SET_0, eng.irq_servicer.active_mask);
+        eng.irq_armed = true;
+        0
     }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    if eng.pci.is_null() || eng.irq_servicer.active_mask == 0 || eng.irq_servicer.stuck_mask != 0 {
-        return -5;
-    }
-    let mut irq_io = IrqTopIo(eng.pci);
-    let _ = irq_io.write32(XVE_EOI, 0);
-    let _ = irq_io.write32(PMC_INTR_EN_SET_0, eng.irq_servicer.active_mask);
-    eng.irq_armed = true;
-    0
 }
 
 unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
-    if ctx.is_null() {
-        return NONE;
-    }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    if eng.irq_top_half() {
-        WAKE_THREAD
-    } else {
-        NONE
+    unsafe {
+        if ctx.is_null() {
+            return NONE;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        if eng.irq_top_half() {
+            WAKE_THREAD
+        } else {
+            NONE
+        }
     }
 }
 
 unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
-    if ctx.is_null() {
-        return;
+    unsafe {
+        if ctx.is_null() {
+            return;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        eng.irq_thread_service();
     }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    eng.irq_thread_service();
 }
 
 static LIVE_IRQ_OPS: IrqCallbacks = IrqCallbacks {
@@ -470,6 +481,8 @@ pub struct LiveEngine {
     pub bound_irq_gen: u64,
     /// Internal GV100 Copy Engine (`0xC3B5`) VRAM scrubber & golden-ctx copier channel.
     pub scrub_ce: ScrubCeState,
+    /// Packed key of the last GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` map programmed after NVLink training.
+    pub ce_pce2lce_key: u64,
     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
     pub bar1_ext_pde1: u64,
     pub bar1_ext_dir_end: u32,
@@ -540,6 +553,7 @@ impl LiveEngine {
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
             scrub_ce: ScrubCeState::empty(),
+            ce_pce2lce_key: u64::MAX,
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
@@ -610,8 +624,9 @@ impl LiveEngine {
         let mut cpu: *mut c_void = core::ptr::null_mut();
         let mut dev: *mut c_void = core::ptr::null_mut();
         let mut entries = 0u32;
-        if unsafe { nv_rs_uvm_alloc_fault_ring(self.gpu_id, &mut phys, &mut cpu, &mut dev, &mut entries) }
-            != 0
+        if unsafe {
+            nv_rs_uvm_alloc_fault_ring(self.gpu_id, &mut phys, &mut cpu, &mut dev, &mut entries)
+        } != 0
         {
             return;
         }
@@ -633,10 +648,9 @@ impl LiveEngine {
     pub fn disable_replayable_fault_buffer(&mut self) {
         unsafe { nv_rs_uvm_fault_poll_stop() };
         if self.arch_mode.is_pascal() && !self.pci.is_null() {
-            if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
-                mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
-                false,
-            ) {
+            if let Ok(op) =
+                mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, false)
+            {
                 self.exec_legacy_mmio(op);
             }
             self.fault_ring.enabled = false;
@@ -705,8 +719,11 @@ impl LiveEngine {
             && self.irq_handle.is_null()
             && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
         {
-            let (raw, gen) = lookup_cold_irq_handle(self.pci);
-            if !raw.is_null() && gen != 0 && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0 {
+            let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
+            if !raw.is_null()
+                && r#gen != 0
+                && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0
+            {
                 self.irq_handle = raw;
             }
             return;
@@ -720,16 +737,26 @@ impl LiveEngine {
         let _ = servicer.thread_service(self);
         self.irq_servicer = servicer;
         if self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0 {
-            let (raw, gen) = lookup_cold_irq_handle(self.pci);
-            if !raw.is_null() && gen != 0 {
-                let err = if self.bound_irq_handle == raw && self.bound_irq_gen == gen {
+            let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
+            if !raw.is_null() && r#gen != 0 {
+                let err = if self.bound_irq_handle == raw && self.bound_irq_gen == r#gen {
                     0
-                } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100) && cfg!(not(nv_rs_edu_guest)) {
+                } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+                    && cfg!(not(nv_rs_edu_guest))
+                {
                     // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
                     // non-stall interrupts (ga10x_events.rs)
                     #[cfg(not(nv_rs_edu_guest))]
                     {
-                        unsafe { crate::ga10x_events::gv100_chain(raw, self.pci, self.gpu_id, &LIVE_IRQ_OPS, (self as *mut Self).cast()) }
+                        unsafe {
+                            crate::ga10x_events::gv100_chain(
+                                raw,
+                                self.pci,
+                                self.gpu_id,
+                                &LIVE_IRQ_OPS,
+                                (self as *mut Self).cast(),
+                            )
+                        }
                     }
                     #[cfg(nv_rs_edu_guest)]
                     {
@@ -740,7 +767,7 @@ impl LiveEngine {
                 };
                 if err == 0 {
                     self.bound_irq_handle = raw;
-                    self.bound_irq_gen = gen;
+                    self.bound_irq_gen = r#gen;
                     self.irq_handle = raw;
                     let arm_err = unsafe { nv_rs_irq_arm(raw) };
                     if arm_err != 0 {
@@ -1290,8 +1317,7 @@ impl LiveEngine {
         self.pramin_write32(inst + 0x224, (mb >> 32) as u32);
         self.flush_bus();
 
-        let bind_word =
-            nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).ok()?;
+        let bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).ok()?;
         let gpu_id = self.gpu_id;
         let _ = self.bind(gpu_id, hw_chid, bind_word);
         let _ = self.enable(gpu_id, hw_chid);
@@ -1515,7 +1541,12 @@ impl LiveEngine {
             bundle_phys,
             u64::from(GOLDEN_BUNDLE_CB_SIZE),
         )?;
-        self.map_v2_range_in_pde0(pde0, GOLDEN_PAGEPOOL_VA, pagepool_phys, GOLDEN_PAGEPOOL_SIZE)?;
+        self.map_v2_range_in_pde0(
+            pde0,
+            GOLDEN_PAGEPOOL_VA,
+            pagepool_phys,
+            GOLDEN_PAGEPOOL_SIZE,
+        )?;
         self.map_v2_range_in_pde0(pde0, GOLDEN_ATTRIB_CB_VA, attrib_phys, attrib_bytes)?;
 
         // Instance block (`_nv040832rm` + `_nv019334rm` / `_nv027693rm`).
@@ -1625,6 +1656,11 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = EngineArchMode::VoltaGv100;
+        let mut hw_pce_key = 0u64;
+        for i in 0..9u64 {
+            hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
+        }
+        self.ce_pce2lce_key = hw_pce_key;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
@@ -1728,7 +1764,8 @@ impl LiveEngine {
             return;
         }
         let mut aperture = 0u64;
-        if unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0 || aperture <= 0x8000_0000 {
+        if unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0 || aperture <= 0x8000_0000
+        {
             return;
         }
         // Read BAR1_BLOCK (0x1704): valid bit 31, Video aperture bits 29:28 == 0, addr >> 12 in 27:0.
@@ -1926,7 +1963,8 @@ impl LiveEngine {
         self.pramin_write32(inst_vram + 0x48, SCRUB_GPFIFO_VA as u32);
         self.pramin_write32(
             inst_vram + 0x4c,
-            (((SCRUB_GPFIFO_VA >> 32) as u32) & 0xff) | (SCRUB_GPFIFO_ENTRIES.trailing_zeros() << 16),
+            (((SCRUB_GPFIFO_VA >> 32) as u32) & 0xff)
+                | (SCRUB_GPFIFO_ENTRIES.trailing_zeros() << 16),
         );
         self.pramin_write32(inst_vram + 0x84, 0x2040_0000);
         self.pramin_write32(inst_vram + 0x94, 0x3000_0001);
@@ -1979,12 +2017,19 @@ impl LiveEngine {
                 if self.scrub_ce_submit(n, seq, 100_000, runlists) == ScrubCeOutcome::Done {
                     self.scrub_ce.seq = seq;
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0) };
+                } else {
+                    // Self-test never touched any user VRAM (only internal SCRUB_SEM_VA).
+                    // Disable CE scrubber cleanly and fall back to PRAMIN CPU scrub instead of
+                    // leaving `retire_pending = true` permanently (fixes #134 after stock unload).
+                    self.scrub_ce.active = false;
+                    self.scrub_ce.retire_pending = false;
                 }
             }
             _ => {
-                if self.stop_scrub_ce(runlists) {
-                    unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
-                }
+                let _ = self.stop_scrub_ce(runlists);
+                self.scrub_ce.active = false;
+                self.scrub_ce.retire_pending = false;
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
             }
         }
     }
@@ -2167,7 +2212,7 @@ impl LiveEngine {
             }
         }
         // Fail-closed: stop/preempt/unbind CE scrubber so timed-out work cannot zero live VRAM later.
-        crate::rmapi_node::signal_hbm_instability();
+        crate::rmapi_node::signal_hbm_instability(self.gpu_id);
         if self.stop_scrub_ce(runlists) {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
             ScrubCeOutcome::Unavailable
@@ -2361,11 +2406,7 @@ impl LiveEngine {
                 self.bundle_cb_phys,
                 u64::from(GOLDEN_BUNDLE_CB_SIZE),
             ),
-            (
-                GOLDEN_PAGEPOOL_VA,
-                self.pagepool_phys,
-                GOLDEN_PAGEPOOL_SIZE,
-            ),
+            (GOLDEN_PAGEPOOL_VA, self.pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
             (GOLDEN_ATTRIB_CB_VA, self.attrib_cb_phys, attrib_bytes),
         ]
     }
@@ -2448,6 +2489,31 @@ impl LiveEngine {
                     }
                 }
             }
+            // If a non-replayable HUB MMU fault (`0x100e60` VALID bit 31) or a stuck TSG
+            // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
+            // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
+            // WPR unlock never time out and leave BAR0 leaked across module reloads.
+            if (self.rd32(0x10_0e60) & 0x8000_0000) != 0
+                || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0
+            {
+                const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
+                    | (1 << 7)
+                    | (1 << 9)
+                    | (1 << 10)
+                    | (1 << 11)
+                    | (1 << 21)
+                    | (1 << 22)
+                    | (1 << 23)
+                    | (1 << 24);
+                let pmc = self.rd32(0x200);
+                self.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
+                let _ = self.rd32(0x200);
+                unsafe { nv_rs_os_busy_us(20) };
+                self.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
+                let _ = self.rd32(0x200);
+                unsafe { nv_rs_os_busy_us(20) };
+            }
+            self.clear_pfifo_pbdma_intrs();
             // Acknowledge any pending FIFO runlist/PGRAPH interrupts so PGRAPH can go idle.
             let rl_evt = self.rd32(0x2a00);
             if rl_evt != 0 {
@@ -2537,7 +2603,8 @@ impl LiveEngine {
         if !self.active || pdb_phys == 0 {
             return;
         }
-        let pdb_in_vram = pdb_phys >= self.vram_floor && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
+        let pdb_in_vram = pdb_phys >= self.vram_floor
+            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
         let pdb_is_sysmem = !pdb_in_vram;
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
@@ -2557,8 +2624,8 @@ impl LiveEngine {
                 return;
             }
             EngineArchMode::Pascal(_) => {
-                let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(
-                    mmu_v2_pascal::TlbInvalidateParams {
+                let ops =
+                    mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
                         pdb_phys,
                         pdb_is_sysmem,
                         all_va: true,
@@ -2567,8 +2634,7 @@ impl LiveEngine {
                         sys_membar: true,
                         ack_type: 1,
                         cache_level: 0,
-                    },
-                );
+                    });
                 for op in ops {
                     self.exec_legacy_mmio(op);
                 }
@@ -3021,7 +3087,11 @@ impl LiveEngine {
         }
         self.flush_bus();
         let _ = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
-        (self.rd32(0x40_0700), self.rd32(0x40_9b00), self.rd32(0x2640))
+        (
+            self.rd32(0x40_0700),
+            self.rd32(0x40_9b00),
+            self.rd32(0x2640),
+        )
     }
 
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
@@ -3227,7 +3297,11 @@ impl Engine for LiveEngine {
         }
     }
 
-    fn method_buffers_alloc(&mut self, _gpu: u32, _group: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
+    fn method_buffers_alloc(
+        &mut self,
+        _gpu: u32,
+        _group: u32,
+    ) -> Result<[u64; RUNQUEUES], NvStatus> {
         let b0 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         let b1 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         self.pramin_zero(b0, 0x1000);
@@ -3271,7 +3345,13 @@ impl Engine for LiveEngine {
         }
     }
 
-    fn instance_zero(&mut self, _gpu: u32, instance: Instance, offset: u32, bytes: u32) -> NvStatus {
+    fn instance_zero(
+        &mut self,
+        _gpu: u32,
+        instance: Instance,
+        offset: u32,
+        bytes: u32,
+    ) -> NvStatus {
         self.pramin_zero(instance.address + u64::from(offset), u64::from(bytes));
         status::OK
     }
@@ -3385,8 +3465,8 @@ impl Engine for LiveEngine {
         self.runlist_entries = 0;
         let rl = runlist as usize;
         if self.scrub_ce.active && runlist == SCRUB_RUNLIST {
-            if let Ok(words) = nv_rs_core::fifo::single_channel_runlist(
-                nv_rs_core::fifo::RunlistChannel {
+            if let Ok(words) =
+                nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
                     tsg: SCRUB_TSG,
                     channel: SCRUB_CHID,
                     runqueue: 0,
@@ -3396,8 +3476,8 @@ impl Engine for LiveEngine {
                     userd_aperture: Aperture::Video,
                     timeslice_scale: 3,
                     timeslice_timeout: 0x80,
-                },
-            ) {
+                })
+            {
                 let _ = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
                 let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
             }
@@ -3405,8 +3485,8 @@ impl Engine for LiveEngine {
         let n = self.uvm_rl_entries[rl].len();
         for i in 0..n {
             let (tsg, ch, inst, userd) = self.uvm_rl_entries[rl].as_slice()[i];
-            if let Ok(words) = nv_rs_core::fifo::single_channel_runlist(
-                nv_rs_core::fifo::RunlistChannel {
+            if let Ok(words) =
+                nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
                     tsg,
                     channel: ch,
                     runqueue: 0,
@@ -3416,8 +3496,8 @@ impl Engine for LiveEngine {
                     userd_aperture: Aperture::SystemCoherent,
                     timeslice_scale: 3,
                     timeslice_timeout: 0x80,
-                },
-            ) {
+                })
+            {
                 let _ = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
                 let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
             }
@@ -3434,9 +3514,11 @@ impl Engine for LiveEngine {
         let base = buf + u64::from(self.runlist_write_pos);
         if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte TSG header entry.
-            let tsg_len = ((header[0] >> 16) & 0xff) as u8;
-            let ts_timeout = ((header[0] >> 8) & 0xf) as u8;
-            let ts_scale = ((header[0] >> 12) & 0xf) as u8;
+            // `channel_image::runlist_header`: header[1] = length, header[0][19:16] = scale,
+            // header[0][31:24] = timeout.
+            let tsg_len = (header[1] & 0xff) as u8;
+            let ts_scale = ((header[0] >> 16) & 0xf) as u8;
+            let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
             let v1 = legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout);
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
@@ -3457,7 +3539,8 @@ impl Engine for LiveEngine {
         let base = buf + u64::from(self.runlist_write_pos);
         if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte CHID runlist entry.
-            let chid = entry[0] & 0x0fff;
+            // `fifo::single_channel_runlist`: CHID lives in entry[2][11:0].
+            let chid = entry[2] & 0x0fff;
             let v1 = legacy_fifo::encode_runlist_channel_v1(chid);
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
@@ -3941,7 +4024,7 @@ impl LiveEnginePool {
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
     /// NVLink 2.0 peer links across all currently active `nvlink_ready` GPUs.
     #[inline(never)]
-    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32) {
+    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32, runlists: &dyn RunlistOwner) {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             eng.nvlink_ready = true;
@@ -4315,7 +4398,41 @@ impl LiveEnginePool {
                     max_links,
                     num_peers as u32,
                 );
-                let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
+                let mut topo_key = 0u64;
+                for i in 0..9usize {
+                    topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
+                }
+                if eng.ce_pce2lce_key != topo_key {
+                    // Quiesce & unbind the internal CE3 scrubber, then reset CE0..CE8 in
+                    // NV_PMC_ENABLE (0x200) before changing PCE2LCE so newly-bonded PCEs
+                    // (notably PCE8 -> LCE3) latch the updated PCE-to-LCE mapping cleanly
+                    // instead of faulting with UNBOUND_INST_BLOCK.
+                    let had_scrub = eng.scrub_ce.active;
+                    let quiesced = !had_scrub || eng.stop_scrub_ce(runlists);
+                    if quiesced {
+                        const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
+                            | (1 << 7)
+                            | (1 << 9)
+                            | (1 << 10)
+                            | (1 << 11)
+                            | (1 << 21)
+                            | (1 << 22)
+                            | (1 << 23)
+                            | (1 << 24);
+                        let pmc = eng.rd32(0x200);
+                        eng.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
+                        let _ = eng.rd32(0x200);
+                        unsafe { nv_rs_os_busy_us(20) };
+                        eng.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
+                        let _ = eng.rd32(0x200);
+                        unsafe { nv_rs_os_busy_us(20) };
+                        let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
+                        eng.ce_pce2lce_key = topo_key;
+                        if had_scrub {
+                            eng.init_scrub_ce(runlists);
+                        }
+                    }
+                }
             }
         }
     }
@@ -4452,14 +4569,14 @@ impl LiveEnginePool {
         {
             let peer_b = self.engines[idx_a].p2p_peers[peer_a].remote_peer_id as usize;
             if peer_b < 8 && self.engines[idx_b].p2p_peers[peer_b].remote_gpu_id == gpu_a {
-                self.engines[idx_a].p2p_peers[peer_a].refcount =
-                    self.engines[idx_a].p2p_peers[peer_a]
-                        .refcount
-                        .saturating_add(1);
-                self.engines[idx_b].p2p_peers[peer_b].refcount =
-                    self.engines[idx_b].p2p_peers[peer_b]
-                        .refcount
-                        .saturating_add(1);
+                self.engines[idx_a].p2p_peers[peer_a].refcount = self.engines[idx_a].p2p_peers
+                    [peer_a]
+                    .refcount
+                    .saturating_add(1);
+                self.engines[idx_b].p2p_peers[peer_b].refcount = self.engines[idx_b].p2p_peers
+                    [peer_b]
+                    .refcount
+                    .saturating_add(1);
                 return Some((peer_a as u8, peer_b as u8));
             }
         }
@@ -4477,33 +4594,34 @@ impl LiveEnginePool {
         let use_nvlink = mask_a != 0 && mask_b != 0;
 
         if use_nvlink {
-            let apply_hshub = |eng: &mut LiveEngine, peer_id: u8, link_mask: u8| -> (u32, u32, u32) {
-                use nv_rs_core::gpu::nvlink_gv100 as nvl;
-                let mask = u32::from(link_mask & nvl::GV100_LINK_MASK);
-                let mut c0 = eng.rd32(u64::from(nvl::HSHUB_CONFIG0));
-                let mut c1 = eng.rd32(u64::from(nvl::HSHUB_CONFIG1));
-                let mut c2 = eng.rd32(u64::from(nvl::HSHUB_CONFIG2));
-                let c6 = eng.rd32(0x001f_bc18);
-                c0 &= !(1u32 << (16 + u32::from(peer_id)));
-                if peer_id < 4 {
-                    let shift = u32::from(peer_id) * 8;
-                    c1 = (c1 & !(0xffu32 << shift)) | (mask << shift);
-                } else {
-                    let shift = u32::from(peer_id - 4) * 8;
-                    c2 = (c2 & !(0xffu32 << shift)) | (mask << shift);
-                }
-                let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
-                if rc != 0 {
-                    // Fallback direct write when PMU is not booted/enforcing priv level.
-                    let _ = nvl::program_hshub_peer(eng, peer_id, link_mask);
-                }
-                let _ = nvl::set_use_nvlink_peer(eng, peer_id, true);
-                (
-                    eng.rd32(u64::from(nvl::HSHUB_CONFIG0)),
-                    eng.rd32(u64::from(nvl::HSHUB_CONFIG1)),
-                    eng.rd32(u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS)),
-                )
-            };
+            let apply_hshub =
+                |eng: &mut LiveEngine, peer_id: u8, link_mask: u8| -> (u32, u32, u32) {
+                    use nv_rs_core::gpu::nvlink_gv100 as nvl;
+                    let mask = u32::from(link_mask & nvl::GV100_LINK_MASK);
+                    let mut c0 = eng.rd32(u64::from(nvl::HSHUB_CONFIG0));
+                    let mut c1 = eng.rd32(u64::from(nvl::HSHUB_CONFIG1));
+                    let mut c2 = eng.rd32(u64::from(nvl::HSHUB_CONFIG2));
+                    let c6 = eng.rd32(0x001f_bc18);
+                    c0 &= !(1u32 << (16 + u32::from(peer_id)));
+                    if peer_id < 4 {
+                        let shift = u32::from(peer_id) * 8;
+                        c1 = (c1 & !(0xffu32 << shift)) | (mask << shift);
+                    } else {
+                        let shift = u32::from(peer_id - 4) * 8;
+                        c2 = (c2 & !(0xffu32 << shift)) | (mask << shift);
+                    }
+                    let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
+                    if rc != 0 {
+                        // Fallback direct write when PMU is not booted/enforcing priv level.
+                        let _ = nvl::program_hshub_peer(eng, peer_id, link_mask);
+                    }
+                    let _ = nvl::set_use_nvlink_peer(eng, peer_id, true);
+                    (
+                        eng.rd32(u64::from(nvl::HSHUB_CONFIG0)),
+                        eng.rd32(u64::from(nvl::HSHUB_CONFIG1)),
+                        eng.rd32(u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS)),
+                    )
+                };
             let (c0a, c1a, c2a) = apply_hshub(&mut self.engines[idx_a], peer_a, mask_a);
             let (c0b, c1b, c2b) = apply_hshub(&mut self.engines[idx_b], peer_b, mask_b);
             unsafe {

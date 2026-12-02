@@ -34,5 +34,5 @@ s+='''}
 '''
 s=s.replace('else0x57','else 0x57')
 with tempfile.TemporaryDirectory(prefix='nv-wpr-shadow-')as d:
- d=Path(d);(d/'test.rs').write_text(s);(d/'Cargo.toml').write_text('[package]\nname="nv-wpr-shadow-test"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nnv-rs-core={path='+json.dumps(str(R/'src/nvidia'))+'}\nnv-rs-abi={path='+json.dumps(str(R/'src/common/abi'))+'}\n[[test]]\nname="shadow"\npath="test.rs"\n');subprocess.run(['cargo','test','--manifest-path',str(d/'Cargo.toml')],check=True)
+ d=Path(d);(d/'test.rs').write_text(s);(d/'Cargo.toml').write_text('[package]\nname="nv-wpr-shadow-test"\nversion="0.1.0"\nedition="2024"\n[dependencies]\nnv-rs-core={path='+json.dumps(str(R/'src/nvidia'))+'}\nnv-rs-abi={path='+json.dumps(str(R/'src/common/abi'))+'}\n[[test]]\nname="shadow"\npath="test.rs"\n');subprocess.run(['cargo','test','--manifest-path',str(d/'Cargo.toml')],check=True)
 print('12 actual016753 +016932 CPU-shadow parent cases;failed-unmap ownership retention/quarantine/recovery')

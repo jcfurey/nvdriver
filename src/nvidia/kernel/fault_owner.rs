@@ -10,7 +10,7 @@ use core::{
     mem::{self, ManuallyDrop, MaybeUninit},
     ptr::{self, NonNull},
 };
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_clock_store_process_context() -> bool;
@@ -62,14 +62,16 @@ impl<R> FaultOwner<R> {
         bits: u32,
         entries: u32,
     ) -> Result<Self, (Error, Self)> {
-        let mut owner = Self {
-            gpu: Some(ManuallyDrop::new(gpu)),
-            backing: None,
-            default_size: None,
-        };
-        match owner.prepare_backing(pci, bits, entries) {
-            Ok(()) => Ok(owner),
-            Err(error) => Err((error, owner)),
+        unsafe {
+            let mut owner = Self {
+                gpu: Some(ManuallyDrop::new(gpu)),
+                backing: None,
+                default_size: None,
+            };
+            match owner.prepare_backing(pci, bits, entries) {
+                Ok(()) => Ok(owner),
+                Err(error) => Err((error, owner)),
+            }
         }
     }
     /// Discover original040937's actual default capacity under the real GPU
@@ -89,15 +91,17 @@ impl<R> FaultOwner<R> {
         bits: u32,
         policy: SizePolicy,
     ) -> Result<Self, (Error, Self)> {
-        let mut owner = Self {
-            gpu: Some(ManuallyDrop::new(gpu)),
-            backing: None,
-            default_size: None,
-        };
-        let result = owner.discover_and_prepare(pci, bits, policy);
-        match result {
-            Ok(()) => Ok(owner),
-            Err(error) => Err((error, owner)),
+        unsafe {
+            let mut owner = Self {
+                gpu: Some(ManuallyDrop::new(gpu)),
+                backing: None,
+                default_size: None,
+            };
+            let result = owner.discover_and_prepare(pci, bits, policy);
+            match result {
+                Ok(()) => Ok(owner),
+                Err(error) => Err((error, owner)),
+            }
         }
     }
     unsafe fn discover_and_prepare(
@@ -106,23 +110,25 @@ impl<R> FaultOwner<R> {
         bits: u32,
         policy: SizePolicy,
     ) -> Result<(), Error> {
-        self.validate_device(pci)?;
-        let state = DefaultSize::new(policy, nv_rs_core::gpu::RuntimeVariant::PfMonolithic)
-            .map_err(Error::Setup)?;
-        self.default_size = Some(state);
-        let gpu = self.gpu.as_ref().ok_or(Error::State)?;
-        let mut registers = gpu.lock_register_io().map_err(Error::Gpu)?;
-        let entries = self
-            .default_size
-            .as_mut()
-            .ok_or(Error::State)?
-            .issue(&mut registers)
-            .map_err(Error::Setup)?;
-        // Keep operation/removal serialization through allocation as well: no
-        // other setup may change the capacity between observation and backing.
-        let result = self.prepare_backing(pci, bits, entries);
-        drop(registers);
-        result
+        unsafe {
+            self.validate_device(pci)?;
+            let state = DefaultSize::new(policy, nv_rs_core::gpu::RuntimeVariant::PfMonolithic)
+                .map_err(Error::Setup)?;
+            self.default_size = Some(state);
+            let gpu = self.gpu.as_ref().ok_or(Error::State)?;
+            let mut registers = gpu.lock_register_io().map_err(Error::Gpu)?;
+            let entries = self
+                .default_size
+                .as_mut()
+                .ok_or(Error::State)?
+                .issue(&mut registers)
+                .map_err(Error::Setup)?;
+            // Keep operation/removal serialization through allocation as well: no
+            // other setup may change the capacity between observation and backing.
+            let result = self.prepare_backing(pci, bits, entries);
+            drop(registers);
+            result
+        }
     }
     pub fn default_size_progress(&self) -> Option<&DefaultSize> {
         self.default_size.as_ref()
@@ -143,40 +149,42 @@ impl<R> FaultOwner<R> {
         bits: u32,
         entries: u32,
     ) -> Result<(), Error> {
-        self.validate_device(pci)?;
-        if !nv_rs_clock_store_process_context() {
-            return Err(Error::Memory(-11));
+        unsafe {
+            self.validate_device(pci)?;
+            if !nv_rs_clock_store_process_context() {
+                return Err(Error::Memory(-11));
+            }
+            // The shared C allocator guarantees pointer-size alignment. A future
+            // over-aligned register owner needs a genuinely aligned allocator.
+            if mem::align_of::<Storage<R>>() > mem::align_of::<usize>() {
+                return Err(Error::Memory(-22));
+            }
+            let pointer = NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<Storage<R>>()).cast::<Storage<R>>(),
+            )
+            .ok_or(Error::Memory(-12))?;
+            let raw = pointer.as_ptr();
+            ptr::addr_of_mut!((*raw).initialized).write(false);
+            ptr::addr_of_mut!((*raw).closed).write(false);
+            ptr::addr_of_mut!((*raw).registers).write(None);
+            self.backing = Some(pointer);
+            let backend = LinuxDma::from_owned_pci(pci, bits)
+                .map_err(|e| Error::Backing(fault_ring::Error::Dma(e)))?;
+            // prepare_in_place establishes a valid ring before every fallible DMA
+            // operation. This stable storage avoids large compiler-generated owner
+            // copies and remains retained through partial failure and cleanup retry.
+            (*raw).initialized = true;
+            LinuxFaultRing::<R>::prepare_in_place(
+                ptr::addr_of_mut!((*raw).ring).cast(),
+                backend,
+                entries,
+            )
+            .map_err(Error::Backing)?;
+            // If removal began during allocation, expose no successful prepared owner.
+            // The complete backing/lease stays in the returned failure for cleanup.
+            self.available()?;
+            Ok(())
         }
-        // The shared C allocator guarantees pointer-size alignment. A future
-        // over-aligned register owner needs a genuinely aligned allocator.
-        if mem::align_of::<Storage<R>>() > mem::align_of::<usize>() {
-            return Err(Error::Memory(-22));
-        }
-        let pointer = NonNull::new(
-            nv_rs_clock_store_alloc(mem::size_of::<Storage<R>>()).cast::<Storage<R>>(),
-        )
-        .ok_or(Error::Memory(-12))?;
-        let raw = pointer.as_ptr();
-        ptr::addr_of_mut!((*raw).initialized).write(false);
-        ptr::addr_of_mut!((*raw).closed).write(false);
-        ptr::addr_of_mut!((*raw).registers).write(None);
-        self.backing = Some(pointer);
-        let backend = LinuxDma::from_owned_pci(pci, bits)
-            .map_err(|e| Error::Backing(fault_ring::Error::Dma(e)))?;
-        // prepare_in_place establishes a valid ring before every fallible DMA
-        // operation. This stable storage avoids large compiler-generated owner
-        // copies and remains retained through partial failure and cleanup retry.
-        (*raw).initialized = true;
-        LinuxFaultRing::<R>::prepare_in_place(
-            ptr::addr_of_mut!((*raw).ring).cast(),
-            backend,
-            entries,
-        )
-        .map_err(Error::Backing)?;
-        // If removal began during allocation, expose no successful prepared owner.
-        // The complete backing/lease stays in the returned failure for cleanup.
-        self.available()?;
-        Ok(())
     }
     pub(super) fn gpu_reference(&self) -> Result<GpuLease, Error> {
         self.available()?;
@@ -198,12 +206,14 @@ impl<R> FaultOwner<R> {
     /// Same selected register/access policy as GpuLease::lock_register_io.
     /// This new BAR2 owner is exclusive and the operation lock is not held yet.
     pub(super) unsafe fn bar2_registers(&self) -> Result<crate::gpu::LockedGpuRegisters, Error> {
-        self.unpublished_extent()?;
-        self.gpu
-            .as_ref()
-            .ok_or(Error::State)?
-            .lock_register_io()
-            .map_err(Error::Gpu)
+        unsafe {
+            self.unpublished_extent()?;
+            self.gpu
+                .as_ref()
+                .ok_or(Error::State)?
+                .lock_register_io()
+                .map_err(Error::Gpu)
+        }
     }
     pub(super) fn flush_bar2_cpu_writes(&mut self) -> Result<(), Error> {
         self.available()?;
@@ -231,9 +241,12 @@ impl<R> FaultOwner<R> {
         pci: *mut c_void,
         bits: u32,
     ) -> Result<LinuxDma, Error> {
-        self.validate_device(pci)?;
-        self.unpublished_extent()?;
-        LinuxDma::from_owned_pci(pci, bits).map_err(|e| Error::Backing(fault_ring::Error::Dma(e)))
+        unsafe {
+            self.validate_device(pci)?;
+            self.unpublished_extent()?;
+            LinuxDma::from_owned_pci(pci, bits)
+                .map_err(|e| Error::Backing(fault_ring::Error::Dma(e)))
+        }
     }
     pub fn dma_address(&self) -> Result<u64, Error> {
         self.available()?;
@@ -248,15 +261,17 @@ impl<R> FaultOwner<R> {
     /// wrapper's GPU lease does not replace the operation lock, register ownership
     /// or interrupt-source lifetime. Activation cannot race removal.
     pub unsafe fn activate(&mut self, registers: R) -> Result<(), (Error, R)> {
-        if let Err(error) = self.available() {
-            return Err((error, registers));
+        unsafe {
+            if let Err(error) = self.available() {
+                return Err((error, registers));
+            }
+            let Some(backing) = self.backing_mut() else {
+                return Err((Error::State, registers));
+            };
+            backing
+                .activate(registers)
+                .map_err(|(e, r)| (Error::Backing(e), r))
         }
-        let Some(backing) = self.backing_mut() else {
-            return Err((Error::State, registers));
-        };
-        backing
-            .activate(registers)
-            .map_err(|(e, r)| (Error::Backing(e), r))
     }
     /// Only for an owner whose backing has never been activated. No live GPU or
     /// IRQ quiescence is inferred. A partial failure keeps GPU/module lease held.
@@ -288,24 +303,26 @@ impl<R> FaultOwner<R> {
     /// Final lease release executes in a live module context. Failed cleanup
     /// retains backing/register owner/GPU lease and may be explicitly retried.
     pub unsafe fn close_after_quiescence(&mut self) -> Result<Option<R>, Error> {
-        if self.gpu.is_none() {
-            return Err(Error::State);
-        }
-        if let Some(mut pointer) = self.backing {
-            let storage = pointer.as_mut();
-            if storage.initialized && !storage.closed {
-                let registers = storage
-                    .ring
-                    .assume_init_mut()
-                    .close_after_quiescence()
-                    .map_err(Error::Backing)?;
-                storage.registers = registers.map(ManuallyDrop::new);
-                storage.closed = true;
+        unsafe {
+            if self.gpu.is_none() {
+                return Err(Error::State);
             }
+            if let Some(mut pointer) = self.backing {
+                let storage = pointer.as_mut();
+                if storage.initialized && !storage.closed {
+                    let registers = storage
+                        .ring
+                        .assume_init_mut()
+                        .close_after_quiescence()
+                        .map_err(Error::Backing)?;
+                    storage.registers = registers.map(ManuallyDrop::new);
+                    storage.closed = true;
+                }
+            }
+            let registers = self.release_storage()?;
+            self.release_gpu();
+            Ok(registers)
         }
-        let registers = self.release_storage()?;
-        self.release_gpu();
-        Ok(registers)
     }
     fn backing_ref(&self) -> Option<&LinuxFaultRing<R>> {
         let storage = unsafe { self.backing?.as_ref() };

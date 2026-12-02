@@ -3,7 +3,7 @@
 //! protocol plan, then copied into independent retained CPU allocations.
 use core::{ffi::c_void, ptr::NonNull};
 use nv_rs_core::gpu::lsf_image::{self, Layout, Plan};
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_clock_store_process_context() -> bool;
@@ -158,19 +158,19 @@ mod audit {
         entry.write_headers(wpr, lsb, populate)
     }
     type HeaderWriter = fn(&Entry<'_>, &mut [u8], &mut [u8], bool) -> Result<(), lsf_entry::Error>;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_LSF_ENTRY_HEADERS: HeaderWriter = headers;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_LSF_BOOT_DESCRIPTOR: fn(
         &Plan<'_>,
         u64,
         u32,
         &mut [u8],
     ) -> Result<(), lsf_entry::Error> = lsf_entry::write_boot_descriptor;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_LSF_IMAGE_PREPARE: fn(&Plan<'_>, u32) -> Result<LsfImage, Failure> =
         LsfImage::prepare;
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_LSF_IMAGE_CLOSE: fn(&mut LsfImage) -> Result<(), Error> =
         LsfImage::close;
 }

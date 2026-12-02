@@ -99,6 +99,22 @@ pub fn read_vram_bytes_for_family(
     }
 }
 
+/// Clamps detected physical VRAM size downward when an opt-in `vram_limit_mb` override is set
+/// (`#174`: allows unlocked CMP 100-100 / CMP 170HX cards with defective upper HBM banks to clamp
+/// cleanly to their verified good ceiling as a single source of truth; never exceeds `detected_bytes`).
+#[inline]
+pub const fn clamp_vram_bytes(detected_bytes: u64, limit_mb: u32) -> u64 {
+    if limit_mb == 0 {
+        return detected_bytes;
+    }
+    let limit_bytes = (limit_mb as u64) << 20;
+    if limit_bytes < detected_bytes {
+        limit_bytes
+    } else {
+        detected_bytes
+    }
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
@@ -457,5 +473,19 @@ mod tests {
         assert_eq!(probe.discover(&mut io), Err(Error::VprScrubRequired));
         assert!(!probe.recovery_required());
         assert_eq!((io.wpr, io.vpr), (5, 7));
+    }
+
+    #[test]
+    fn clamp_vram_bytes_preserves_unlocked_cmp_and_clamps_downward_only() {
+        let g12 = 12u64 << 30;
+        let g64 = 64u64 << 30;
+        let g80 = 80u64 << 30;
+        // 0 = unclamped (preserves full 12 GiB CMP 100-100 / 64 GiB CMP 170HX).
+        assert_eq!(clamp_vram_bytes(g12, 0), g12);
+        assert_eq!(clamp_vram_bytes(g64, 0), g64);
+        // Clamps 80 GiB CMP 170HX safely down to 40 GiB (40960 MiB).
+        assert_eq!(clamp_vram_bytes(g80, 40960), 40u64 << 30);
+        // Never exceeds physical detected VRAM.
+        assert_eq!(clamp_vram_bytes(g12, 65536), g12);
     }
 }

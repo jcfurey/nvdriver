@@ -5,7 +5,7 @@ use nv_rs_core::{
     mmu::fault_ring::{Backing, Phase, Ring},
 };
 use std::{cell::RefCell, rc::Rc};
-extern "C" {
+unsafe extern "C" {
     fn fixture_fault_produce(index: u32, packet: *const u32) -> i32;
     fn fixture_fault_word(index: u32, word: u32, value: *mut u32) -> i32;
     fn fixture_dma_acquires() -> u32;

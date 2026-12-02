@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Extract exact580 immutable engine descriptor/type/name facts from original ELF."""
 import hashlib,json,struct
 from pathlib import Path

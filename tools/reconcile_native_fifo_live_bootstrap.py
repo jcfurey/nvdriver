@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Read-only reconciliation of original FIFO lifecycle and observed ACR bootstrap."""
 from pathlib import Path
 import hashlib,json,re,struct

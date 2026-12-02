@@ -50,7 +50,7 @@ use nv_rs_core::{
     },
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -723,10 +723,7 @@ pub(crate) fn run_runtime_hold(
             )
             .ok()
             .and_then(Result::ok);
-        io.note(
-            NOTE_MAP,
-            mapped.map_or(u32::MAX, |va| (va >> 12) as u32),
-        );
+        io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
         unsafe {
             crate::rmapi_node::activate_runtime(
                 pci,

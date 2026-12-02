@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Extract original RM GV100 child order/presence; never execute target code."""
 from pathlib import Path
 import re,json,struct,hashlib,argparse

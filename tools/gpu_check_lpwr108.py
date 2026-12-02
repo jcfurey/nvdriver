@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Independently validate original selected GV100 Lpwr child+108 binding."""
 from pathlib import Path
 import argparse,hashlib,json,struct,subprocess

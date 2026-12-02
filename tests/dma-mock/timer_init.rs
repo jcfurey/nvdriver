@@ -17,7 +17,7 @@ use nv_rs_core::gpu::{
     timer::init::{self, Diagnostic, InitState, Selection},
     RuntimeVariant,
 };
-extern "C" {
+unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_module_pins() -> u32;
@@ -34,52 +34,60 @@ struct Owner {
     pci: *mut c_void,
 }
 unsafe extern "C" fn destroy(raw: *mut c_void) {
-    let owner = Box::from_raw(raw.cast::<Owner>());
-    assert_eq!(LOCKED.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture_pci_close(owner.pci), 0);
-    drop(Box::from_raw(owner.gpu));
-    DESTROYED.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        let owner = Box::from_raw(raw.cast::<Owner>());
+        assert_eq!(LOCKED.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture_pci_close(owner.pci), 0);
+        drop(Box::from_raw(owner.gpu));
+        DESTROYED.fetch_add(1, Ordering::SeqCst);
+    }
 }
 unsafe extern "C" fn retry(_: *mut c_void) {
-    panic!("unexpected retry")
+    unsafe { panic!("unexpected retry") }
 }
 unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
-    assert_eq!(LOCKED.swap(1, Ordering::SeqCst), 0);
-    0
+    unsafe {
+        assert_eq!(LOCKED.swap(1, Ordering::SeqCst), 0);
+        0
+    }
 }
 unsafe extern "C" fn unlock(_: *mut c_void) {
-    assert_eq!(LOCKED.swap(0, Ordering::SeqCst), 1);
+    unsafe {
+        assert_eq!(LOCKED.swap(0, Ordering::SeqCst), 1);
+    }
 }
 unsafe fn prepare() -> (*mut gpu::KernelGpu, gpu::GpuLease) {
-    let pci = fixture_pci_create();
-    let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
-    let owner = Box::into_raw(Box::new(Owner { gpu: storage, pci }));
-    let info = gpu::ProbeInfo {
-        vendor: 0x10de,
-        device: 0x1db5,
-        subvendor: 0x10de,
-        subdevice: 0,
-        boot0: 0x140000a1,
-        boot1: 0,
-        boot42: 0x14000000,
-    };
-    assert_eq!(
-        gpu::nv_rs_gpu_prepare_owned(
-            pci,
-            &info,
+    unsafe {
+        let pci = fixture_pci_create();
+        let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
+        let owner = Box::into_raw(Box::new(Owner { gpu: storage, pci }));
+        let info = gpu::ProbeInfo {
+            vendor: 0x10de,
+            device: 0x1db5,
+            subvendor: 0x10de,
+            subdevice: 0,
+            boot0: 0x140000a1,
+            boot1: 0,
+            boot42: 0x14000000,
+        };
+        assert_eq!(
+            gpu::nv_rs_gpu_prepare_owned(
+                pci,
+                &info,
+                storage.cast(),
+                owner.cast(),
+                Some(destroy),
+                Some(retry),
+                Some(lock),
+                Some(unlock)
+            ),
+            0
+        );
+        (
             storage.cast(),
-            owner.cast(),
-            Some(destroy),
-            Some(retry),
-            Some(lock),
-            Some(unlock)
-        ),
-        0
-    );
-    (
-        storage.cast(),
-        gpu::GpuLease::acquire_pinned(storage.cast()).unwrap(),
-    )
+            gpu::GpuLease::acquire_pinned(storage.cast()).unwrap(),
+        )
+    }
 }
 struct Diagnostics {
     acquired: bool,
@@ -174,7 +182,9 @@ fn actual_gpu_owner_lock_time_programming_partial_failure_and_removed_gate() {
                 assert_eq!(fixture_timer_offset(1), 0x9140);
                 fixture_timer_reset(1, 0x80);
                 let mut failed = State::from_owner(0xa5);
-                assert!(io.enable_callback_interrupt(&mut failed, Kind::Alarm).is_err());
+                assert!(io
+                    .enable_callback_interrupt(&mut failed, Kind::Alarm)
+                    .is_err());
                 assert_eq!(failed.alarm_enabled_byte(), 0xa5);
             }
             gpu::nv_rs_gpu_mark_removed(raw);

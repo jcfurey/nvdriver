@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original PTIMER delay control flow in Unicorn; GPU lookup/time/diagnostics mocked."""
 import argparse,hashlib,json,struct,warnings
 from pathlib import Path

@@ -5,7 +5,7 @@ use nv_rs_core::gpu::firmware_signature;
 use nv_rs_core::gpu::firmware_unpack::{
     self, Decoded, Failure, Header, Kind, Limits, Role, Workspace,
 };
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_process_context() -> bool;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(buffer: *mut c_void) -> i32;

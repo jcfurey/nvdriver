@@ -7,7 +7,7 @@ use core::{
     ptr::{self, NonNull},
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_nano_payload_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_nano_payload_free(payload: *mut c_void);
     fn nv_rs_nano_create(
@@ -51,10 +51,12 @@ pub struct NanoTimer<C: Callback> {
     payload: Option<NonNull<Payload<C>>>,
 }
 unsafe extern "C" fn fire<C: Callback>(raw: *mut c_void) {
-    // Only the Sync callback field is borrowed across CPUs. The task-local
-    // GpuLease field is never accessed by this interrupt trampoline.
-    let callback = ptr::addr_of!((*raw.cast::<Payload<C>>()).callback);
-    (&*callback).fire();
+    unsafe {
+        // Only the Sync callback field is borrowed across CPUs. The task-local
+        // GpuLease field is never accessed by this interrupt trampoline.
+        let callback = ptr::addr_of!((*raw.cast::<Payload<C>>()).callback);
+        (&*callback).fire();
+    }
 }
 impl<C: Callback> NanoTimer<C> {
     /// # Safety
@@ -65,7 +67,7 @@ impl<C: Callback> NanoTimer<C> {
     /// active module context; on invalid-context Drop, the complete owner leaks.
     #[allow(clippy::result_large_err)] // returning ownership needs no allocation
     pub unsafe fn create(gpu: GpuLease, callback: C) -> Result<Self, CreateFailure<C>> {
-        Self::create_with(gpu, callback, nv_rs_nano_create)
+        unsafe { Self::create_with(gpu, callback, nv_rs_nano_create) }
     }
     /// Closed580 uses timer_list: ns/1000 truncated to u32, then jiffies.
     /// # Safety
@@ -73,7 +75,7 @@ impl<C: Callback> NanoTimer<C> {
     /// profile, not GPU architecture or a guessed timer resolution, chooses this.
     #[allow(clippy::result_large_err)]
     pub unsafe fn create_jiffy(gpu: GpuLease, callback: C) -> Result<Self, CreateFailure<C>> {
-        Self::create_with(gpu, callback, nv_rs_nano_create_jiffy)
+        unsafe { Self::create_with(gpu, callback, nv_rs_nano_create_jiffy) }
     }
     #[allow(clippy::result_large_err)]
     unsafe fn create_with(
@@ -85,47 +87,49 @@ impl<C: Callback> NanoTimer<C> {
             *mut *mut c_void,
         ) -> i32,
     ) -> Result<Self, CreateFailure<C>> {
-        if let Err(error) = gpu.identity() {
-            return Err(CreateFailure {
-                error,
-                callback,
-                gpu,
-            });
+        unsafe {
+            if let Err(error) = gpu.identity() {
+                return Err(CreateFailure {
+                    error,
+                    callback,
+                    gpu,
+                });
+            }
+            let raw = nv_rs_nano_payload_alloc(mem::size_of::<Payload<C>>());
+            let Some(payload) = NonNull::new(raw.cast::<Payload<C>>()) else {
+                return Err(CreateFailure {
+                    error: -12,
+                    callback,
+                    gpu,
+                });
+            };
+            // kmalloc's minimum alignment need not cover arbitrary generic C.
+            if !(raw as usize).is_multiple_of(mem::align_of::<Payload<C>>()) {
+                nv_rs_nano_payload_free(raw);
+                return Err(CreateFailure {
+                    error: -22,
+                    callback,
+                    gpu,
+                });
+            }
+            ptr::write(payload.as_ptr(), Payload { callback, gpu });
+            let mut timer = ptr::null_mut();
+            let error = create(fire::<C>, raw, &mut timer);
+            if error != 0 || timer.is_null() {
+                let Payload { callback, gpu } = ptr::read(payload.as_ptr());
+                nv_rs_nano_payload_free(raw);
+                return Err(CreateFailure {
+                    error: if error == 0 { -5 } else { error },
+                    callback,
+                    gpu,
+                });
+            }
+            // Actual C success guarantees a non-NULL registration.
+            Ok(Self {
+                timer: NonNull::new(timer),
+                payload: Some(payload),
+            })
         }
-        let raw = nv_rs_nano_payload_alloc(mem::size_of::<Payload<C>>());
-        let Some(payload) = NonNull::new(raw.cast::<Payload<C>>()) else {
-            return Err(CreateFailure {
-                error: -12,
-                callback,
-                gpu,
-            });
-        };
-        // kmalloc's minimum alignment need not cover arbitrary generic C.
-        if !(raw as usize).is_multiple_of(mem::align_of::<Payload<C>>()) {
-            nv_rs_nano_payload_free(raw);
-            return Err(CreateFailure {
-                error: -22,
-                callback,
-                gpu,
-            });
-        }
-        ptr::write(payload.as_ptr(), Payload { callback, gpu });
-        let mut timer = ptr::null_mut();
-        let error = create(fire::<C>, raw, &mut timer);
-        if error != 0 || timer.is_null() {
-            let Payload { callback, gpu } = ptr::read(payload.as_ptr());
-            nv_rs_nano_payload_free(raw);
-            return Err(CreateFailure {
-                error: if error == 0 { -5 } else { error },
-                callback,
-                gpu,
-            });
-        }
-        // Actual C success guarantees a non-NULL registration.
-        Ok(Self {
-            timer: NonNull::new(timer),
-            payload: Some(payload),
-        })
     }
     pub fn callback(&self) -> Result<&C, i32> {
         let payload = self.payload.ok_or(-19)?;

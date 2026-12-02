@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Capture exact native timeoutSet ABI setup slices, not whole RM parents.
 No driver load, GPU MMIO or substituted timeout execution. Stop immediately at
 original CALL after emulating only its actual argument-setup instructions.

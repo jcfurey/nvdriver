@@ -29,7 +29,7 @@ use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_irq_prepare(
         pci: *mut c_void,
         allowed: u32,
@@ -151,50 +151,58 @@ impl Events {
 }
 
 unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
-    let e = &*ctx.cast::<Events>();
-    e.irqs.fetch_add(1, Ordering::Relaxed);
-    let got = e.collect();
-    if got == 0 {
-        return NONE;
+    unsafe {
+        let e = &*ctx.cast::<Events>();
+        e.irqs.fetch_add(1, Ordering::Relaxed);
+        let got = e.collect();
+        if got == 0 {
+            return NONE;
+        }
+        e.pending.fetch_or(got, Ordering::AcqRel);
+        // TOP_EN_CLEAR, then TOP_EN_SET: whatever is still pending sends a new MSI
+        wr(e.pci, INTR + 0x1610, e.top);
+        wr(e.pci, INTR + 0x1608, e.top);
+        WAKE_THREAD
     }
-    e.pending.fetch_or(got, Ordering::AcqRel);
-    // TOP_EN_CLEAR, then TOP_EN_SET: whatever is still pending sends a new MSI
-    wr(e.pci, INTR + 0x1610, e.top);
-    wr(e.pci, INTR + 0x1608, e.top);
-    WAKE_THREAD
 }
 
 unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, _vector: u32) {
-    let e = &*ctx.cast::<Events>();
-    if e.on.load(Ordering::Acquire) {
-        post(
-            e.gpu.load(Ordering::Relaxed),
-            &e.pending,
-            &e.on,
-            &e.posts,
-            &e.busy,
-        );
+    unsafe {
+        let e = &*ctx.cast::<Events>();
+        if e.on.load(Ordering::Acquire) {
+            post(
+                e.gpu.load(Ordering::Relaxed),
+                &e.pending,
+                &e.on,
+                &e.posts,
+                &e.busy,
+            );
+        }
     }
 }
 
 unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
-    let e = &*ctx.cast::<Events>();
-    wr(e.pci, INTR + 0x1610, e.top); // TOP_EN_CLEAR
-    for &leaf in e.leaf[..e.nleaf].iter() {
-        wr(e.pci, INTR + 0x1400 + 4 * leaf, e.leaf_bits(leaf)); // LEAF_EN_CLEAR
+    unsafe {
+        let e = &*ctx.cast::<Events>();
+        wr(e.pci, INTR + 0x1610, e.top); // TOP_EN_CLEAR
+        for &leaf in e.leaf[..e.nleaf].iter() {
+            wr(e.pci, INTR + 0x1400 + 4 * leaf, e.leaf_bits(leaf)); // LEAF_EN_CLEAR
+        }
+        0
     }
-    0
 }
 
 unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
-    let e = &*ctx.cast::<Events>();
-    for &leaf in e.leaf[..e.nleaf].iter() {
-        let en = e.leaf_bits(leaf);
-        wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
-        wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
+    unsafe {
+        let e = &*ctx.cast::<Events>();
+        for &leaf in e.leaf[..e.nleaf].iter() {
+            let en = e.leaf_bits(leaf);
+            wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
+            wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
+        }
+        wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
+        0
     }
-    wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
-    0
 }
 
 static GA10X_OPS: IrqCallbacks = IrqCallbacks {
@@ -534,32 +542,38 @@ impl Gv100 {
 }
 
 unsafe extern "C" fn gv100_top(ctx: *mut c_void, _vector: u32) -> u32 {
-    let e = &*ctx.cast::<Gv100>();
-    if !e.top() {
-        return NONE;
-    }
-    wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
-    if e.pending.load(Ordering::Acquire) != 0 {
-        WAKE_THREAD
-    } else {
-        HANDLED
+    unsafe {
+        let e = &*ctx.cast::<Gv100>();
+        if !e.top() {
+            return NONE;
+        }
+        wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
+        if e.pending.load(Ordering::Acquire) != 0 {
+            WAKE_THREAD
+        } else {
+            HANDLED
+        }
     }
 }
 
 unsafe extern "C" fn gv100_thread(ctx: *mut c_void, _vector: u32) {
-    let e = &*ctx.cast::<Gv100>();
-    if e.on.load(Ordering::Acquire) {
-        post(e.gpu, &e.pending, &e.on, &e.posts, &e.busy);
+    unsafe {
+        let e = &*ctx.cast::<Gv100>();
+        if e.on.load(Ordering::Acquire) {
+            post(e.gpu, &e.pending, &e.on, &e.posts, &e.busy);
+        }
     }
 }
 
 unsafe extern "C" fn gv100_mask(ctx: *mut c_void) -> i32 {
-    (*ctx.cast::<Gv100>()).mask_hw();
-    0
+    unsafe {
+        (*ctx.cast::<Gv100>()).mask_hw();
+        0
+    }
 }
 
 unsafe extern "C" fn gv100_unmask(ctx: *mut c_void) -> i32 {
-    (*ctx.cast::<Gv100>()).unmask_hw()
+    unsafe { (*ctx.cast::<Gv100>()).unmask_hw() }
 }
 
 static GV100_OPS: IrqCallbacks = IrqCallbacks {
@@ -578,67 +592,75 @@ static GV100_OPS: IrqCallbacks = IrqCallbacks {
 // bits too, and its next unmask enables them again).
 
 unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
-    let e = &*ctx.cast::<Gv100>();
-    let r = match e.inner {
-        Some(inner) => (inner.mask)(e.inner_ctx),
-        None => 0,
-    };
-    e.mask_hw();
-    r
+    unsafe {
+        let e = &*ctx.cast::<Gv100>();
+        let r = match e.inner {
+            Some(inner) => (inner.mask)(e.inner_ctx),
+            None => 0,
+        };
+        e.mask_hw();
+        r
+    }
 }
 
 unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
-    let e = &*ctx.cast::<Gv100>();
-    let r = match e.inner {
-        Some(inner) => (inner.unmask)(e.inner_ctx),
-        None => 0,
-    };
-    if r == 0 && e.mask.load(Ordering::Acquire) != 0 {
-        e.unmask_hw();
+    unsafe {
+        let e = &*ctx.cast::<Gv100>();
+        let r = match e.inner {
+            Some(inner) => (inner.unmask)(e.inner_ctx),
+            None => 0,
+        };
+        if r == 0 && e.mask.load(Ordering::Acquire) != 0 {
+            e.unmask_hw();
+        }
+        r
     }
-    r
 }
 
 unsafe extern "C" fn chain_top(ctx: *mut c_void, vector: u32) -> u32 {
-    let e = &*ctx.cast::<Gv100>();
-    let Some(inner) = e.inner else {
-        return gv100_top(ctx, vector);
-    };
-    let mut a = (inner.top)(e.inner_ctx, vector);
-    let ours = e.top();
-    if a != WAKE_THREAD && e.stall_left() != 0 {
-        a = (inner.top)(e.inner_ctx, vector);
-    }
-    let pending = e.pending.load(Ordering::Acquire) != 0;
-    if a == WAKE_THREAD {
-        e.inner_woke.store(true, Ordering::Release);
-        return WAKE_THREAD; // re-armed after the thread
-    }
-    let pci = e.pci.load(Ordering::Relaxed);
-    let left = e.stall_left();
-    if left != 0 {
-        wr(pci, 0x180, left);
-    }
-    wr(pci, MSI_REARM, 0);
-    if pending {
-        WAKE_THREAD
-    } else if a == HANDLED || ours || left != 0 {
-        HANDLED
-    } else {
-        NONE
+    unsafe {
+        let e = &*ctx.cast::<Gv100>();
+        let Some(inner) = e.inner else {
+            return gv100_top(ctx, vector);
+        };
+        let mut a = (inner.top)(e.inner_ctx, vector);
+        let ours = e.top();
+        if a != WAKE_THREAD && e.stall_left() != 0 {
+            a = (inner.top)(e.inner_ctx, vector);
+        }
+        let pending = e.pending.load(Ordering::Acquire) != 0;
+        if a == WAKE_THREAD {
+            e.inner_woke.store(true, Ordering::Release);
+            return WAKE_THREAD; // re-armed after the thread
+        }
+        let pci = e.pci.load(Ordering::Relaxed);
+        let left = e.stall_left();
+        if left != 0 {
+            wr(pci, 0x180, left);
+        }
+        wr(pci, MSI_REARM, 0);
+        if pending {
+            WAKE_THREAD
+        } else if a == HANDLED || ours || left != 0 {
+            HANDLED
+        } else {
+            NONE
+        }
     }
 }
 
 unsafe extern "C" fn chain_thread(ctx: *mut c_void, vector: u32) {
-    let e = &*ctx.cast::<Gv100>();
-    if e.inner_woke.swap(false, Ordering::AcqRel) {
-        if let Some(inner) = e.inner {
-            (inner.thread)(e.inner_ctx, vector);
+    unsafe {
+        let e = &*ctx.cast::<Gv100>();
+        if e.inner_woke.swap(false, Ordering::AcqRel) {
+            if let Some(inner) = e.inner {
+                (inner.thread)(e.inner_ctx, vector);
+            }
+            wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
         }
-        wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
-    }
-    if e.on.load(Ordering::Acquire) {
-        post(e.gpu, &e.pending, &e.on, &e.posts, &e.busy);
+        if e.on.load(Ordering::Acquire) {
+            post(e.gpu, &e.pending, &e.on, &e.posts, &e.busy);
+        }
     }
 }
 
@@ -663,7 +685,12 @@ fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
     for cell in GV100.0.iter() {
         let e = unsafe { &mut *cell.get() };
         if e.pci
-            .compare_exchange(core::ptr::null_mut(), pci, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                core::ptr::null_mut(),
+                pci,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
         {
             e.gpu = gpu;
@@ -724,50 +751,54 @@ pub(crate) unsafe fn gv100_chain(
     inner: &'static IrqCallbacks,
     inner_ctx: *mut c_void,
 ) -> i32 {
-    if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
-        return nv_rs_irq_bind(owner, inner, inner_ctx);
+    unsafe {
+        if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
+            return nv_rs_irq_bind(owner, inner, inner_ctx);
+        }
+        let Some(e) = gv100_entry(pci, gpu) else {
+            return nv_rs_irq_bind(owner, inner, inner_ctx);
+        };
+        e.owner = owner;
+        e.inner = Some(*inner);
+        e.inner_ctx = inner_ctx;
+        let rc = nv_rs_irq_bind(owner, &CHAIN_OPS, (e as *mut Gv100).cast());
+        ga10x_gsp::note(
+            pci,
+            b"gv100 events: with nvdriver's interrupt service (rc, GPU, non-stall mask)\0",
+            rc as u64,
+            u64::from(gpu),
+            u64::from(e.mask.load(Ordering::Relaxed)),
+            0,
+        );
+        rc
     }
-    let Some(e) = gv100_entry(pci, gpu) else {
-        return nv_rs_irq_bind(owner, inner, inner_ctx);
-    };
-    e.owner = owner;
-    e.inner = Some(*inner);
-    e.inner_ctx = inner_ctx;
-    let rc = nv_rs_irq_bind(owner, &CHAIN_OPS, (e as *mut Gv100).cast());
-    ga10x_gsp::note(
-        pci,
-        b"gv100 events: with nvdriver's interrupt service (rc, GPU, non-stall mask)\0",
-        rc as u64,
-        u64::from(gpu),
-        u64::from(e.mask.load(Ordering::Relaxed)),
-        0,
-    );
-    rc
 }
 
 /// `LiveEngine::arm_pgraph_irq` with `live_pci_irq` off: our callbacks alone on the GPU's cold IRQ owner, armed.
 #[inline(never)]
 pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32) -> i32 {
-    if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
-        return EINVAL;
+    unsafe {
+        if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
+            return EINVAL;
+        }
+        let Some(e) = gv100_entry(pci, gpu) else {
+            return EINVAL;
+        };
+        e.owner = owner;
+        e.inner = None;
+        e.inner_ctx = core::ptr::null_mut();
+        let mut rc = nv_rs_irq_bind(owner, &GV100_OPS, (e as *mut Gv100).cast());
+        if rc == 0 || rc == -16 {
+            rc = nv_rs_irq_arm(owner);
+        }
+        ga10x_gsp::note(
+            pci,
+            b"gv100 events: alone (rc, GPU, non-stall mask)\0",
+            rc as u64,
+            u64::from(gpu),
+            u64::from(e.mask.load(Ordering::Relaxed)),
+            0,
+        );
+        rc
     }
-    let Some(e) = gv100_entry(pci, gpu) else {
-        return EINVAL;
-    };
-    e.owner = owner;
-    e.inner = None;
-    e.inner_ctx = core::ptr::null_mut();
-    let mut rc = nv_rs_irq_bind(owner, &GV100_OPS, (e as *mut Gv100).cast());
-    if rc == 0 || rc == -16 {
-        rc = nv_rs_irq_arm(owner);
-    }
-    ga10x_gsp::note(
-        pci,
-        b"gv100 events: alone (rc, GPU, non-stall mask)\0",
-        rc as u64,
-        u64::from(gpu),
-        u64::from(e.mask.load(Ordering::Relaxed)),
-        0,
-    );
-    rc
 }

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """Standalone x86_64 Unicorn binary oracle & E2E Boot-to-KMS harness for Advanced Display.
 
 Verifies exact bit-for-bit parity against 580.178.04 `nv-kernel.o_binary` for:

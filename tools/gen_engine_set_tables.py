@@ -121,7 +121,7 @@ def render():
 def formatted(text):
     """The text as rustfmt leaves it (the workspace check formats every file)."""
     rustfmt = shutil.which("rustfmt") or os.path.expanduser("~/.cargo/bin/rustfmt")
-    return subprocess.run([rustfmt, "--edition", "2021"], input=text, text=True, check=True,
+    return subprocess.run([rustfmt, "--edition", "2024"], input=text, text=True, check=True,
                           capture_output=True, cwd=ROOT).stdout
 
 

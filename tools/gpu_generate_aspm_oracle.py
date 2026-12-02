@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Compile literal original inferred policy bodies against a synthetic recorder."""
 from pathlib import Path
 import argparse,subprocess,hashlib,json

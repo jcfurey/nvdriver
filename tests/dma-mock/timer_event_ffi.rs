@@ -33,134 +33,158 @@ struct MockTimer {
     callback: unsafe extern "C" fn(*mut c_void),
     payload: *mut c_void,
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_nano_payload_alloc(bytes: usize) -> *mut c_void {
-    if FAIL.load(Ordering::Acquire) == 1 {
-        return core::ptr::null_mut();
+    unsafe {
+        if FAIL.load(Ordering::Acquire) == 1 {
+            return core::ptr::null_mut();
+        }
+        let raw = alloc_zeroed(Layout::from_size_align(bytes + 16, 16).unwrap());
+        if raw.is_null() {
+            return raw.cast();
+        }
+        raw.cast::<usize>().write(bytes);
+        PAYLOADS.fetch_add(1, Ordering::AcqRel);
+        raw.add(16).cast()
     }
-    let raw = alloc_zeroed(Layout::from_size_align(bytes + 16, 16).unwrap());
-    if raw.is_null() {
-        return raw.cast();
-    }
-    raw.cast::<usize>().write(bytes);
-    PAYLOADS.fetch_add(1, Ordering::AcqRel);
-    raw.add(16).cast()
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_nano_payload_free(raw: *mut c_void) {
-    assert!(fixture_module_pins() > 0);
-    let base = raw.cast::<u8>().sub(16);
-    let n = base.cast::<usize>().read();
-    dealloc(base, Layout::from_size_align(n + 16, 16).unwrap());
-    PAYLOADS.fetch_sub(1, Ordering::AcqRel);
+    unsafe {
+        assert!(fixture_module_pins() > 0);
+        let base = raw.cast::<u8>().sub(16);
+        let n = base.cast::<usize>().read();
+        dealloc(base, Layout::from_size_align(n + 16, 16).unwrap());
+        PAYLOADS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_nano_create(
     callback: unsafe extern "C" fn(*mut c_void),
     payload: *mut c_void,
     out: *mut *mut c_void,
 ) -> i32 {
-    if FAIL.load(Ordering::Acquire) == 2 {
-        return -12;
+    unsafe {
+        if FAIL.load(Ordering::Acquire) == 2 {
+            return -12;
+        }
+        let timer = Box::into_raw(Box::new(MockTimer { callback, payload }));
+        out.write(timer.cast());
+        LAST.store(timer, Ordering::Release);
+        TIMERS.fetch_add(1, Ordering::AcqRel);
+        0
     }
-    let timer = Box::into_raw(Box::new(MockTimer { callback, payload }));
-    out.write(timer.cast());
-    LAST.store(timer, Ordering::Release);
-    TIMERS.fetch_add(1, Ordering::AcqRel);
-    0
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_nano_create_jiffy(
     callback: unsafe extern "C" fn(*mut c_void),
     payload: *mut c_void,
     out: *mut *mut c_void,
 ) -> i32 {
-    JIFFY.fetch_add(1, Ordering::AcqRel);
-    nv_rs_nano_create(callback, payload, out)
+    unsafe {
+        JIFFY.fetch_add(1, Ordering::AcqRel);
+        nv_rs_nano_create(callback, payload, out)
+    }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_event_work_create(
     callback: unsafe extern "C" fn(*mut c_void),
     payload: *mut c_void,
     out: *mut *mut c_void,
 ) -> i32 {
-    if FAIL.load(Ordering::Acquire) == 5 {
-        return -12;
+    unsafe {
+        if FAIL.load(Ordering::Acquire) == 5 {
+            return -12;
+        }
+        let work = Box::into_raw(Box::new(MockWork {
+            callback,
+            payload,
+            pending: 0,
+        }));
+        out.write(work.cast());
+        LAST_WORK.store(work, Ordering::Release);
+        0
     }
-    let work = Box::into_raw(Box::new(MockWork {
-        callback,
-        payload,
-        pending: 0,
-    }));
-    out.write(work.cast());
-    LAST_WORK.store(work, Ordering::Release);
-    0
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_event_work_enqueue(raw: *mut c_void) -> i32 {
-    assert!(IN_IRQ.load(Ordering::Acquire));
-    if FAIL.load(Ordering::Acquire) == 6 {
-        return -12;
+    unsafe {
+        assert!(IN_IRQ.load(Ordering::Acquire));
+        if FAIL.load(Ordering::Acquire) == 6 {
+            return -12;
+        }
+        (*raw.cast::<MockWork>()).pending += 1;
+        0
     }
-    (*raw.cast::<MockWork>()).pending += 1;
-    0
 }
 unsafe fn drain() {
-    assert!(!IN_IRQ.load(Ordering::Acquire));
-    let work = LAST_WORK.load(Ordering::Acquire);
-    assert!(!work.is_null());
-    IN_WORKER.store(true, Ordering::Release);
-    while (*work).pending != 0 {
-        assert!(PAYLOADS.load(Ordering::Acquire) > 0);
-        ((*work).callback)((*work).payload);
-        (*work).pending -= 1;
+    unsafe {
+        assert!(!IN_IRQ.load(Ordering::Acquire));
+        let work = LAST_WORK.load(Ordering::Acquire);
+        assert!(!work.is_null());
+        IN_WORKER.store(true, Ordering::Release);
+        while (*work).pending != 0 {
+            assert!(PAYLOADS.load(Ordering::Acquire) > 0);
+            ((*work).callback)((*work).payload);
+            (*work).pending -= 1;
+        }
+        IN_WORKER.store(false, Ordering::Release);
     }
-    IN_WORKER.store(false, Ordering::Release);
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_event_work_close(raw: *mut c_void) -> i32 {
-    assert!(!IN_IRQ.load(Ordering::Acquire));
-    if FAIL.load(Ordering::Acquire) == 7 {
-        return -11;
+    unsafe {
+        assert!(!IN_IRQ.load(Ordering::Acquire));
+        if FAIL.load(Ordering::Acquire) == 7 {
+            return -11;
+        }
+        drain();
+        drop(Box::from_raw(raw.cast::<MockWork>()));
+        LAST_WORK.store(core::ptr::null_mut(), Ordering::Release);
+        0
     }
-    drain();
-    drop(Box::from_raw(raw.cast::<MockWork>()));
-    LAST_WORK.store(core::ptr::null_mut(), Ordering::Release);
-    0
 }
 unsafe fn fire() {
-    let p = LAST.load(Ordering::Acquire);
-    assert!(!p.is_null());
-    IN_IRQ.store(true, Ordering::Release);
-    ((*p).callback)((*p).payload);
-    IN_IRQ.store(false, Ordering::Release);
+    unsafe {
+        let p = LAST.load(Ordering::Acquire);
+        assert!(!p.is_null());
+        IN_IRQ.store(true, Ordering::Release);
+        ((*p).callback)((*p).payload);
+        IN_IRQ.store(false, Ordering::Release);
+    }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_nano_start(_timer: *mut c_void, ns: u64) -> i32 {
-    if FAIL.load(Ordering::Acquire) == 3 {
-        return -5;
+    unsafe {
+        if FAIL.load(Ordering::Acquire) == 3 {
+            return -5;
+        }
+        STARTS.fetch_add(1, Ordering::AcqRel);
+        LAST_NS.store(ns, Ordering::Release);
+        if FIRE_ON_START.load(Ordering::Acquire) {
+            fire();
+        }
+        0
     }
-    STARTS.fetch_add(1, Ordering::AcqRel);
-    LAST_NS.store(ns, Ordering::Release);
-    if FIRE_ON_START.load(Ordering::Acquire) {
-        fire();
-    }
-    0
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_nano_cancel(_timer: *mut c_void, active: *mut u32) -> i32 {
-    active.write(0);
-    0
-}
-#[no_mangle]
-unsafe extern "C" fn nv_rs_nano_destroy(timer: *mut c_void) -> i32 {
-    if FAIL.load(Ordering::Acquire) == 4 {
-        return -11;
+    unsafe {
+        active.write(0);
+        0
     }
-    drop(Box::from_raw(timer.cast::<MockTimer>()));
-    LAST.store(core::ptr::null_mut(), Ordering::Release);
-    TIMERS.fetch_sub(1, Ordering::AcqRel);
-    0
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_nano_destroy(timer: *mut c_void) -> i32 {
+    unsafe {
+        if FAIL.load(Ordering::Acquire) == 4 {
+            return -11;
+        }
+        drop(Box::from_raw(timer.cast::<MockTimer>()));
+        LAST.store(core::ptr::null_mut(), Ordering::Release);
+        TIMERS.fetch_sub(1, Ordering::AcqRel);
+        0
+    }
 }
 struct Consumer;
 struct Guard;
@@ -225,7 +249,7 @@ impl Diagnostics for Diag {
         Ok(())
     }
 }
-extern "C" {
+unsafe extern "C" {
     fn fixture_event_process(value: bool);
 }
 fn reset() {
@@ -246,12 +270,14 @@ fn reset() {
     unsafe { fixture_event_process(true) }
 }
 unsafe fn finish(gpu: *mut kernel_gpu::KernelGpu, pci: *mut c_void) {
-    kernel_gpu::nv_rs_gpu_mark_removed(gpu);
-    fixture_pci_remove(pci);
-    kernel_gpu::nv_rs_gpu_release_driver(gpu);
-    assert_eq!(fixture_module_pins(), 0);
-    assert_eq!(PAYLOADS.load(Ordering::Acquire), 0);
-    assert_eq!(TIMERS.load(Ordering::Acquire), 0);
+    unsafe {
+        kernel_gpu::nv_rs_gpu_mark_removed(gpu);
+        fixture_pci_remove(pci);
+        kernel_gpu::nv_rs_gpu_release_driver(gpu);
+        assert_eq!(fixture_module_pins(), 0);
+        assert_eq!(PAYLOADS.load(Ordering::Acquire), 0);
+        assert_eq!(TIMERS.load(Ordering::Acquire), 0);
+    }
 }
 #[test]
 fn actual_owner_relative_policy_callback_mutations_and_parent_identity() {

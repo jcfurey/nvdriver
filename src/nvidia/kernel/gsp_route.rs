@@ -15,7 +15,7 @@ use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_ga10x_note(
         pci: *mut core::ffi::c_void,
         what: *const u8,
@@ -52,8 +52,20 @@ fn is_gsp_channel_class(class: u32) -> bool {
 fn is_gsp_gr_class(class: u32) -> bool {
     matches!(
         class,
-        0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0 | 0xcbc0 | 0xcdc0 | 0xcec0
-            | 0xc597 | 0xc697 | 0xc797 | 0xc997 | 0xcb97 | 0xcd97 | 0xce97
+        0xc5c0
+            | 0xc6c0
+            | 0xc7c0
+            | 0xc9c0
+            | 0xcbc0
+            | 0xcdc0
+            | 0xcec0
+            | 0xc597
+            | 0xc697
+            | 0xc797
+            | 0xc997
+            | 0xcb97
+            | 0xcd97
+            | 0xce97
     )
 }
 
@@ -306,6 +318,7 @@ fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
 /// kernel side's own. `Some(ioctl result)` when handled.
 #[inline(never)]
 pub(crate) fn pre(
+    node: &mut Node,
     owner: u64,
     escape: u32,
     top: &mut [u8],
@@ -493,16 +506,93 @@ pub(crate) fn pre(
         params.len() as u32,
         err(r),
     );
-    // a GSP-RM refusal: nvdriver's own answer
-    if r != Ok(0) {
-        return None;
+    // Only fall back to nvdriver's native server when GSP-RM explicitly reports NOT_SUPPORTED
+    // (or a transport error occurs); return real GSP-RM status codes (e.g. INVALID_ARGUMENT) directly.
+    match r {
+        Ok(0) => {}
+        Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
+        Ok(st) => {
+            wr(top, 28, st);
+            return Some(0);
+        }
     }
     if cmd == 0x2080_0170 || cmd == 0x2080_2a0a {
         // answers NVIDIA's kernel side shapes from GSP-RM's (the engines it exposes, CE roles)
         objs::kernel_view(g, cmd, params);
+    } else if cmd == 0x2080_1303 && params.len() >= 4 {
+        // NV2080_CTRL_CMD_FB_GET_INFO_V2: client VRAM lives in the kernel-side heap, so
+        // HEAP_SIZE (0x09), LARGEST_FREE_REGION_SIZE_KB (0x12), and HEAP_FREE (0x16)
+        // must come from `Node`'s VRAM allocator.
+        if let Err(st) = patch_fb_info_v2_heap(g, node, m.gpu, params) {
+            wr(top, 28, st);
+            return Some(0);
+        }
     }
     wr(top, 28, 0);
     Some(0)
+}
+
+/// Overrides client-VRAM heap indices (`HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12,
+/// `HEAP_FREE` 0x16) in a `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the
+/// kernel-side client heap `[heap_base, client_last]` and `Node`'s live video-memory accounting.
+#[inline(never)]
+fn patch_fb_info_v2_heap(
+    g: &Ga10xGpu,
+    node: &mut Node,
+    gpu_id: u32,
+    params: &mut [u8],
+) -> Result<(), u32> {
+    let count = (rd(params, 0) as usize).min(128);
+    if params.len() < 4 + count * 8 {
+        return Ok(());
+    }
+    let mut needs_total = false;
+    let mut needs_free = false;
+    let mut needs_largest_free = false;
+    for i in 0..count {
+        match rd(params, 4 + i * 8) {
+            0x09 => needs_total = true,
+            0x12 => needs_largest_free = true,
+            0x16 => needs_free = true,
+            _ => {}
+        }
+    }
+    if !needs_total && !needs_free && !needs_largest_free {
+        return Ok(());
+    }
+    let region = nv_rs_core::rmapi::memory::Extent {
+        base: g.mem.info.heap_base,
+        last: g.mem.client_last,
+    };
+    let total = if region.base <= region.last {
+        region.last.saturating_sub(region.base).saturating_add(1)
+    } else {
+        0
+    };
+    let total_kib = (total >> 10).min(u64::from(u32::MAX)) as u32;
+    let (free_kib, largest_free_kib) = if needs_free || needs_largest_free {
+        let (used, largest_free) = node
+            .classes
+            .memory
+            .video_heap_stats(gpu_id, region)
+            .map_err(|st| st.0)?;
+        let free = total.saturating_sub(used);
+        (
+            (free >> 10).min(u64::from(u32::MAX)) as u32,
+            (largest_free >> 10).min(u64::from(u32::MAX)) as u32,
+        )
+    } else {
+        (0, 0)
+    };
+    for i in 0..count {
+        match rd(params, 4 + i * 8) {
+            0x09 => wr(params, 8 + i * 8, total_kib),
+            0x12 => wr(params, 8 + i * 8, largest_free_kib),
+            0x16 => wr(params, 8 + i * 8, free_kib),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// After a successful native execution: device / subdevice allocations and frees mirrored into GSP-RM, and the
@@ -698,7 +788,7 @@ fn post_alloc(
             } else if class == 0x9067 {
                 objs::ctxshare_alloc(g, client, parent, object, p)
             } else if is_gsp_channel_class(class) {
-                channel(node, g, client, parent, object, p)
+                channel(node, g, client, parent, object, class, p)
             } else if is_gsp_gr_class(class) {
                 match subdevice_of(client, par.gpu) {
                     Some(sub) => objs::gr_object_alloc(g, client, sub, parent, object, class, p),
@@ -818,12 +908,14 @@ fn free_memory_users(client: u32, owner: u64, object: u32) -> Option<u32> {
 /// `AMPERE_CHANNEL_GPFIFO_A`: USERD = hUserdMemory[0] (+0x20) + userdOffset[0] (+0x40), which must be video memory
 /// with the 512-byte USERD inside it; the error notifier = hObjectError (+0), its first system-memory page.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn channel(
     node: &mut Node,
     g: &mut Ga10xGpu,
     client: u32,
     parent: u32,
     object: u32,
+    class: u32,
     p: &mut [u8],
 ) -> Result<u32, i32> {
     let userd_off = u64::from(rd(p, 0x40)) | u64::from(rd(p, 0x44)) << 32;
@@ -857,7 +949,7 @@ fn channel(
         err_pa as u32,
         (err_pa >> 32) as u32,
     );
-    objs::channel_alloc(g, client, parent, object, p, userd_pa, err_pa, err_token)
+    objs::channel_alloc(g, client, parent, object, class, p, userd_pa, err_pa, err_token)
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
@@ -946,7 +1038,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 
 /// The deferred retry of RM events (rmapi_node.c's work item, under the RM API node's lock): what the IRQ threads
 /// could not post because the node stayed busy is posted now.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_events_retry(node: *mut core::ffi::c_void) {
     crate::ga10x_events::retry(|gpu, mask| {
         unsafe { nv_rs_gpu_events(node, gpu, mask) };
@@ -958,38 +1050,40 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(node: *mut core::ffi::c_void) {
 /// posted (`engineNonStallIntrNotify` -> `nv_post_event`: dataless, the file's poll reports it). Returns the number
 /// of non-stall events registered on the GPU for any slot. Runs under the RM API node's lock (rmapi_node.c
 /// `nv_rs_rmapi_engine_events`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_events(
     node: *mut core::ffi::c_void,
     gpu: u32,
     mask: u32,
 ) -> u32 {
-    if node.is_null() {
-        return 0;
+    unsafe {
+        if node.is_null() {
+            return 0;
+        }
+        let node = &*(node as *mut Node);
+        let events = &node.classes.events;
+        let mut registered = 0u32;
+        for e in events.events.iter().flatten() {
+            if !e.nonstall {
+                continue;
+            }
+            let Some(slot) = crate::ga10x_events::slot_of_notifier(e.notify_index & 0xffff) else {
+                continue;
+            };
+            match node.classes.find(e.client, e.source) {
+                Some(entry) if entry.gpu_id == gpu => {}
+                _ => continue,
+            }
+            registered += 1;
+            if mask & (1 << slot) == 0 {
+                continue;
+            }
+            if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+                nv_rs_rmapi_file_post(os.file);
+            }
+        }
+        registered
     }
-    let node = &*(node as *mut Node);
-    let events = &node.classes.events;
-    let mut registered = 0u32;
-    for e in events.events.iter().flatten() {
-        if !e.nonstall {
-            continue;
-        }
-        let Some(slot) = crate::ga10x_events::slot_of_notifier(e.notify_index & 0xffff) else {
-            continue;
-        };
-        match node.classes.find(e.client, e.source) {
-            Some(entry) if entry.gpu_id == gpu => {}
-            _ => continue,
-        }
-        registered += 1;
-        if mask & (1 << slot) == 0 {
-            continue;
-        }
-        if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
-            nv_rs_rmapi_file_post(os.file);
-        }
-    }
-    registered
 }
 
 // ---- for nvdriver's UVM node (/dev/nvidia-rs-uvm) on a GA10x GPU ----

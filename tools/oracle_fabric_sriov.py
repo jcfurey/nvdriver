@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """Standalone Unicorn x86_64 binary oracle for Pillar 3A (NVSwitch / Fabric Manager
 & IMEX) and Pillar 3B (SR-IOV / vGPU Host Hypervisor — Unlocked).
 

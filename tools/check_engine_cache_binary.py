@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original GV100 engine-cache constructor in Unicorn with mocked OS/GPU services."""
 import hashlib,json,struct,warnings
 from pathlib import Path

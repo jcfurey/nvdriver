@@ -40,5 +40,5 @@ s+='''}
 }
 '''
 with tempfile.TemporaryDirectory(prefix='nv-falcon-parent-')as d:
- d=Path(d);(d/'test.rs').write_text(s);(d/'Cargo.toml').write_text('[package]\nname="nv-falcon-parent-test"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nnv-rs-core={path='+json.dumps(str(R/'src/nvidia'))+'}\nnv-rs-abi={path='+json.dumps(str(R/'src/common/abi'))+'}\n[[test]]\nname="parent"\npath="test.rs"\n');subprocess.run(['cargo','test','--manifest-path',str(d/'Cargo.toml')],check=True)
+ d=Path(d);(d/'test.rs').write_text(s);(d/'Cargo.toml').write_text('[package]\nname="nv-falcon-parent-test"\nversion="0.1.0"\nedition="2024"\n[dependencies]\nnv-rs-core={path='+json.dumps(str(R/'src/nvidia'))+'}\nnv-rs-abi={path='+json.dumps(str(R/'src/common/abi'))+'}\n[[test]]\nname="parent"\npath="test.rs"\n');subprocess.run(['cargo','test','--manifest-path',str(d/'Cargo.toml')],check=True)
 print('64 whole-original selected028470 parent cases;9 unavailable children and register failure retention checks')

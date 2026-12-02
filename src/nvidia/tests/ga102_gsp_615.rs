@@ -618,6 +618,9 @@ fn host_info() -> nv_rs_core::gpu::ga10x_gsp::SystemInfo {
         subsystem_device: 0x1234,
         revision: 0xa1,
         host_page_size: 4096,
+        pci_config_mirror_base: 0x88000,
+        pci_config_mirror_size: 0x1000,
+        ..Default::default()
     }
 }
 

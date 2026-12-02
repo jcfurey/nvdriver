@@ -15,4 +15,4 @@ for x in rows:
 code+=['}'];assert len(cc)==8;(root/'src/nvidia/tests/recorded_trace.rs').write_text('\n'.join(code)+'\n');(root/'reports/trace-fixture-provenance.json').write_text(json.dumps({'source':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'scope':'Actual bounded GPU7 CUDA41->42trace.221allocation wrappers,203nested length observations,8actual policy query inputs/outputs. Test uses zero state only for observed selectors12/37; does not establish zero policy globally or execute driver.','allocation_cases':len(aa),'policy_cases':len(cc)},indent=2)+'\n')
 
 import subprocess
-subprocess.run([str(Path.home()/".cargo/bin/rustfmt"),"--edition","2021",str(Path(__file__).resolve().parents[1]/"src/nvidia/tests/recorded_trace.rs")],check=True)
+subprocess.run([str(Path.home()/".cargo/bin/rustfmt"),"--edition","2024",str(Path(__file__).resolve().parents[1]/"src/nvidia/tests/recorded_trace.rs")],check=True)

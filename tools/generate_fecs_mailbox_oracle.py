@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Whole031747 predicates and055403 poll; only explicit child services scripted."""
 from pathlib import Path
 import argparse,hashlib,json,struct,warnings

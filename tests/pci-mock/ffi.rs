@@ -63,7 +63,7 @@ mod clock {
     }
 }
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_fixture_owner() -> *mut c_void;
     fn nv_rs_fixture_queries() -> u32;
     fn nv_rs_fixture_balanced() -> bool;

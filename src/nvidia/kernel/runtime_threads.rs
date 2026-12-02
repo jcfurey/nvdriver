@@ -9,7 +9,7 @@ use core::{
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{thread_timeout::Database, timeout::config};
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_thread_cpu_id_limit() -> u32;
 }
 

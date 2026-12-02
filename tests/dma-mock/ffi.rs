@@ -6,7 +6,7 @@ mod page_tables;
 use core::ffi::c_void;
 static OS_MOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use nv_rs_core::dma::{Backend, Constraints, Error, Manager, PinKind};
-extern "C" {
+unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(p: *mut c_void) -> i32;
     fn fixture_live_dma() -> u32;
@@ -183,54 +183,61 @@ struct GpuTestOwner {
     close_result: *const core::sync::atomic::AtomicI32,
 }
 unsafe extern "C" fn destroy_gpu_owner(owner: *mut c_void) {
-    use core::sync::atomic::Ordering;
-    let owner = Box::from_raw(owner.cast::<GpuTestOwner>());
-    (*owner.close_result).store(fixture_pci_close(owner.pci), Ordering::Release);
-    (*owner.destroyed).fetch_add(1, Ordering::AcqRel);
-    drop(Box::from_raw(owner.gpu)); // MaybeUninit: Rust already destroyed the GPU.
+    unsafe {
+        use core::sync::atomic::Ordering;
+        let owner = Box::from_raw(owner.cast::<GpuTestOwner>());
+        (*owner.close_result).store(fixture_pci_close(owner.pci), Ordering::Release);
+        (*owner.destroyed).fetch_add(1, Ordering::AcqRel);
+        drop(Box::from_raw(owner.gpu)); // MaybeUninit: Rust already destroyed the GPU.
+    }
 }
 unsafe extern "C" fn retry_gpu_owner(owner: *mut c_void) {
-    (*(*owner.cast::<GpuTestOwner>()).retries).fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    unsafe {
+        (*(*owner.cast::<GpuTestOwner>()).retries)
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
 }
 unsafe fn prepare_pinned_gpu(
     destroyed: &core::sync::atomic::AtomicU32,
     retries: &core::sync::atomic::AtomicU32,
     close_result: &core::sync::atomic::AtomicI32,
 ) -> (*mut kernel_gpu::KernelGpu, *mut c_void) {
-    let pci = fixture_pci_create();
-    assert!(!pci.is_null());
-    let gpu = Box::into_raw(Box::new(
-        core::mem::MaybeUninit::<kernel_gpu::KernelGpu>::uninit(),
-    ));
-    let info = kernel_gpu::ProbeInfo {
-        vendor: 0x10de,
-        device: 0x1db5,
-        subvendor: 0x10de,
-        subdevice: 0,
-        boot0: 0x140000a1,
-        boot1: 0,
-        boot42: 0x14000000,
-    };
-    assert_eq!(kernel_gpu::nv_rs_gpu_prepare(pci, &info, gpu.cast()), 0);
-    let owner = Box::into_raw(Box::new(GpuTestOwner {
-        gpu,
-        pci,
-        destroyed,
-        retries,
-        close_result,
-    }));
-    assert_eq!(
-        kernel_gpu::nv_rs_gpu_set_cleanup(
-            gpu.cast(),
-            owner.cast(),
-            Some(destroy_gpu_owner),
-            Some(retry_gpu_owner)
-        ),
-        0
-    );
-    (gpu.cast(), pci)
+    unsafe {
+        let pci = fixture_pci_create();
+        assert!(!pci.is_null());
+        let gpu = Box::into_raw(Box::new(
+            core::mem::MaybeUninit::<kernel_gpu::KernelGpu>::uninit(),
+        ));
+        let info = kernel_gpu::ProbeInfo {
+            vendor: 0x10de,
+            device: 0x1db5,
+            subvendor: 0x10de,
+            subdevice: 0,
+            boot0: 0x140000a1,
+            boot1: 0,
+            boot42: 0x14000000,
+        };
+        assert_eq!(kernel_gpu::nv_rs_gpu_prepare(pci, &info, gpu.cast()), 0);
+        let owner = Box::into_raw(Box::new(GpuTestOwner {
+            gpu,
+            pci,
+            destroyed,
+            retries,
+            close_result,
+        }));
+        assert_eq!(
+            kernel_gpu::nv_rs_gpu_set_cleanup(
+                gpu.cast(),
+                owner.cast(),
+                Some(destroy_gpu_owner),
+                Some(retry_gpu_owner)
+            ),
+            0
+        );
+        (gpu.cast(), pci)
+    }
 }
-extern "C" {
+unsafe extern "C" {
     fn fixture_fail_context_closes(count: u32);
     fn fixture_pci_remove(pci: *mut c_void);
     fn fixture_module_pins() -> u32;
@@ -390,7 +397,7 @@ fn probe_preparation_retains_and_releases_actual_adapter_lease() {
 
 #[path = "../../src/nvidia/kernel/instance.rs"]
 mod instance;
-extern "C" {
+unsafe extern "C" {
     fn fixture_full_barriers() -> u32;
     fn fixture_ramin_base_low(address: u64) -> u64;
     fn fixture_ramin_base_high(address: u64) -> u64;
@@ -489,7 +496,7 @@ fn actual_linux_instance_backing_commits_root_words_and_flushes_sysmem() {
     assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
 }
 
-extern "C" {
+unsafe extern "C" {
     fn fixture_register_reset();
     fn fixture_register_accesses() -> u32;
 }
@@ -550,29 +557,35 @@ fn locked_register_owner_unlocks_before_cleanup_and_rechecks_removed_after_lock(
         events: *const Mutex<Vec<u8>>,
     }
     unsafe extern "C" fn lock(opaque: *mut c_void) -> i32 {
-        let p = opaque.cast::<Owner>();
-        (*(*p).events).lock().unwrap().push(1);
-        let status = (*p).status.load(Ordering::Acquire);
-        if status != 0 {
-            return status;
+        unsafe {
+            let p = opaque.cast::<Owner>();
+            (*(*p).events).lock().unwrap().push(1);
+            let status = (*p).status.load(Ordering::Acquire);
+            if status != 0 {
+                return status;
+            }
+            assert!(!(*p).held.swap(true, Ordering::AcqRel));
+            if (*p).remove {
+                kernel_gpu::nv_rs_gpu_mark_removed((*p).gpu.cast());
+            }
+            0
         }
-        assert!(!(*p).held.swap(true, Ordering::AcqRel));
-        if (*p).remove {
-            kernel_gpu::nv_rs_gpu_mark_removed((*p).gpu.cast());
-        }
-        0
     }
     unsafe extern "C" fn unlock(opaque: *mut c_void) {
-        let p = opaque.cast::<Owner>();
-        assert!((*p).held.swap(false, Ordering::AcqRel));
-        (*(*p).events).lock().unwrap().push(2);
+        unsafe {
+            let p = opaque.cast::<Owner>();
+            assert!((*p).held.swap(false, Ordering::AcqRel));
+            (*(*p).events).lock().unwrap().push(2);
+        }
     }
     unsafe extern "C" fn destroy(opaque: *mut c_void) {
-        let owner = Box::from_raw(opaque.cast::<Owner>());
-        assert!(!owner.held.load(Ordering::Acquire));
-        (*owner.events).lock().unwrap().push(3);
-        assert_eq!(fixture_pci_close(owner.pci), 0);
-        drop(Box::from_raw(owner.gpu));
+        unsafe {
+            let owner = Box::from_raw(opaque.cast::<Owner>());
+            assert!(!owner.held.load(Ordering::Acquire));
+            (*owner.events).lock().unwrap().push(3);
+            assert_eq!(fixture_pci_close(owner.pci), 0);
+            drop(Box::from_raw(owner.gpu));
+        }
     }
     unsafe extern "C" fn retry(_: *mut c_void) {
         panic!("unexpected retry");

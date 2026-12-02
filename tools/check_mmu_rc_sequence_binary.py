@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original instance/GFID channel search with deterministic descriptor/iterator services."""
 import hashlib,json,struct,warnings
 from pathlib import Path

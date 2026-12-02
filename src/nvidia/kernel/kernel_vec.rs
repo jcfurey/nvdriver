@@ -8,7 +8,7 @@ use core::ffi::c_void;
 use core::mem::{self, MaybeUninit};
 use core::{ptr, slice};
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
 }

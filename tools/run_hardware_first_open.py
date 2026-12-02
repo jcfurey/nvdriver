@@ -162,6 +162,7 @@ try:
         raise RuntimeError("release failed")
     step = run("insmod", str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
                f"bringup={arguments.bringup}",
+               *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
                *(["bringup_bar1=1"] if arguments.bringup_bar1 else []),
                *[f"{key}={value}" for key, value in extra.items()])
     report["steps"].append(step)

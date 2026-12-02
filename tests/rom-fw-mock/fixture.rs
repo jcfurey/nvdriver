@@ -128,7 +128,7 @@ mod acpi_time;
 use core::{ffi::c_void, mem::MaybeUninit};
 use nv_rs_core::gpu::RuntimeVariant;
 use std::sync::atomic::{AtomicU32, Ordering};
-extern "C" {
+unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_pci_remove(pci: *mut c_void);
@@ -166,71 +166,84 @@ struct Owner {
     pci: *mut c_void,
 }
 unsafe extern "C" fn destroy(raw: *mut c_void) {
-    let owner = Box::from_raw(raw.cast::<Owner>());
-    assert_eq!(LOCKED.load(Ordering::Acquire), 0);
-    assert_eq!(fixture_pci_close(owner.pci), 0);
-    drop(Box::from_raw(owner.gpu));
-    DESTROYED.fetch_add(1, Ordering::AcqRel);
+    unsafe {
+        let owner = Box::from_raw(raw.cast::<Owner>());
+        assert_eq!(LOCKED.load(Ordering::Acquire), 0);
+        assert_eq!(fixture_pci_close(owner.pci), 0);
+        drop(Box::from_raw(owner.gpu));
+        DESTROYED.fetch_add(1, Ordering::AcqRel);
+    }
 }
 unsafe extern "C" fn retry(_: *mut c_void) {
-    panic!("unexpected cleanup retry")
+    unsafe { panic!("unexpected cleanup retry") }
 }
 unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
-    assert_eq!(LOCKED.swap(1, Ordering::AcqRel), 0);
-    0
+    unsafe {
+        assert_eq!(LOCKED.swap(1, Ordering::AcqRel), 0);
+        0
+    }
 }
 unsafe extern "C" fn unlock(_: *mut c_void) {
-    assert_eq!(LOCKED.swap(0, Ordering::AcqRel), 1);
+    unsafe {
+        assert_eq!(LOCKED.swap(0, Ordering::AcqRel), 1);
+    }
 }
 unsafe fn prepare() -> (*mut c_void, *mut gpu::KernelGpu, gpu::GpuLease) {
-    let pci = fixture_pci_create();
-    let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
-    let owner = Box::into_raw(Box::new(Owner { gpu: storage, pci }));
-    let info = gpu::ProbeInfo {
-        vendor: 0x10de,
-        device: 0x1db5,
-        subvendor: 0x10de,
-        subdevice: 0,
-        boot0: 0x140000a1,
-        boot1: 0,
-        boot42: 0x14000000,
-    };
-    assert_eq!(
-        gpu::nv_rs_gpu_prepare_owned(
-            pci,
-            &info,
-            storage.cast(),
-            owner.cast(),
-            Some(destroy),
-            Some(retry),
-            Some(lock),
-            Some(unlock)
-        ),
-        0
-    );
-    let gpu = storage.cast();
-    assert_eq!(gpu::nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
-    (pci, gpu, gpu::GpuLease::acquire_pinned(gpu).unwrap())
+    unsafe {
+        let pci = fixture_pci_create();
+        let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
+        let owner = Box::into_raw(Box::new(Owner { gpu: storage, pci }));
+        let info = gpu::ProbeInfo {
+            vendor: 0x10de,
+            device: 0x1db5,
+            subvendor: 0x10de,
+            subdevice: 0,
+            boot0: 0x140000a1,
+            boot1: 0,
+            boot42: 0x14000000,
+        };
+        assert_eq!(
+            gpu::nv_rs_gpu_prepare_owned(
+                pci,
+                &info,
+                storage.cast(),
+                owner.cast(),
+                Some(destroy),
+                Some(retry),
+                Some(lock),
+                Some(unlock)
+            ),
+            0
+        );
+        let gpu = storage.cast();
+        assert_eq!(gpu::nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+        (pci, gpu, gpu::GpuLease::acquire_pinned(gpu).unwrap())
+    }
 }
 
 unsafe fn pipeline(lease: &gpu::GpuLease, pci: *mut c_void) -> rom_fw::Pipeline {
-    fixture_rom_reset(0, 0);
-    fixture_rom_valid_image();
-    let snapshot =
-        rom::PromSnapshot::capture_selected_prom(lease, RuntimeVariant::PfMonolithic, 512).unwrap();
-    match rom_fw::Pipeline::prepare(snapshot, pci, 32, 4096) {
-        Ok(owner) => owner,
-        Err(failure) => panic!("prepare failed {}", failure.error),
+    unsafe {
+        fixture_rom_reset(0, 0);
+        fixture_rom_valid_image();
+        let snapshot =
+            rom::PromSnapshot::capture_selected_prom(lease, RuntimeVariant::PfMonolithic, 512)
+                .unwrap();
+        match rom_fw::Pipeline::prepare(snapshot, pci, 32, 4096) {
+            Ok(owner) => owner,
+            Err(failure) => panic!("prepare failed {}", failure.error),
+        }
     }
 }
 unsafe fn close(mut owner: rom_fw::Pipeline) {
-    assert_eq!(owner.close(), Ok(()));
-    drop(owner.into_candidate().ok().unwrap());
-    assert_eq!(fixture_fw_pages(), 0);
-    assert_eq!(fixture_fw_heap(), 0);
-    assert_eq!(fixture_rom_buffers(), 0);
-    assert_eq!(LOCKED.load(Ordering::Acquire), 0);
-    assert_eq!(fixture_module_pins(), 1);
+    unsafe {
+        assert_eq!(owner.close(), Ok(()));
+        drop(owner.into_candidate().ok().unwrap());
+        assert_eq!(fixture_fw_pages(), 0);
+        assert_eq!(fixture_fw_heap(), 0);
+        assert_eq!(fixture_rom_buffers(), 0);
+        assert_eq!(LOCKED.load(Ordering::Acquire), 0);
+        assert_eq!(fixture_module_pins(), 1);
+    }
 }
 #[test]
 fn actual_lease_and_c_adapter_contiguity_cache_dma_failure_and_removal() {

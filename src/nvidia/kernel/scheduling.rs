@@ -5,7 +5,7 @@ use nv_rs_core::gpu::{
     host_time,
     thread_timeout::{self, Node},
 };
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_os_context() -> u32;
     fn nv_rs_os_busy_ms(ms: u32);
     fn nv_rs_os_busy_us(us: u32);

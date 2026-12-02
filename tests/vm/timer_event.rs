@@ -134,207 +134,217 @@ struct Schedule<'a> {
     ns: u64,
 }
 unsafe extern "C" fn schedule_irqoff(raw: *mut c_void) -> i32 {
-    let context = &mut *raw.cast::<Schedule<'_>>();
-    let mut backend = Relative::<Counter, _>::new(context.source, context.diagnostics);
-    match load::schedule_os_relative(&mut backend, &context.event.reference(), context.ns) {
-        Ok(receipt) => receipt.status().0 as i32,
-        Err(_) => -5,
+    unsafe {
+        let context = &mut *raw.cast::<Schedule<'_>>();
+        let mut backend = Relative::<Counter, _>::new(context.source, context.diagnostics);
+        match load::schedule_os_relative(&mut backend, &context.event.reference(), context.ns) {
+            Ok(receipt) => receipt.status().0 as i32,
+            Err(_) => -5,
+        }
     }
 }
 unsafe extern "C" fn close_irqoff(raw: *mut c_void) -> i32 {
-    match (&mut *raw.cast::<timer_event::Event<Counter>>()).close() {
-        Err(timer_event::Error::Context) => 0,
-        _ => -5,
+    unsafe {
+        match (&mut *raw.cast::<timer_event::Event<Counter>>()).close() {
+            Err(timer_event::Error::Context) => 0,
+            _ => -5,
+        }
     }
 }
-extern "C" {
+unsafe extern "C" {
     fn vm_nano_call_irqoff(
         timer: *mut c_void,
         call: unsafe extern "C" fn(*mut c_void) -> i32,
     ) -> i32;
 }
 pub unsafe fn run(gpu: &GpuLease) -> i32 {
-    let mut checks = 0;
-    macro_rules! check {
-        ($value:expr) => {
-            if !$value {
+    unsafe {
+        let mut checks = 0;
+        macro_rules! check {
+            ($value:expr) => {
+                if !$value {
+                    return -5;
+                }
+                checks += 1;
+            };
+        }
+        let source = match gpu
+            .try_clone()
+            .and_then(|g| Source::new(g).map_err(|v| v.0))
+        {
+            Ok(s) => {
+                checks += 1;
+                s
+            }
+            Err(_) => return -5,
+        }; //1
+        let key = match gpu_registry::key_for(gpu) {
+            Ok(key) => key,
+            Err(_) => return -5,
+        };
+        let counter = Counter::new(key);
+        let mut event = match source.create(0x10, 55, counter) {
+            Ok(e) => {
+                checks += 1;
+                e
+            }
+            Err(_) => return -5,
+        }; //2
+        check!(event.flags() == Ok(0x10)); //3
+        check!(event.fields().is_ok_and(|e| e.period_ns() == 55)); //4
+        check!(event
+            .dispatch()
+            .is_ok_and(|e| e.calls.load(Ordering::Acquire) == 0)); //5
+        let mut diag = Diag {
+            missing: 0,
+            rejected: 0,
+        };
+        let mut context = Schedule {
+            source: &source,
+            event: &event,
+            diagnostics: &mut diag,
+            ns: 60_000_000_000,
+        };
+        let operation = match gpu.lock_register_io() {
+            Ok(lock) => lock,
+            Err(_) => return -5,
+        };
+        check!(
+            vm_nano_call_irqoff((&mut context as *mut Schedule<'_>).cast(), schedule_irqoff) == 0
+        ); //6
+        check!(event.flags() == Ok(0x14)); //7
+        context.ns = 20_000_000;
+        check!(
+            vm_nano_call_irqoff((&mut context as *mut Schedule<'_>).cast(), schedule_irqoff) == 0
+        ); //8
+        drop(operation);
+        let start = LinuxClock.monotonic_ns();
+        loop {
+            if event.dispatch().is_ok_and(|e| {
+                e.calls.load(Ordering::Acquire) == 1 && e.exits.load(Ordering::Acquire) == 1
+            }) && event.flags().is_ok_and(|f| f & 4 == 0)
+            {
+                break;
+            }
+            if LinuxClock.monotonic_ns().wrapping_sub(start) > 1_000_000_000 {
                 return -5;
             }
-            checks += 1;
+            if LinuxScheduling.delay_us(1000).is_err() {
+                return -5;
+            }
+        }
+        check!(event
+            .dispatch()
+            .is_ok_and(|e| e.calls.load(Ordering::Acquire) == 1)); //9
+        check!(event.fields().is_ok_and(|e| e.period_ns() == 999)); //10
+        check!(event.flags() == Ok(0x90)); //11
+        check!(event
+            .dispatch()
+            .is_ok_and(|e| e.queued_seen.load(Ordering::Acquire))); //12
+        check!(event
+            .dispatch()
+            .is_ok_and(|e| e.irq.load(Ordering::Acquire) == 0
+                && e.entries.load(Ordering::Acquire) == 1
+                && e.exits.load(Ordering::Acquire) == 1
+                && !e.held.load(Ordering::Acquire))); //13
+        check!(event.callback_failure() == Ok(None)); //14
+        event
+            .dispatch()
+            .unwrap()
+            .fail_detach
+            .store(true, Ordering::Release);
+        check!(event.close() == Err(timer_event::Error::Service(NvStatus(0x56)))); //15
+        check!(event.flags() == Ok(0x90)); //16
+        check!(DROPS.load(Ordering::Acquire) == 0); //17
+        check!(
+            vm_nano_call_irqoff(
+                (&mut event as *mut timer_event::Event<Counter>).cast(),
+                close_irqoff
+            ) == 0
+        ); //18
+        check!(event
+            .dispatch()
+            .is_ok_and(|e| e.detaches.load(Ordering::Acquire) == 1)); //19
+        event
+            .dispatch()
+            .unwrap()
+            .fail_detach
+            .store(false, Ordering::Release);
+        check!(event.close() == Ok(())); //20
+        check!(DROPS.load(Ordering::Acquire) == 1); //21
+        let mut backend = Relative::<Counter, _>::new(&source, &mut diag);
+        check!(
+            load::schedule_os_relative(&mut backend, &event.reference(), 1)
+                .is_ok_and(|r| r.status() == NvStatus(0x3f))
+        ); //22
+        check!(diag.missing == 1 && diag.rejected == 0); //23
+        check!(event.close() == Ok(())); //24
+        let mut cancelled = match source.create(0x10, 55, Counter::new(key)) {
+            Ok(event) => {
+                checks += 1;
+                event
+            }
+            Err(_) => return -5,
+        }; //25
+        let operation = match gpu.lock_register_io() {
+            Ok(lock) => lock,
+            Err(_) => return -5,
         };
-    }
-    let source = match gpu
-        .try_clone()
-        .and_then(|g| Source::new(g).map_err(|v| v.0))
-    {
-        Ok(s) => {
-            checks += 1;
-            s
+        let mut schedule = Schedule {
+            source: &source,
+            event: &cancelled,
+            diagnostics: &mut diag,
+            ns: 1,
+        };
+        if vm_nano_call_irqoff((&mut schedule as *mut Schedule<'_>).cast(), schedule_irqoff) != 0 {
+            return -5;
         }
-        Err(_) => return -5,
-    }; //1
-    let key = match gpu_registry::key_for(gpu) {
-        Ok(key) => key,
-        Err(_) => return -5,
-    };
-    let counter = Counter::new(key);
-    let mut event = match source.create(0x10, 55, counter) {
-        Ok(e) => {
-            checks += 1;
-            e
+        let start = LinuxClock.monotonic_ns();
+        while cancelled.queue_status() != Ok(Some(NvStatus::OK)) {
+            if LinuxClock.monotonic_ns().wrapping_sub(start) > 1_000_000_000
+                || LinuxScheduling.delay_us(1000).is_err()
+            {
+                return -5;
+            }
         }
-        Err(_) => return -5,
-    }; //2
-    check!(event.flags() == Ok(0x10)); //3
-    check!(event.fields().is_ok_and(|e| e.period_ns() == 55)); //4
-    check!(event
-        .dispatch()
-        .is_ok_and(|e| e.calls.load(Ordering::Acquire) == 0)); //5
-    let mut diag = Diag {
-        missing: 0,
-        rejected: 0,
-    };
-    let mut context = Schedule {
-        source: &source,
-        event: &event,
-        diagnostics: &mut diag,
-        ns: 60_000_000_000,
-    };
-    let operation = match gpu.lock_register_io() {
-        Ok(lock) => lock,
-        Err(_) => return -5,
-    };
-    check!(vm_nano_call_irqoff((&mut context as *mut Schedule<'_>).cast(), schedule_irqoff) == 0); //6
-    check!(event.flags() == Ok(0x14)); //7
-    context.ns = 20_000_000;
-    check!(vm_nano_call_irqoff((&mut context as *mut Schedule<'_>).cast(), schedule_irqoff) == 0); //8
-    drop(operation);
-    let start = LinuxClock.monotonic_ns();
-    loop {
-        if event.dispatch().is_ok_and(|e| {
-            e.calls.load(Ordering::Acquire) == 1 && e.exits.load(Ordering::Acquire) == 1
-        }) && event.flags().is_ok_and(|f| f & 4 == 0)
+        check!(cancelled.queue_status() == Ok(Some(NvStatus::OK))); //26
+        check!(
+            cancelled.flags() == Ok(0x14)
+                && cancelled
+                    .dispatch()
+                    .is_ok_and(|e| e.calls.load(Ordering::Acquire) == 0
+                        && e.entries.load(Ordering::Acquire) == 0)
+        ); //27
+           // Cancel membership while the real worker is blocked on our operation mutex.
+        cancelled
+            .dispatch()
+            .unwrap()
+            .linked
+            .store(false, Ordering::Release);
+        drop(operation);
+        let start = LinuxClock.monotonic_ns();
+        while cancelled
+            .dispatch()
+            .is_ok_and(|e| e.exits.load(Ordering::Acquire) == 0)
         {
-            break;
+            if LinuxClock.monotonic_ns().wrapping_sub(start) > 1_000_000_000
+                || LinuxScheduling.delay_us(1000).is_err()
+            {
+                return -5;
+            }
         }
-        if LinuxClock.monotonic_ns().wrapping_sub(start) > 1_000_000_000 {
-            return -5;
-        }
-        if LinuxScheduling.delay_us(1000).is_err() {
-            return -5;
-        }
+        check!(cancelled.service_status() == Ok(Some(NvStatus(0x3f)))); //28
+        check!(
+            cancelled.flags() == Ok(0x14)
+                && cancelled
+                    .dispatch()
+                    .is_ok_and(|e| e.calls.load(Ordering::Acquire) == 0)
+        ); //29
+        check!(cancelled.dispatch().is_ok_and(
+            |e| e.entries.load(Ordering::Acquire) == 1 && e.exits.load(Ordering::Acquire) == 1
+        )); //30
+        check!(cancelled.close() == Ok(())); //31
+        check!(DROPS.load(Ordering::Acquire) == 2); //32
+        checks
     }
-    check!(event
-        .dispatch()
-        .is_ok_and(|e| e.calls.load(Ordering::Acquire) == 1)); //9
-    check!(event.fields().is_ok_and(|e| e.period_ns() == 999)); //10
-    check!(event.flags() == Ok(0x90)); //11
-    check!(event
-        .dispatch()
-        .is_ok_and(|e| e.queued_seen.load(Ordering::Acquire))); //12
-    check!(event
-        .dispatch()
-        .is_ok_and(|e| e.irq.load(Ordering::Acquire) == 0
-            && e.entries.load(Ordering::Acquire) == 1
-            && e.exits.load(Ordering::Acquire) == 1
-            && !e.held.load(Ordering::Acquire))); //13
-    check!(event.callback_failure() == Ok(None)); //14
-    event
-        .dispatch()
-        .unwrap()
-        .fail_detach
-        .store(true, Ordering::Release);
-    check!(event.close() == Err(timer_event::Error::Service(NvStatus(0x56)))); //15
-    check!(event.flags() == Ok(0x90)); //16
-    check!(DROPS.load(Ordering::Acquire) == 0); //17
-    check!(
-        vm_nano_call_irqoff(
-            (&mut event as *mut timer_event::Event<Counter>).cast(),
-            close_irqoff
-        ) == 0
-    ); //18
-    check!(event
-        .dispatch()
-        .is_ok_and(|e| e.detaches.load(Ordering::Acquire) == 1)); //19
-    event
-        .dispatch()
-        .unwrap()
-        .fail_detach
-        .store(false, Ordering::Release);
-    check!(event.close() == Ok(())); //20
-    check!(DROPS.load(Ordering::Acquire) == 1); //21
-    let mut backend = Relative::<Counter, _>::new(&source, &mut diag);
-    check!(
-        load::schedule_os_relative(&mut backend, &event.reference(), 1)
-            .is_ok_and(|r| r.status() == NvStatus(0x3f))
-    ); //22
-    check!(diag.missing == 1 && diag.rejected == 0); //23
-    check!(event.close() == Ok(())); //24
-    let mut cancelled = match source.create(0x10, 55, Counter::new(key)) {
-        Ok(event) => {
-            checks += 1;
-            event
-        }
-        Err(_) => return -5,
-    }; //25
-    let operation = match gpu.lock_register_io() {
-        Ok(lock) => lock,
-        Err(_) => return -5,
-    };
-    let mut schedule = Schedule {
-        source: &source,
-        event: &cancelled,
-        diagnostics: &mut diag,
-        ns: 1,
-    };
-    if vm_nano_call_irqoff((&mut schedule as *mut Schedule<'_>).cast(), schedule_irqoff) != 0 {
-        return -5;
-    }
-    let start = LinuxClock.monotonic_ns();
-    while cancelled.queue_status() != Ok(Some(NvStatus::OK)) {
-        if LinuxClock.monotonic_ns().wrapping_sub(start) > 1_000_000_000
-            || LinuxScheduling.delay_us(1000).is_err()
-        {
-            return -5;
-        }
-    }
-    check!(cancelled.queue_status() == Ok(Some(NvStatus::OK))); //26
-    check!(
-        cancelled.flags() == Ok(0x14)
-            && cancelled
-                .dispatch()
-                .is_ok_and(|e| e.calls.load(Ordering::Acquire) == 0
-                    && e.entries.load(Ordering::Acquire) == 0)
-    ); //27
-       // Cancel membership while the real worker is blocked on our operation mutex.
-    cancelled
-        .dispatch()
-        .unwrap()
-        .linked
-        .store(false, Ordering::Release);
-    drop(operation);
-    let start = LinuxClock.monotonic_ns();
-    while cancelled
-        .dispatch()
-        .is_ok_and(|e| e.exits.load(Ordering::Acquire) == 0)
-    {
-        if LinuxClock.monotonic_ns().wrapping_sub(start) > 1_000_000_000
-            || LinuxScheduling.delay_us(1000).is_err()
-        {
-            return -5;
-        }
-    }
-    check!(cancelled.service_status() == Ok(Some(NvStatus(0x3f)))); //28
-    check!(
-        cancelled.flags() == Ok(0x14)
-            && cancelled
-                .dispatch()
-                .is_ok_and(|e| e.calls.load(Ordering::Acquire) == 0)
-    ); //29
-    check!(cancelled.dispatch().is_ok_and(
-        |e| e.entries.load(Ordering::Acquire) == 1 && e.exits.load(Ordering::Acquire) == 1
-    )); //30
-    check!(cancelled.close() == Ok(())); //31
-    check!(DROPS.load(Ordering::Acquire) == 2); //32
-    checks
 }

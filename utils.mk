@@ -14,6 +14,10 @@ ifeq ($(LLVM),1)
 ifeq ($(origin LD),default)
 LD := $(or $(shell command -v ld.lld 2>/dev/null),ld)
 endif
+ifeq ($(origin AR),default)
+AR := $(or $(shell command -v llvm-ar 2>/dev/null),ar)
+endif
+NM ?= $(or $(shell command -v llvm-nm 2>/dev/null),nm)
 OBJCOPY ?= $(or $(shell command -v llvm-objcopy 2>/dev/null),objcopy)
 else
 OBJCOPY ?= objcopy
@@ -25,7 +29,7 @@ NV_RS_ARCH ?= $(if $(ARCH),$(ARCH),$(shell uname -m))
 ifneq ($(filter arm64 aarch64,$(NV_RS_ARCH)),)
 RUST_KERNEL_TARGET := aarch64-unknown-none
 # ARM64 kernel target (RK3588 / Ampere Altra / Apple Silicon Linux): no NEON/FP in kernel mode.
-RUST_KERNEL_FLAGS := --edition=2021 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
+RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
     -C code-model=small -C target-feature=-neon,-fp-armv8 -C force-frame-pointers=yes \
     -C overflow-checks=yes -C debuginfo=1
@@ -54,7 +58,7 @@ endif
 else
 RUST_KERNEL_TARGET := x86_64-unknown-none
 # Kernel target supplies a soft-float, no-SSE core; explicit flags document ABI.
-RUST_KERNEL_FLAGS := --edition=2021 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
+RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
     -C code-model=kernel -C no-redzone=yes -C force-frame-pointers=yes \
     -C overflow-checks=yes -C debuginfo=1
@@ -80,7 +84,7 @@ ifeq ($(NV_RS_KERNEL_RETPOLINE),1)
 RUST_KERNEL_FLAGS += -Z retpoline-external-thunk -C jump-tables=no -C unsafe-allow-abi-mismatch=retpoline,retpoline-external-thunk
 export RUSTC_BOOTSTRAP := 1
 endif
-# Auto-enable Straight-Line Speculation (SLS), kCFI, and 16B function alignment when configured.
+# Auto-enable Straight-Line Speculation (SLS), kCFI, call padding, and 16B function alignment when configured.
 NV_RS_KERNEL_SLS ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_SLS=y$$|^CONFIG_SLS=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_SLS),1)
 RUST_KERNEL_FLAGS += -C target-feature=+harden-sls-ret,+harden-sls-ijmp
@@ -88,6 +92,13 @@ endif
 NV_RS_KERNEL_KCFI ?= $(if $(shell grep -q '^CONFIG_CFI_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_KCFI),1)
 RUST_KERNEL_FLAGS += -Z sanitizer=kcfi
+export RUSTC_BOOTSTRAP := 1
+endif
+# Match arch/x86/Makefile CONFIG_CALL_PADDING (required by objtool --prefix=N on call-depth-tracking kernels).
+NV_RS_KERNEL_CALL_PADDING ?= $(if $(shell grep -q '^CONFIG_CALL_PADDING=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_CALL_PADDING_BYTES ?= $(or $(shell sed -n 's/^CONFIG_FUNCTION_PADDING_BYTES=\([0-9][0-9]*\)$$/\1/p' $(KERNEL_OUTPUT)/.config 2>/dev/null | head -n 1),16)
+ifeq ($(NV_RS_KERNEL_CALL_PADDING),1)
+RUST_KERNEL_FLAGS += -Z patchable-function-entry=$(NV_RS_KERNEL_CALL_PADDING_BYTES),$(NV_RS_KERNEL_CALL_PADDING_BYTES)
 export RUSTC_BOOTSTRAP := 1
 endif
 NV_RS_KERNEL_FN_ALIGN16 ?= $(if $(shell grep -q '^CONFIG_FUNCTION_ALIGNMENT_16B=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)

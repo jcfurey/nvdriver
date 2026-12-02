@@ -876,31 +876,82 @@ pub fn pmgr_pwr_monitor_status(params: &mut [u8]) -> NvStatus {
     pmgr_pwr_monitor_status_with_mw(39_500, params)
 }
 
-/// 0x2080a61d `_nv058596rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`,
-/// 12 bytes): returns 300,000 mW (300.00 W) arbitrated input limit for the requested client.
+pub const PMGR_PWR_LIMIT_MIN_MW: u32 = 150_000;
+pub const PMGR_PWR_LIMIT_DEFAULT_MW: u32 = 300_000;
+pub const PMGR_PWR_LIMIT_MAX_MW: u32 = 300_000;
+
+/// 0x2080e61e `_nv058597rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`,
+/// 12 bytes): validates policy index (`<= 0x12`), client index, and `[min, max]` mW bounds
+/// (or `0xffff_ffff` reset when `client_idx != 0xfe`) and updates `limit_mw_slot`.
 #[inline(never)]
-pub fn pmgr_pwr_policy_limit_arb_input_get(params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_limit_arb_input_set(limit_mw_slot: &mut u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put(params, 4, 0x493e0); // 300,000 mW
+    let policy_idx = params[0];
+    let client_idx = params[1];
+    if policy_idx > 0x12 {
+        return status::NOT_SUPPORTED;
+    }
+    let req_mw = get(params, 4);
+    if req_mw == 0xffff_ffff && client_idx != 0xfe {
+        *limit_mw_slot = PMGR_PWR_LIMIT_DEFAULT_MW;
+        return status::OK;
+    }
+    if !(PMGR_PWR_LIMIT_MIN_MW..=PMGR_PWR_LIMIT_MAX_MW).contains(&req_mw) {
+        return status::INVALID_ARGUMENT;
+    }
+    *limit_mw_slot = req_mw;
     status::OK
 }
 
-/// 0x2080a61f `_nv058598rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`,
-/// 8 bytes): returns 300,000 mW (300.00 W) limit.
+/// 0x2080a61d `_nv058596rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`,
+/// 12 bytes): returns the active arbitrated input limit in mW.
 #[inline(never)]
-pub fn pmgr_pwr_policy_limit_get(params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_limit_arb_input_get_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mw = if limit_mw == 0 {
+        PMGR_PWR_LIMIT_DEFAULT_MW
+    } else {
+        limit_mw
+    };
+    put(params, 4, mw);
+    status::OK
+}
+
+/// 0x2080a61d with default 300,000 mW limit.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_arb_input_get(params: &mut [u8]) -> NvStatus {
+    pmgr_pwr_policy_limit_arb_input_get_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
+}
+
+/// 0x2080a61f `_nv058598rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`,
+/// 8 bytes): returns the active power policy limit in mW.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_get_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put(params, 4, 0x493e0); // 300,000 mW
+    let mw = if limit_mw == 0 {
+        PMGR_PWR_LIMIT_DEFAULT_MW
+    } else {
+        limit_mw
+    };
+    put(params, 4, mw);
     status::OK
+}
+
+/// 0x2080a61f with default 300,000 mW limit.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_get(params: &mut [u8]) -> NvStatus {
+    pmgr_pwr_policy_limit_get_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
 }
 
 /// 0x2080a61a `_nv058592rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_CONTROL`, 4432 bytes).
 #[inline(never)]
-pub fn pmgr_pwr_policy_control(params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_control_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 4432 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -909,8 +960,19 @@ pub fn pmgr_pwr_policy_control(params: &mut [u8]) -> NvStatus {
     put(params, 0x0c, 0xff);
     put(params, 0x10, if mask != 0 { mask } else { 0x10 });
     put(params, 0x204, 0x3);
-    put(params, 0x208, 0x493e0); // 300,000 mW
+    let mw = if limit_mw == 0 {
+        PMGR_PWR_LIMIT_DEFAULT_MW
+    } else {
+        limit_mw
+    };
+    put(params, 0x208, mw);
     status::OK
+}
+
+/// 0x2080a61a with default 300,000 mW limit.
+#[inline(never)]
+pub fn pmgr_pwr_policy_control(params: &mut [u8]) -> NvStatus {
+    pmgr_pwr_policy_control_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
 }
 
 /// 0x2080a0a7 `_nv058503rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_INFO`, 14988 bytes):

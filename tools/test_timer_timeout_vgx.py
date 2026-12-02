@@ -44,7 +44,7 @@ def main():
         executables = []
         for mask in range(9):
             binary = out/f'provider-{mask}'
-            args = [rustc, '--edition=2021', '-Dwarnings', str(ROOT/'tests/timer-timeout-vgx/provider.rs'), '-o', str(binary)]
+            args = [rustc, '--edition=2024', '-Dwarnings', str(ROOT/'tests/timer-timeout-vgx/provider.rs'), '-o', str(binary)]
             if mask != 8:
                 args += ['--cfg=nv_rs_build_product_resolved']
                 args += ['--cfg='+cfg for bit,cfg in enumerate(CFG) if mask & (1<<bit)]

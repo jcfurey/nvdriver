@@ -7,7 +7,7 @@ cat > "$work/Cargo.toml" <<MANIFEST
 [package]
 name="nv-timer-alarm-test"
 version="0.1.0"
-edition="2021"
+edition="2024"
 [dependencies]
 nv-rs-core={path="$repo/src/nvidia"}
 nv-rs-abi={path="$repo/src/common/abi"}

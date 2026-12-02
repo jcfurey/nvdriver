@@ -1847,6 +1847,41 @@ fn nvml_complete_parity_controls() {
     let mut plim = [0u8; 8];
     assert_eq!(nvml_ctrl::pmgr_pwr_policy_limit_get(&mut plim), status::OK);
     assert_eq!(u32::from_le_bytes(plim[4..8].try_into().unwrap()), 300_000);
+
+    // 0x2080e61e (`_nv058597rm`): set power limit to 200 W, reject out-of-range, reset via 0xffffffff.
+    let mut active_limit = nvml_ctrl::PMGR_PWR_LIMIT_DEFAULT_MW;
+    let mut set_req = [0u8; 12];
+    set_req[0] = 0x00; // policy_idx = TGP
+    set_req[1] = 0xfd; // client_idx = RM/NVML
+    set_req[4..8].copy_from_slice(&200_000u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set(&mut active_limit, &mut set_req),
+        status::OK
+    );
+    assert_eq!(active_limit, 200_000);
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_get_mw(active_limit, &mut plim),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(plim[4..8].try_into().unwrap()), 200_000);
+    set_req[4..8].copy_from_slice(&50_000u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set(&mut active_limit, &mut set_req),
+        status::INVALID_ARGUMENT
+    );
+    set_req[0] = 0x13; // > 0x12 -> NOT_SUPPORTED
+    set_req[4..8].copy_from_slice(&200_000u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set(&mut active_limit, &mut set_req),
+        status::NOT_SUPPORTED
+    );
+    set_req[0] = 0x00;
+    set_req[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set(&mut active_limit, &mut set_req),
+        status::OK
+    );
+    assert_eq!(active_limit, nvml_ctrl::PMGR_PWR_LIMIT_DEFAULT_MW);
     let mut pstat = std::vec![0u8; 16916];
     assert_eq!(nvml_ctrl::pmgr_pwr_monitor_status(&mut pstat), status::OK);
     assert_eq!(u32::from_le_bytes(pstat[8..12].try_into().unwrap()), 39_500);
@@ -3173,6 +3208,127 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
     assert!(bootloader_firmware_name(GspFirmwareChipFamily::Ad10x).contains("ad102"));
     assert!(bootloader_firmware_name(GspFirmwareChipFamily::Gh100).contains("gh100"));
     assert!(bootloader_firmware_name(GspFirmwareChipFamily::Gb20x).contains("gb202"));
+    assert_eq!(
+        booter_firmware_names(GspFirmwareChipFamily::Tu10x),
+        Some((
+            "nvidia/tu102/gsp/booter_load-580.bin",
+            "nvidia/tu102/gsp/booter_unload-580.bin",
+        ))
+    );
+    assert_eq!(
+        booter_firmware_names(GspFirmwareChipFamily::Tu11x),
+        Some((
+            "nvidia/tu116/gsp/booter_load-580.bin",
+            "nvidia/tu116/gsp/booter_unload-580.bin",
+        ))
+    );
     assert!(booter_firmware_names(GspFirmwareChipFamily::Ad10x).is_some());
     assert!(booter_firmware_names(GspFirmwareChipFamily::Gh100).is_none());
+
+    // SEC2 HS Booter Load sequence (#74 Turing TU10x/TU11x + Ampere/Ada):
+    use crate::gpu::gsp_boot::{
+        execute_sec2_booter_load, Sec2BooterLoadDesc, NV_PSEC_FALCON_CPUCTL,
+        NV_PSEC_FALCON_DMATRFCMD, NV_PSEC_FALCON_MAILBOX0, NV_PSEC_FALCON_MAILBOX1,
+    };
+    struct MockSec2 {
+        mbox0: u32,
+        mbox1: u32,
+        started: bool,
+        dma_cmds: std::vec::Vec<u32>,
+    }
+    impl crate::gpu::registers::RegisterIo for MockSec2 {
+        fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            Ok(match offset {
+                NV_PSEC_FALCON_DMATRFCMD => 0x2, // IDLE
+                NV_PSEC_FALCON_CPUCTL => {
+                    if self.started {
+                        0x10
+                    } else {
+                        0
+                    }
+                }
+                NV_PSEC_FALCON_MAILBOX0 => 0, // booter success
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            match offset {
+                NV_PSEC_FALCON_MAILBOX0 => self.mbox0 = value,
+                NV_PSEC_FALCON_MAILBOX1 => self.mbox1 = value,
+                NV_PSEC_FALCON_DMATRFCMD => self.dma_cmds.push(value),
+                NV_PSEC_FALCON_CPUCTL if value == 0x2 => self.started = true,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+    let mut sec2 = MockSec2 {
+        mbox0: 0,
+        mbox1: 0,
+        started: false,
+        dma_cmds: std::vec::Vec::new(),
+    };
+    let desc = Sec2BooterLoadDesc {
+        image_dma: 0x1_2345_0000,
+        imem_size: 512,
+        imem_offset: 0,
+        sec_imem_offset: 256,
+        dmem_size: 256,
+        dmem_offset: 512,
+        wpr_meta_dma: 0x2_0000_4000,
+        max_poll_iters: 16,
+    };
+    assert_eq!(execute_sec2_booter_load(&mut sec2, &desc), Ok(0));
+    assert!(sec2.started);
+    assert_eq!(sec2.mbox0, 0x0000_4000);
+    assert_eq!(sec2.mbox1, 0x0000_0002);
+    // 2 IMEM chunks (chunk 0 NS, chunk 1 SECURE) + 1 DMEM chunk.
+    assert_eq!(sec2.dma_cmds, [0x610, 0x614, 0x600]);
+
+    // Mixed Pre-GSP (GV100) + GSP-RM (Blackwell) per-GPU escape routing (#127):
+    let mut node: crate::rmapi::node::ControlNode<4, 32> = crate::rmapi::node::ControlNode::new();
+    let gv100_id = 0x0000_b300u32;
+    let gb203_id = 0x0000_0100u32;
+    node.classes
+        .insert_entry(Entry {
+            client: 0xc1d0_0001,
+            handle: 0x1001,
+            parent: 0xc1d0_0001,
+            kind: Kind::Device,
+            gpu_id: gv100_id,
+            instance: 0,
+            cache_instance: Some(0),
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+        })
+        .unwrap();
+    node.classes
+        .insert_entry(Entry {
+            client: 0xc1d0_0001,
+            handle: 0x2001,
+            parent: 0xc1d0_0001,
+            kind: Kind::Device,
+            gpu_id: gb203_id,
+            instance: 1,
+            cache_instance: Some(1),
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+        })
+        .unwrap();
+    let mut ctrl_gv = [0u8; 32];
+    ctrl_gv[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    ctrl_gv[4..8].copy_from_slice(&0x1001u32.to_le_bytes());
+    assert_eq!(
+        node.escape_target_gpu_id(0x2a, &ctrl_gv, &[]),
+        Some(gv100_id)
+    );
+    let mut ctrl_gb = [0u8; 32];
+    ctrl_gb[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    ctrl_gb[4..8].copy_from_slice(&0x2001u32.to_le_bytes());
+    assert_eq!(
+        node.escape_target_gpu_id(0x2a, &ctrl_gb, &[]),
+        Some(gb203_id)
+    );
 }

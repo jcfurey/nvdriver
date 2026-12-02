@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Bind the embedded shader to the immutable original-driver execution baseline."""
 import hashlib
 import json

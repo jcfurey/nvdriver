@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Extract the actually selected580 GV100 GR netlist; no target execution."""
 from pathlib import Path
 from elftools.elf.elffile import ELFFile

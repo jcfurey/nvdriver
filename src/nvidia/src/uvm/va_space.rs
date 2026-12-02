@@ -1034,21 +1034,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::OUT_OF_RANGE;
                 break;
             }
-            // uvm_unmap_external_in_range: existing mappings of this GPU in the interval.
-            for entry in self.maps.iter_mut() {
-                let Some(map) =
-                    entry.filter(|map| map.gpu == gpu.id && map.start <= end && base <= map.end)
-                else {
-                    continue;
-                };
-                if map.start < base || map.end > end {
-                    return Err(Unavailable(
-                        "the request overlaps part of an existing external mapping: \
-                         uvm_ext_gpu_map_split is not implemented",
-                    ));
-                }
-                backend.unmap_external(token, map.start, map.end - map.start + 1)?;
-                *entry = None;
+            // uvm_unmap_external_in_range: unmap or split any existing mappings of this GPU
+            // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
+            let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
+            if split_status != status::OK {
+                result = split_status;
+                break;
             }
             let Some(slot) = self.maps.iter().position(Option::is_none) else {
                 result = status::NO_MEMORY;
@@ -1129,6 +1120,67 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(status::OK)
     }
 
+    /// `uvm_unmap_external_in_range` + `uvm_ext_gpu_map_split` (`uvm_map_external.c`):
+    /// unmaps `[base, end]` (inclusive) for `gpu_id`, trimming or splitting any existing
+    /// external mapping that partially overlaps `[base, end]`.
+    fn unmap_external_in_range(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu_id: u8,
+        token: u64,
+        base: u64,
+        end: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        for slot in 0..R {
+            let Some(map) = self.maps[slot]
+                .filter(|map| map.gpu == gpu_id && map.start <= end && base <= map.end)
+            else {
+                continue;
+            };
+            let unmap_start = map.start.max(base);
+            let unmap_end = map.end.min(end);
+            let unmap_len = unmap_end - unmap_start + 1;
+            if map.start < base && map.end > end {
+                // Hole punched in the middle: keep [map.start, base - 1] and [end + 1, map.end].
+                let Some(free_slot) = self.maps.iter().position(Option::is_none) else {
+                    return Ok(status::NO_MEMORY);
+                };
+                backend.unmap_external(token, unmap_start, unmap_len)?;
+                self.maps[slot] = Some(ExternalMap {
+                    gpu: gpu_id,
+                    start: map.start,
+                    end: base - 1,
+                });
+                self.maps[free_slot] = Some(ExternalMap {
+                    gpu: gpu_id,
+                    start: end + 1,
+                    end: map.end,
+                });
+            } else if map.start < base {
+                // Trim right tail: keep [map.start, base - 1].
+                backend.unmap_external(token, unmap_start, unmap_len)?;
+                self.maps[slot] = Some(ExternalMap {
+                    gpu: gpu_id,
+                    start: map.start,
+                    end: base - 1,
+                });
+            } else if map.end > end {
+                // Trim left head: keep [end + 1, map.end].
+                backend.unmap_external(token, unmap_start, unmap_len)?;
+                self.maps[slot] = Some(ExternalMap {
+                    gpu: gpu_id,
+                    start: end + 1,
+                    end: map.end,
+                });
+            } else {
+                // Fully covered by [base, end].
+                backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                self.maps[slot] = None;
+            }
+        }
+        Ok(status::OK)
+    }
+
     /// `uvm_api_unmap_external` -> `uvm_unmap_external`.
     fn unmap_external(
         &mut self,
@@ -1152,16 +1204,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some((gpu, token)) = self.gpu_with_va_space(&uuid(block, 0x10)) else {
             return Ok(status::INVALID_DEVICE);
         };
-        for entry in &mut self.maps {
-            let Some(map) =
-                entry.filter(|map| map.gpu == gpu.id && map.start >= base && map.end <= end)
-            else {
-                continue;
-            };
-            backend.unmap_external(token, map.start, map.end - map.start + 1)?;
-            *entry = None;
-        }
-        Ok(status::OK)
+        self.unmap_external_in_range(backend, gpu.id, token, base, end)
     }
 
     /// `uvm_api_validate_va_range`.

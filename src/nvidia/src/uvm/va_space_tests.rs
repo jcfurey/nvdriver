@@ -984,7 +984,8 @@ fn external_mappings_follow_uvm_map_external_allocation() {
             "unmap_external 101 200200000 1000"
         ]
     );
-    // A larger request swallows the mappings inside it; a partial overlap needs a split.
+    // A larger request swallows the mappings inside it; a partial overlap splits the
+    // existing mapping (`uvm_ext_gpu_map_split`) instead of returning EOPNOTSUPP.
     assert_eq!(
         map(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1),
         0
@@ -996,22 +997,45 @@ fn external_mappings_follow_uvm_map_external_allocation() {
             "map_external 101 5c000052 200000000 400000 0 1"
         ]
     );
-    let mut block = vec![0u8; 0x2430];
-    put64(&mut block, 0, 0x2_0000_0000);
-    put64(&mut block, 8, 0x1000);
-    block[0x18..0x18 + 0x24].copy_from_slice(&default);
-    put64(&mut block, 0x2418, 1);
-    assert!(file
-        .ioctl(
-            &ENV,
+    // 1) Head split: map [2_0000_0000, +1000) trims [2_0000_0000, +40_0000) to [2_0000_1000, +3f_f000).
+    assert_eq!(map(&mut file, &mut mock, 0x2_0000_0000, 0x1000, one, 1), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200000000 1000",
+            "map_external 101 5c000052 200000000 1000 0 1"
+        ]
+    );
+    // 2) Middle hole-punch split: map [2_0010_0000, +1_0000) splits [2_0000_1000, +3f_f000)
+    //    into [2_0000_1000, +f_f000) and [2_0011_0000, +2f_0000).
+    assert_eq!(
+        map(&mut file, &mut mock, 0x2_0010_0000, 0x1_0000, one, 1),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200100000 10000",
+            "map_external 101 5c000052 200100000 10000 0 1"
+        ]
+    );
+    // 3) Partial UVM_UNMAP_EXTERNAL trims tail of [2_0011_0000, +2f_0000) -> [2_0011_0000, +1f_0000).
+    assert_eq!(
+        call(
+            &mut file,
             &mut mock,
-            ioctl::UVM_MAP_EXTERNAL_ALLOCATION,
-            &mut block,
-            MmTarget::NotUvm
+            ioctl::UVM_UNMAP_EXTERNAL,
+            &[
+                (0, &0x2_0030_0000u64.to_le_bytes()),
+                (8, &0x10_0000u64.to_le_bytes()),
+                (0x10, &UUID_A),
+            ],
         )
-        .is_err());
-    mock.taken();
-    // UVM_FREE destroys the mappings of the range.
+        .0,
+        0
+    );
+    assert_eq!(mock.taken(), ["unmap_external 101 200300000 100000"]);
+    // UVM_FREE destroys all remaining split mappings in the range.
     assert_eq!(
         range(
             &mut file,
@@ -1022,7 +1046,17 @@ fn external_mappings_follow_uvm_map_external_allocation() {
         ),
         0
     );
-    assert_eq!(mock.taken(), ["unmap_external 101 200000000 400000"]);
+    let mut freed = mock.taken();
+    freed.sort();
+    assert_eq!(
+        freed,
+        [
+            "unmap_external 101 200000000 1000",
+            "unmap_external 101 200001000 ff000",
+            "unmap_external 101 200100000 10000",
+            "unmap_external 101 200110000 1f0000",
+        ]
+    );
 }
 
 #[test]

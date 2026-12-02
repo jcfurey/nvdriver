@@ -107,7 +107,7 @@ pub fn init_request(page: &mut [u8], s: &SystemInfo, sequence: u64) -> Result<()
     word(kv(0, 0x0070, 1))?; // HOST_ARCH_X86_64
     word(kv(0, 0x0071, 1))?; // HOST_OS_TYPE_UNIX
     word(kv(1, 0x0010, 2))?;
-    word((0x1000u64 << 32) | 0x88000)?;
+    word(u64::from(s.pci_config_mirror_size) << 32 | u64::from(s.pci_config_mirror_base))?;
     word(kv(2, 0x1032, 1))?;
     word(s.max_user_va)?;
     word(kv(

@@ -62,7 +62,7 @@ static REGISTRY: Global = Global(UnsafeCell::new(State {
     slots: [Slot::EMPTY; MAX_GPUS],
     next_generation: 1,
 }));
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_gpu_registry_lock() -> usize;
     fn nv_rs_gpu_registry_unlock(flags: usize);
 }
@@ -123,15 +123,17 @@ pub fn key_for(lease: &GpuLease) -> Result<Key, i32> {
 /// a final IRQ-context DMA cleanup is not supported. No hardware-ready guarantee
 /// or GPU operation lock is granted. Never hold this registry lock across IO.
 pub unsafe fn acquire(key: Key) -> Result<GpuLease, i32> {
-    if !key.valid() {
-        return Err(-22);
+    unsafe {
+        if !key.valid() {
+            return Err(-22);
+        }
+        let mut lock = Locked::acquire();
+        let slot = &lock.state().slots[key.index as usize];
+        if slot.gpu.is_null() || slot.generation != key.generation {
+            return Err(-19);
+        }
+        GpuLease::acquire_pinned(slot.gpu)
     }
-    let mut lock = Locked::acquire();
-    let slot = &lock.state().slots[key.index as usize];
-    if slot.gpu.is_null() || slot.generation != key.generation {
-        return Err(-19);
-    }
-    GpuLease::acquire_pinned(slot.gpu)
 }
 /// # Safety
 /// Exclusive probe owns the managed GPU's driver base and its same PCI lease.
@@ -139,84 +141,88 @@ pub unsafe fn acquire(key: Key) -> Result<GpuLease, i32> {
 /// storage, not user input. out is independent writable Key storage, disjoint
 /// from GPU/PCI/registry memory. Publishing is lifetime registration only.
 /// Failure preserves out, including an existing retirement credential.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_registry_publish(
     gpu: *mut KernelGpu,
     pci: *mut c_void,
     out: *mut Key,
 ) -> i32 {
-    if gpu.is_null()
-        || pci.is_null()
-        || out.is_null()
-        || !(out as usize).is_multiple_of(core::mem::align_of::<Key>())
-    {
-        return -22;
-    }
-    let lease = match GpuLease::acquire_pinned(gpu) {
-        Ok(l) => l,
-        Err(e) => return e,
-    };
-    if !lease.matches_pci(pci) {
-        return -18;
-    }
-    let mut lock = Locked::acquire();
-    if let Err(e) = lease.identity() {
-        return e;
-    }
-    let state = lock.state();
-    if state
-        .slots
-        .iter()
-        .any(|s| s.gpu == gpu || (!s.gpu.is_null() && s.pci == pci))
-    {
-        return -17;
-    }
-    let Some(index) = state.slots.iter().position(|s| s.gpu.is_null()) else {
-        return -28;
-    };
-    let generation = state.next_generation;
-    let Some(next) = generation.checked_add(1) else {
-        return -75;
-    };
-    state.next_generation = next;
-    state.slots[index] = Slot {
-        gpu,
-        pci,
-        generation,
-    };
-    ptr::write(
-        out,
-        Key {
-            index: index as u32,
-            reserved: 0,
+    unsafe {
+        if gpu.is_null()
+            || pci.is_null()
+            || out.is_null()
+            || !(out as usize).is_multiple_of(core::mem::align_of::<Key>())
+        {
+            return -22;
+        }
+        let lease = match GpuLease::acquire_pinned(gpu) {
+            Ok(l) => l,
+            Err(e) => return e,
+        };
+        if !lease.matches_pci(pci) {
+            return -18;
+        }
+        let mut lock = Locked::acquire();
+        if let Err(e) = lease.identity() {
+            return e;
+        }
+        let state = lock.state();
+        if state
+            .slots
+            .iter()
+            .any(|s| s.gpu == gpu || (!s.gpu.is_null() && s.pci == pci))
+        {
+            return -17;
+        }
+        let Some(index) = state.slots.iter().position(|s| s.gpu.is_null()) else {
+            return -28;
+        };
+        let generation = state.next_generation;
+        let Some(next) = generation.checked_add(1) else {
+            return -75;
+        };
+        state.next_generation = next;
+        state.slots[index] = Slot {
+            gpu,
+            pci,
             generation,
-        },
-    );
-    0
+        };
+        ptr::write(
+            out,
+            Key {
+                index: index as u32,
+                reserved: 0,
+                generation,
+            },
+        );
+        0
+    }
 }
 /// # Safety
 /// Caller retains the managed driver base. Hardware/IRQ/deferred users must be
 /// quiesced before base release, as for owner_remove. This makes the GPU removed
 /// and unpublishes its key under one registry lock; it does not free the base.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_registry_retire(gpu: *mut KernelGpu, key: *const Key) -> i32 {
-    if gpu.is_null()
-        || key.is_null()
-        || !(key as usize).is_multiple_of(core::mem::align_of::<Key>())
-    {
-        return -22;
+    unsafe {
+        if gpu.is_null()
+            || key.is_null()
+            || !(key as usize).is_multiple_of(core::mem::align_of::<Key>())
+        {
+            return -22;
+        }
+        let key = ptr::read(key);
+        if !key.valid() {
+            return -22;
+        }
+        let mut lock = Locked::acquire();
+        let slot = &mut lock.state().slots[key.index as usize];
+        if slot.gpu != gpu || slot.generation != key.generation {
+            return -19;
+        }
+        gpu::nv_rs_gpu_mark_removed(gpu);
+        *slot = Slot::EMPTY;
+        0
     }
-    let key = ptr::read(key);
-    if !key.valid() {
-        return -22;
-    }
-    let mut lock = Locked::acquire();
-    let slot = &mut lock.state().slots[key.index as usize];
-    if slot.gpu != gpu || slot.generation != key.generation {
-        return -19;
-    }
-    gpu::nv_rs_gpu_mark_removed(gpu);
-    *slot = Slot::EMPTY;
-    0
 }
 const _: () = assert!(core::mem::size_of::<Key>() == 16);

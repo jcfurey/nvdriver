@@ -17,10 +17,13 @@ Checks:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
 RUST_OBJ = ROOT / "kernel-open/nvidia/nv-rust.o_binary"
@@ -37,27 +40,42 @@ def run(*args: str) -> str:
     return subprocess.check_output(args, text=True)
 
 
+@contextmanager
+def uncompressed_ko(path: Path) -> Iterator[Path]:
+    suffix = path.suffix
+    if suffix not in (".zst", ".xz", ".gz"):
+        yield path
+        return
+    cmd = {".zst": ["zstd", "-dc"], ".xz": ["xz", "-dc"], ".gz": ["gzip", "-dc"]}[suffix]
+    with tempfile.TemporaryDirectory(prefix="nvrs-ko-") as tmpdir:
+        out = Path(tmpdir) / path.stem
+        out.write_bytes(subprocess.check_output(cmd + [str(path)]))
+        yield out
+
+
 def parse_elf_symbols(path: Path) -> tuple[set[str], set[str]]:
     defined: set[str] = set()
     undefined: set[str] = set()
-    for line in run("readelf", "-sW", str(path)).splitlines():
-        parts = line.split()
-        if len(parts) < 8 or not parts[0].endswith(":"):
-            continue
-        bind, ndx, name = parts[4], parts[6], parts[7]
-        if ndx == "UND":
-            undefined.add(name)
-        elif bind == "GLOBAL":
-            defined.add(name)
+    with uncompressed_ko(path) as ko:
+        for line in run("readelf", "-sW", str(ko)).splitlines():
+            parts = line.split()
+            if len(parts) < 8 or not parts[0].endswith(":"):
+                continue
+            bind, ndx, name = parts[4], parts[6], parts[7]
+            if ndx == "UND":
+                undefined.add(name)
+            elif bind == "GLOBAL":
+                defined.add(name)
     return defined, undefined
 
 
 def parse_modversions(path: Path, option: str = "--dump-modversions") -> dict[str, str]:
     out: dict[str, str] = {}
-    for line in run("/sbin/modprobe", option, str(path)).splitlines():
-        parts = line.split()
-        if len(parts) == 2:
-            out[parts[1]] = parts[0]
+    with uncompressed_ko(path) as ko:
+        for line in run("/sbin/modprobe", option, str(ko)).splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                out[parts[1]] = parts[0]
     return out
 
 

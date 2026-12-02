@@ -976,8 +976,10 @@ pub struct Gv100PceLceTopoEntry {
 /// - Index 1: 2 sysmem links, 2 peers x 2 links: `expose_ce_mask = 0x3f`, GRCE shares LCE 2/3.
 /// - Index 2: 3 sysmem links, 1 peer x 3 links: `expose_ce_mask = 0x3f`, GRCE shares LCE 2/3.
 /// - Index 3: 3 sysmem links, 0 peers: `expose_ce_mask = 0x0f`, GRCE 0 shares LCE 1.
-/// - Index 4: 6-link SXM2 NVLink mesh (entry 13 + PCE8 bonded onto LCE 3): `expose_ce_mask = 0xff`.
-pub const GV100_PCE2LCE_TOPOLOGY_TABLE: [Gv100PceLceTopoEntry; 5] = [
+/// - Index 4: 6-link SXM2 NVLink mesh (3 peers x 2 links): `expose_ce_mask = 0xff`.
+/// - Index 5: Dual-V100 NV6 (1 peer x 6 links, `#165`): `pce2lce = [2, 3, 4, 4, 4, 4, 4, 5, 5]`
+///   so LCE 4 is backed by 5 PCEs (PCEs 2–6) and saturates all 6 NVLink 2.0 links (~144 GB/s).
+pub const GV100_PCE2LCE_TOPOLOGY_TABLE: [Gv100PceLceTopoEntry; 6] = [
     Gv100PceLceTopoEntry {
         sysmem_links: 0,
         max_links_per_peer: 0,
@@ -1022,6 +1024,15 @@ pub const GV100_PCE2LCE_TOPOLOGY_TABLE: [Gv100PceLceTopoEntry; 5] = [
         pce2lce: GV100_NVLINK_PCE2LCE,
         grce_config: GV100_NVLINK_GRCE,
         expose_ce_mask: 0xff,
+    },
+    Gv100PceLceTopoEntry {
+        sysmem_links: 0,
+        max_links_per_peer: 6,
+        num_peers: 1,
+        symmetric: true,
+        pce2lce: [2, 3, 4, 4, 4, 4, 4, 5, 5],
+        grce_config: GV100_NVLINK_GRCE,
+        expose_ce_mask: 0x3f,
     },
 ];
 
@@ -1309,5 +1320,10 @@ mod tests {
         // 6-link SXM2 mesh selects entry 4: expose_ce_mask=0xff.
         let sxm = select_gv100_pce2lce_topology(false, 0, 2, 3);
         assert_eq!(sxm.expose_ce_mask, 0xff);
+
+        // Dual-V100 NV6 (1 peer x 6 links, #165) selects entry 5: LCE 4 backed by 5 PCEs (2..6).
+        let nv6 = select_gv100_pce2lce_topology(false, 0, 6, 1);
+        assert_eq!(nv6.pce2lce, [2, 3, 4, 4, 4, 4, 4, 5, 5]);
+        assert_eq!(nv6.expose_ce_mask, 0x3f);
     }
 }

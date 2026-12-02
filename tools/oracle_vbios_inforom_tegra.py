@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """Unicorn binary oracle for Pillar 3D: InfoROM, VBIOS BIT/DCB, and Shared Tegra SoC
 descriptors against the original 580.178.04 `nv-kernel.o_binary`.
 

@@ -9,7 +9,7 @@ mod register_aperture;
 pub use architecture::{ArchitectureRegistry, GpuArchOwner};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::pf_construct::{self, Constructed, Identity, Io, Outcome, Profile};
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_process_context() -> bool;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
@@ -151,47 +151,49 @@ impl PfSoftware {
         base: NonZeroU64,
         architecture: GpuArchOwner,
     ) -> Result<(), (i32, Option<NvStatus>)> {
-        let matches = architecture
-            .logical_base()
-            .is_ok_and(|v| v.get() == identity.owner_9d0)
-            && architecture.key().is_ok_and(|key| {
-                key.architecture == profile.architecture
-                    && key.implementation == profile.implementation
-                    && key.hidrev == profile.hidrev
-                    && key.tegra_type == profile.tegra_type
+        unsafe {
+            let matches = architecture
+                .logical_base()
+                .is_ok_and(|v| v.get() == identity.owner_9d0)
+                && architecture.key().is_ok_and(|key| {
+                    key.architecture == profile.architecture
+                        && key.implementation == profile.implementation
+                        && key.hidrev == profile.hidrev
+                        && key.tegra_type == profile.tegra_type
+                });
+            let logical = base
+                .get()
+                .checked_add(0x10000)
+                .and_then(|v| v.checked_add(0xa0));
+            let buffers = core::ptr::addr_of_mut!((*out).buffers).cast::<Buffer>();
+            buffers.write(Buffer {
+                pointer: None,
+                bytes: pf_construct::GPU_BYTES,
+                logical: base,
             });
-        let logical = base
-            .get()
-            .checked_add(0x10000)
-            .and_then(|v| v.checked_add(0xa0));
-        let buffers = core::ptr::addr_of_mut!((*out).buffers).cast::<Buffer>();
-        buffers.write(Buffer {
-            pointer: None,
-            bytes: pf_construct::GPU_BYTES,
-            logical: base,
-        });
-        buffers.add(1).write(Buffer {
-            pointer: None,
-            bytes: 0xa0,
-            logical: NonZeroU64::new(base.get().saturating_add(0x10000)).unwrap_or(base),
-        });
-        buffers.add(2).write(Buffer {
-            pointer: None,
-            bytes: 0x2c,
-            logical: NonZeroU64::new(logical.unwrap_or(base.get())).unwrap_or(base),
-        });
-        core::ptr::addr_of_mut!((*out).constructed).write(None);
-        core::ptr::addr_of_mut!((*out).closed).write(false);
-        core::ptr::addr_of_mut!((*out).diagnostic).write(None);
-        core::ptr::addr_of_mut!((*out).architecture).write(Some(architecture));
-        core::ptr::addr_of_mut!((*out).primary_mapping).write(false);
-        core::ptr::addr_of_mut!((*out).register_aperture).write(None);
-        (&mut *out).populate_base(profile, identity, base)?;
-        if !matches {
-            (*out).constructed = None;
-            return Err((-22, Some(NvStatus(0x40))));
+            buffers.add(1).write(Buffer {
+                pointer: None,
+                bytes: 0xa0,
+                logical: NonZeroU64::new(base.get().saturating_add(0x10000)).unwrap_or(base),
+            });
+            buffers.add(2).write(Buffer {
+                pointer: None,
+                bytes: 0x2c,
+                logical: NonZeroU64::new(logical.unwrap_or(base.get())).unwrap_or(base),
+            });
+            core::ptr::addr_of_mut!((*out).constructed).write(None);
+            core::ptr::addr_of_mut!((*out).closed).write(false);
+            core::ptr::addr_of_mut!((*out).diagnostic).write(None);
+            core::ptr::addr_of_mut!((*out).architecture).write(Some(architecture));
+            core::ptr::addr_of_mut!((*out).primary_mapping).write(false);
+            core::ptr::addr_of_mut!((*out).register_aperture).write(None);
+            (&mut *out).populate_base(profile, identity, base)?;
+            if !matches {
+                (*out).constructed = None;
+                return Err((-22, Some(NvStatus(0x40))));
+            }
+            Ok(())
         }
-        Ok(())
     }
     /// Production path: retain an actual immutable Rust architecture owner and
     /// verify the constructor's9d0 identity and all four cached HAL factors.
@@ -470,18 +472,20 @@ impl PfSoftware {
     /// Same GPU operation/parent ownership is held; logical identifies the real
     /// retained SystemOs owner, and the caller retains its typed OsReference.
     pub unsafe fn attach_system_os(&mut self, logical: NonZeroU64) -> Result<(), i32> {
-        if self.closed || self.constructed.is_none() {
-            return Err(-19);
+        unsafe {
+            if self.closed || self.constructed.is_none() {
+                return Err(-19);
+            }
+            let pointer = self.buffers[0].pointer.ok_or(-19)?;
+            let bytes = core::slice::from_raw_parts(pointer.as_ptr().add(0x1e60), 8);
+            let old = u64::from_le_bytes(bytes.try_into().map_err(|_| -22)?);
+            if old != 0 && old != logical.get() {
+                return Err(-16);
+            }
+            Backend(self)
+                .store_gpu(0x1e60, 64, logical.get())
+                .map_err(|_| -22)
         }
-        let pointer = self.buffers[0].pointer.ok_or(-19)?;
-        let bytes = core::slice::from_raw_parts(pointer.as_ptr().add(0x1e60), 8);
-        let old = u64::from_le_bytes(bytes.try_into().map_err(|_| -22)?);
-        if old != 0 && old != logical.get() {
-            return Err(-16);
-        }
-        Backend(self)
-            .store_gpu(0x1e60, 64, logical.get())
-            .map_err(|_| -22)
     }
     /// Link this exact GPU's retained, typed Linux device context. This is
     /// GPU9d8, not the separate global OBJOS child at1e60.

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Recover the exact original status-table row used by error-init group10."""
 from pathlib import Path
 import hashlib,json,struct

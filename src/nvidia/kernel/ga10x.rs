@@ -11,7 +11,9 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use crate::ga10x_events::Events;
-use crate::ga10x_gsp::{self, Ga10xGsp, Heap, PciInfo, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EREMOTEIO};
+use crate::ga10x_gsp::{
+    self, Ga10xGsp, Heap, PciInfo, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EREMOTEIO,
+};
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
@@ -19,7 +21,7 @@ use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -68,6 +70,10 @@ pub(crate) struct Ga10xGpu {
     scratch: *mut u8,
     pub gr_size: [u32; GR_ENGINE_IDS],
     pub gr_align: [u32; GR_ENGINE_IDS],
+    /// `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCTX_COUNT` (`0x20800a2a` engine 0 offset `0x164`).
+    pub gr_max_subctx: u32,
+    /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_PER_SUBCTX_HEADER_SUPPORT` (`0x20800a48` engine 0).
+    pub gr_per_subctx_header: bool,
     /// The GPU's global GR buffers by PROMOTE_CTX id: BUNDLE_CB 3, PAGEPOOL 4, ATTRIBUTE_CB 5, RTV_CB 6 (video
     /// memory), FECS_EVENT 9 (system memory), PRIV_ACCESS_MAP 10, UNRESTRICTED_PRIV_ACCESS_MAP 11 (video memory).
     pub gr_global_pa: [u64; 12],
@@ -84,6 +90,66 @@ pub(crate) struct Ga10xGpu {
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    pub fn boot_id(&self) -> nv_rs_core::gpu::chip_arch::BootId {
+        if self.gsp.is_null() {
+            return nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0);
+        }
+        unsafe { (*self.gsp).boot_id }
+    }
+
+    /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
+    /// `kgraphicsGetMainCtxBufferSize_IMPL` + `kgrctxAlloc{MainCtx,Pm,Patch}Buffer_IMPL`:
+    /// `0x20800a32` (`gr_size[0]`, `gr_size[9]`, `gr_size[0x10]`), plus the per-subcontext header
+    /// pages (`align_up(main, 4K) + max_subctx * 4K`) when `0x20800a48` reports
+    /// `bPerSubctxHeaderSupported` and `0x20800a2a` (`+0x164`) reports `max_subctx`.
+    /// Falls back to architecture defaults only when a queried slot is 0.
+    pub fn ctx_sizes(&self) -> [u64; 3] {
+        let fallback = self
+            .boot_id()
+            .arch_family()
+            .map(crate::ga10x_objects::ctx_sizes_for_family)
+            .unwrap_or([0x19_6000, 0x1_1b00, 0x5000]);
+        let main = if self.gr_size[0] != 0 {
+            fw::main_ctx_buffer_size(
+                self.gr_size[0],
+                self.gr_max_subctx,
+                self.gr_per_subctx_header,
+            )
+        } else {
+            fallback[0]
+        };
+        let pick = |queried: u32, fb: u64| {
+            if queried != 0 {
+                u64::from(queried)
+            } else {
+                fb
+            }
+        };
+        [
+            main,
+            pick(self.gr_size[9], fallback[1]),
+            pick(self.gr_size[0x10], fallback[2]),
+        ]
+    }
+
+    /// Returns `(gpfifo_channel_class, gr_3d_class)` for golden context capture across all GSP-RM
+    /// generations (Turing through Blackwell/Rubin).
+    pub fn golden_classes(&self) -> (u32, u32) {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        let Some(profile) = self.boot_id().profile() else {
+            return (0xc56f, 0xc797);
+        };
+        match profile.family {
+            ArchFamily::Turing => (0xc46f, 0xc597),
+            ArchFamily::Ampere if profile.boot42_impl == 0x0 => (0xc56f, 0xc697),
+            ArchFamily::Ampere => (0xc56f, 0xc797),
+            ArchFamily::Ada => (0xc56f, 0xc997),
+            ArchFamily::Hopper => (0xc86f, 0xcb97),
+            ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => (0xc96f, 0xcd97),
+            _ => (0xc56f, 0xc797),
+        }
+    }
+
     fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
         if len > SCRATCH_BYTES {
             return Err(EINVAL);
@@ -240,22 +306,42 @@ impl Ga10xGpu {
     }
 
     /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` (0x20800a32): `engineContextBuffersInfo[8][0x1a]`
-    /// of { size, alignment }; GR0's kept. Then the global buffers.
+    /// of { size, alignment }; GR0's kept. Also queries `0x20800a2a` (`max_subctx` at `+0x164`) and
+    /// `0x20800a48` (`bPerSubctxHeaderSupported`) as in `kgraphicsLoadStaticInfo_KERNEL`. Then the global buffers.
     #[inline(never)]
     fn gr_buffer_info(&mut self) -> Result<(), i32> {
-        let mut p = crate::ga10x_mem::params(0x680)?;
+        let mut p = crate::ga10x_mem::params(0xe80)?;
         self.internal_control(0x2080_0a32, &mut p.get()[..0x680])?;
-        let b = p.get();
-        for i in 0..GR_ENGINE_IDS {
-            self.gr_size[i] = fw::rd32(b, 8 * i).unwrap_or(0);
-            self.gr_align[i] = fw::rd32(b, 8 * i + 4).unwrap_or(0);
+        {
+            let b = p.get();
+            for i in 0..GR_ENGINE_IDS {
+                self.gr_size[i] = fw::rd32(b, 8 * i).unwrap_or(0);
+                self.gr_align[i] = fw::rd32(b, 8 * i + 4).unwrap_or(0);
+            }
         }
+        {
+            let b = &mut p.get()[..0xe80];
+            fw::zero(b);
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            if self.rm_control(c, s, 0x2080_0a2a, b)? == 0 {
+                self.gr_max_subctx = fw::rd32(b, 0x164).unwrap_or(0);
+            }
+        }
+        {
+            let b = &mut p.get()[..8];
+            fw::zero(b);
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            if self.rm_control(c, s, 0x2080_0a48, b)? == 0 {
+                self.gr_per_subctx_header = fw::rd8(b, 0).unwrap_or(0) != 0;
+            }
+        }
+        let ctx = self.ctx_sizes();
         ga10x_gsp::note(
             self.pci,
             b"GR0 context buffers: main, PM, patch, FECS event\0",
-            u64::from(self.gr_size[0]),
-            u64::from(self.gr_size[9]),
-            u64::from(self.gr_size[0x10]),
+            ctx[0],
+            ctx[1],
+            ctx[2],
             u64::from(self.gr_size[0x17]),
         );
         const IDS: [usize; 6] = [3, 4, 5, 6, 10, 11];
@@ -431,7 +517,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads)
     slot.gpu_id.store(gpu_id, Ordering::SeqCst);
     let twin = SLOTS.iter().any(|o| {
-        !ptr::eq(o, slot) && o.state.load(Ordering::SeqCst) != FREE && o.gpu_id.load(Ordering::SeqCst) == gpu_id
+        !ptr::eq(o, slot)
+            && o.state.load(Ordering::SeqCst) != FREE
+            && o.gpu_id.load(Ordering::SeqCst) == gpu_id
     });
     if twin {
         slot.state.store(FREE, Ordering::Release);

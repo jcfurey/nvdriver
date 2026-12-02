@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Run original GR HAL selection in private CPU RAM; never access hardware."""
 from pathlib import Path
 import hashlib,json,struct,warnings

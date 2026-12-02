@@ -108,71 +108,76 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
         pce_mask: u16,
         mapper: M,
     ) -> Result<Self, Failure<M>> {
-        let mut owner = Self {
-            pool: None,
-            unmanaged: None,
-            handles: [None; 2],
-            pins: [None, None],
-            mappings: [None, None],
-            mapper: Some(ManuallyDrop::new(mapper)),
-            allocated: false,
-            mapped: [false; 2],
-            published: false,
-            closing: false,
-            closed: false,
-            bytes: policy::buffer_bytes(pce_mask),
-            gpu: Some(ManuallyDrop::new(gpu)),
-        };
-        let result = owner.prepare(pci, bits);
-        match result {
-            Ok(()) => Ok(owner),
-            Err(error) => Err(Failure { error, owner }),
+        unsafe {
+            let mut owner = Self {
+                pool: None,
+                unmanaged: None,
+                handles: [None; 2],
+                pins: [None, None],
+                mappings: [None, None],
+                mapper: Some(ManuallyDrop::new(mapper)),
+                allocated: false,
+                mapped: [false; 2],
+                published: false,
+                closing: false,
+                closed: false,
+                bytes: policy::buffer_bytes(pce_mask),
+                gpu: Some(ManuallyDrop::new(gpu)),
+            };
+            let result = owner.prepare(pci, bits);
+            match result {
+                Ok(()) => Ok(owner),
+                Err(error) => Err(Failure { error, owner }),
+            }
         }
     }
     unsafe fn prepare(&mut self, pci: *mut c_void, bits: u8) -> Result<(), Error> {
-        let gpu = self.gpu.as_ref().ok_or(Error::State)?;
-        if !gpu.matches_pci(pci) || !self.mapper.as_ref().ok_or(Error::State)?.matches_gpu(gpu) {
-            return Err(Error::Gpu(-22));
-        }
-        if gpu.identity().map_err(Error::Gpu)? != (0x14, 0) || !(32..=40).contains(&bits) {
-            return Err(Error::Gpu(-95));
-        }
-        let _operation = gpu.lock_register_io().map_err(Error::Gpu)?;
-        let backend = LinuxDma::from_owned_pci(pci, u32::from(bits)).map_err(Error::Backend)?;
-        self.pool = Some(
-            match Manager::new_retaining(
-                backend,
-                Constraints {
-                    dma_bits: bits,
-                    max_segment_bytes: 0x7000,
-                    segment_boundary_mask: u64::MAX,
-                },
-            ) {
-                Ok(pool) => pool,
-                Err((error, backend)) => {
-                    self.unmanaged = Some(backend);
-                    return Err(Error::Dma(error));
-                }
-            },
-        );
-        let pool = self.pool.as_mut().ok_or(Error::State)?;
-        for queue in 0..policy::RUNQUEUES {
-            let handle = match pool.allocate(u64::from(self.bytes), 4096) {
-                Ok(h) => h,
-                Err(f) => {
-                    self.handles[queue] = f.retained;
-                    return Err(Error::Dma(f.error));
-                }
-            };
-            self.handles[queue] = Some(handle);
-            for offset in (0..u64::from(self.bytes)).step_by(64) {
-                pool.write_cpu(handle, offset, &[0; 64])
-                    .map_err(Error::Dma)?;
+        unsafe {
+            let gpu = self.gpu.as_ref().ok_or(Error::State)?;
+            if !gpu.matches_pci(pci) || !self.mapper.as_ref().ok_or(Error::State)?.matches_gpu(gpu)
+            {
+                return Err(Error::Gpu(-22));
             }
-            pool.flush_system_memory(handle).map_err(Error::Dma)?;
+            if gpu.identity().map_err(Error::Gpu)? != (0x14, 0) || !(32..=40).contains(&bits) {
+                return Err(Error::Gpu(-95));
+            }
+            let _operation = gpu.lock_register_io().map_err(Error::Gpu)?;
+            let backend = LinuxDma::from_owned_pci(pci, u32::from(bits)).map_err(Error::Backend)?;
+            self.pool = Some(
+                match Manager::new_retaining(
+                    backend,
+                    Constraints {
+                        dma_bits: bits,
+                        max_segment_bytes: 0x7000,
+                        segment_boundary_mask: u64::MAX,
+                    },
+                ) {
+                    Ok(pool) => pool,
+                    Err((error, backend)) => {
+                        self.unmanaged = Some(backend);
+                        return Err(Error::Dma(error));
+                    }
+                },
+            );
+            let pool = self.pool.as_mut().ok_or(Error::State)?;
+            for queue in 0..policy::RUNQUEUES {
+                let handle = match pool.allocate(u64::from(self.bytes), 4096) {
+                    Ok(h) => h,
+                    Err(f) => {
+                        self.handles[queue] = f.retained;
+                        return Err(Error::Dma(f.error));
+                    }
+                };
+                self.handles[queue] = Some(handle);
+                for offset in (0..u64::from(self.bytes)).step_by(64) {
+                    pool.write_cpu(handle, offset, &[0; 64])
+                        .map_err(Error::Dma)?;
+                }
+                pool.flush_system_memory(handle).map_err(Error::Dma)?;
+            }
+            self.allocated = true;
+            Ok(())
         }
-        self.allocated = true;
-        Ok(())
     }
     /// Source580 maps lazily for the requested runqueue after allocating both
     /// buffers. Caller must not already hold the GPU operation lock.

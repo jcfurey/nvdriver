@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Whole original059665/059564 and Linux049822 CPU-instruction differential vectors."""
 from pathlib import Path
 import argparse,hashlib,json,struct,warnings

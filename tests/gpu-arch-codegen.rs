@@ -5,23 +5,23 @@ use core::{num::NonZeroU64, panic::PanicInfo};
 use gpu_arch::{ArchitectureRegistry, GpuArchOwner};
 use nv_rs_core::gpu::gpu_arch::Key;
 
-#[export_name = "NV_RS_AUDIT_ARCH_GET"]
+#[unsafe(export_name = "NV_RS_AUDIT_ARCH_GET")]
 pub fn get(registry: &mut ArchitectureRegistry<32>, key: Key) -> Result<GpuArchOwner, i32> {
     registry.get_or_create(key)
 }
-#[export_name = "NV_RS_AUDIT_ARCH_NEW"]
+#[unsafe(export_name = "NV_RS_AUDIT_ARCH_NEW")]
 pub fn new(namespace: NonZeroU64) -> ArchitectureRegistry<32> {
     ArchitectureRegistry::new(namespace)
 }
-#[export_name = "NV_RS_AUDIT_ARCH_CLOSE"]
+#[unsafe(export_name = "NV_RS_AUDIT_ARCH_CLOSE")]
 pub fn close(registry: &mut ArchitectureRegistry<32>) -> Result<(), i32> {
     registry.close()
 }
-#[export_name = "NV_RS_AUDIT_ARCH_REFERENCES"]
+#[unsafe(export_name = "NV_RS_AUDIT_ARCH_REFERENCES")]
 pub fn references(registry: &ArchitectureRegistry<32>) -> Result<bool, i32> {
     registry.has_external_references()
 }
-#[export_name = "NV_RS_AUDIT_ARCH_IMAGE"]
+#[unsafe(export_name = "NV_RS_AUDIT_ARCH_IMAGE")]
 pub fn image(owner: &GpuArchOwner) -> Result<u64, i32> {
     let base = owner.logical_base()?.get();
     let key = owner.key()?;

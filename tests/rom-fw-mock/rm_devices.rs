@@ -220,86 +220,88 @@ fn request(root: u32, parent: u32, class: u32) -> RmAlloc {
     }
 }
 pub unsafe fn check(lease: &gpu::GpuLease) {
-    let trace = Rc::new(RefCell::new(Trace::default()));
-    let registry = Registry {
-        lease: lease.try_clone().unwrap(),
-        trace: trace.clone(),
-    };
-    let mut rm = PerFileRm::<16, _>::with_backend(rm_devices::Devices::<_, 16>::new(registry));
-    let mut root = request(0, 0, 0x41);
-    assert_eq!(rm.allocate(&mut root, &mut []), NvStatus::OK);
-    let root = root.h_new;
-    let mut bytes = [0u8; 56];
-    bytes[4..8].copy_from_slice(&root.to_le_bytes());
-    bytes[48..52].copy_from_slice(&2u32.to_le_bytes());
-    let mut device = request(root, root, 0x80);
-    device.params = 1;
-    device.params_size = 56;
-    trace.borrow_mut().deny_access = true;
-    assert_eq!(rm.allocate(&mut device, &mut bytes), NvStatus(0x1b));
-    assert_eq!(rm.live_count(), 1);
-    assert_eq!(trace.borrow().groups, 0);
-    trace.borrow_mut().deny_access = false;
-    device.h_new = 0;
-    assert_eq!(rm.allocate(&mut device, &mut bytes), NvStatus::OK);
-    let mut count = [0u8; 4];
-    let mut control = RmControl {
-        h_client: root,
-        h_object: device.h_new,
-        cmd: 0x800280,
-        flags: 0,
-        params: 1,
-        params_size: 4,
-        status: 0,
-    };
-    assert_eq!(rm.control(&mut control, &mut count), NvStatus::OK);
-    assert_eq!(u32::from_le_bytes(count), 1);
-    control.cmd = 0x801402;
-    control.params_size = 3;
-    let mut caps = [0xff; 3];
-    assert_eq!(rm.control(&mut control, &mut caps), NvStatus::OK);
-    assert_eq!(caps, [0, 0, 0x60]);
-    control.cmd = 0x800292;
-    control.params_size = 804;
-    let mut classes = [0xa5; 804];
-    assert_eq!(rm.control(&mut control, &mut classes), NvStatus::OK);
-    assert_eq!(u32::from_le_bytes(classes[..4].try_into().unwrap()), 2);
-    assert_eq!(u32::from_le_bytes(classes[4..8].try_into().unwrap()), 0x80);
-    assert_eq!(
-        u32::from_le_bytes(classes[8..12].try_into().unwrap()),
-        0x90f1
-    );
-    assert!(classes[12..].iter().all(|b| *b == 0xa5));
-    let mut sub = request(root, device.h_new, 0x2080);
-    assert_eq!(rm.allocate(&mut sub, &mut []), NvStatus::OK);
-    assert_eq!(trace.borrow().groups, 2);
-    assert_eq!(trace.borrow().registered, 1);
-    assert_eq!(trace.borrow().actions, [2, 4]);
-    let mut duplicate = request(root, device.h_new, 0x2080);
-    assert_eq!(
-        rm.allocate(&mut duplicate, &mut []),
-        NvStatus::INSUFFICIENT_RESOURCES
-    );
-    assert_eq!(trace.borrow().groups, 2);
-    trace.borrow_mut().fail_close = true;
-    assert_eq!(rm.close(), Err(NvStatus(0x40)));
-    assert_eq!(rm.live_count(), 3);
-    assert_eq!(trace.borrow().groups, 2);
-    assert_eq!(trace.borrow().closed, 0);
-    trace.borrow_mut().fail_close = false;
-    assert_eq!(
-        rm.free(&mut RmFree {
-            h_root: root,
-            h_parent: 0,
+    unsafe {
+        let trace = Rc::new(RefCell::new(Trace::default()));
+        let registry = Registry {
+            lease: lease.try_clone().unwrap(),
+            trace: trace.clone(),
+        };
+        let mut rm = PerFileRm::<16, _>::with_backend(rm_devices::Devices::<_, 16>::new(registry));
+        let mut root = request(0, 0, 0x41);
+        assert_eq!(rm.allocate(&mut root, &mut []), NvStatus::OK);
+        let root = root.h_new;
+        let mut bytes = [0u8; 56];
+        bytes[4..8].copy_from_slice(&root.to_le_bytes());
+        bytes[48..52].copy_from_slice(&2u32.to_le_bytes());
+        let mut device = request(root, root, 0x80);
+        device.params = 1;
+        device.params_size = 56;
+        trace.borrow_mut().deny_access = true;
+        assert_eq!(rm.allocate(&mut device, &mut bytes), NvStatus(0x1b));
+        assert_eq!(rm.live_count(), 1);
+        assert_eq!(trace.borrow().groups, 0);
+        trace.borrow_mut().deny_access = false;
+        device.h_new = 0;
+        assert_eq!(rm.allocate(&mut device, &mut bytes), NvStatus::OK);
+        let mut count = [0u8; 4];
+        let mut control = RmControl {
+            h_client: root,
             h_object: device.h_new,
-            status: 0
-        }),
-        NvStatus::OK
-    );
-    assert_eq!(rm.live_count(), 1);
-    assert_eq!(trace.borrow().groups, 0);
-    assert_eq!(trace.borrow().closed, 1);
-    rm.close().unwrap();
-    drop(rm);
-    assert_eq!(super::fixture_module_pins(), 1);
+            cmd: 0x800280,
+            flags: 0,
+            params: 1,
+            params_size: 4,
+            status: 0,
+        };
+        assert_eq!(rm.control(&mut control, &mut count), NvStatus::OK);
+        assert_eq!(u32::from_le_bytes(count), 1);
+        control.cmd = 0x801402;
+        control.params_size = 3;
+        let mut caps = [0xff; 3];
+        assert_eq!(rm.control(&mut control, &mut caps), NvStatus::OK);
+        assert_eq!(caps, [0, 0, 0x60]);
+        control.cmd = 0x800292;
+        control.params_size = 804;
+        let mut classes = [0xa5; 804];
+        assert_eq!(rm.control(&mut control, &mut classes), NvStatus::OK);
+        assert_eq!(u32::from_le_bytes(classes[..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(classes[4..8].try_into().unwrap()), 0x80);
+        assert_eq!(
+            u32::from_le_bytes(classes[8..12].try_into().unwrap()),
+            0x90f1
+        );
+        assert!(classes[12..].iter().all(|b| *b == 0xa5));
+        let mut sub = request(root, device.h_new, 0x2080);
+        assert_eq!(rm.allocate(&mut sub, &mut []), NvStatus::OK);
+        assert_eq!(trace.borrow().groups, 2);
+        assert_eq!(trace.borrow().registered, 1);
+        assert_eq!(trace.borrow().actions, [2, 4]);
+        let mut duplicate = request(root, device.h_new, 0x2080);
+        assert_eq!(
+            rm.allocate(&mut duplicate, &mut []),
+            NvStatus::INSUFFICIENT_RESOURCES
+        );
+        assert_eq!(trace.borrow().groups, 2);
+        trace.borrow_mut().fail_close = true;
+        assert_eq!(rm.close(), Err(NvStatus(0x40)));
+        assert_eq!(rm.live_count(), 3);
+        assert_eq!(trace.borrow().groups, 2);
+        assert_eq!(trace.borrow().closed, 0);
+        trace.borrow_mut().fail_close = false;
+        assert_eq!(
+            rm.free(&mut RmFree {
+                h_root: root,
+                h_parent: 0,
+                h_object: device.h_new,
+                status: 0
+            }),
+            NvStatus::OK
+        );
+        assert_eq!(rm.live_count(), 1);
+        assert_eq!(trace.borrow().groups, 0);
+        assert_eq!(trace.borrow().closed, 1);
+        rm.close().unwrap();
+        drop(rm);
+        assert_eq!(super::fixture_module_pins(), 1);
+    }
 }

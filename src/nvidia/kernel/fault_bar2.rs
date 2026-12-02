@@ -143,14 +143,16 @@ impl<R, const N: usize> FaultBar2<R, N> {
     /// The target fault buffer has never been activated or published elsewhere.
     /// This creates actual coherent tables but does not authorize hardware use.
     pub unsafe fn initialize(&mut self, pci: *mut c_void, bits: u32) -> Result<(), Error> {
-        if self.phase != Phase::New {
-            return Err(Error::State);
+        unsafe {
+            if self.phase != Phase::New {
+                return Err(Error::State);
+            }
+            let result = self.build(pci, bits);
+            if result.is_err() {
+                self.phase = Phase::Failed;
+            }
+            result
         }
-        let result = self.build(pci, bits);
-        if result.is_err() {
-            self.phase = Phase::Failed;
-        }
-        result
     }
     /// Prepare both complete board windows using a real initialized-format plan.
     /// # Safety
@@ -164,116 +166,121 @@ impl<R, const N: usize> FaultBar2<R, N> {
         bits: u32,
         plan: BoardPlan,
     ) -> Result<(), Error> {
-        if self.phase != Phase::New {
-            return Err(Error::State);
-        }
-        let result = (|| {
-            if self.range.start != plan.hidden().start()
-                || self.range.end_exclusive != plan.hidden().end_exclusive()
-            {
-                return Err(Error::Board(bar2::Error::Window));
+        unsafe {
+            if self.phase != Phase::New {
+                return Err(Error::State);
             }
-            if self
-                .fault
-                .as_ref()
-                .ok_or(Error::State)?
-                .unpublished_logical_bytes()
-                .map_err(Error::Fault)?
-                != u64::from(plan.demand().nonreplayable_bytes())
-            {
-                return Err(Error::Board(bar2::Error::Demand));
+            let result = (|| {
+                if self.range.start != plan.hidden().start()
+                    || self.range.end_exclusive != plan.hidden().end_exclusive()
+                {
+                    return Err(Error::Board(bar2::Error::Window));
+                }
+                if self
+                    .fault
+                    .as_ref()
+                    .ok_or(Error::State)?
+                    .unpublished_logical_bytes()
+                    .map_err(Error::Fault)?
+                    != u64::from(plan.demand().nonreplayable_bytes())
+                {
+                    return Err(Error::Board(bar2::Error::Demand));
+                }
+                self.board = Some(plan);
+                self.build(pci, bits)
+            })();
+            if result.is_err() {
+                self.phase = Phase::Failed;
             }
-            self.board = Some(plan);
-            self.build(pci, bits)
-        })();
-        if result.is_err() {
-            self.phase = Phase::Failed;
+            result
         }
-        result
     }
     unsafe fn build(&mut self, pci: *mut c_void, bits: u32) -> Result<(), Error> {
-        let fault = self.fault.as_ref().ok_or(Error::State)?;
-        let extent = fault.unpublished_extent().map_err(Error::Fault)?;
-        // Full49-bit4K formats are implemented. No truncated BAR2 root shape is
-        // inferred from a hidden range; installation still validates that shape.
-        if self.range.end_exclusive > 1u64 << 49 {
-            return Err(Error::Range(VaError::InvalidRange));
-        }
-        self.extent = Some(extent);
-        self.space = Some(
-            VaSpace::new(self.range.start, self.range.end_exclusive, 4096).map_err(Error::Range)?,
-        );
-        let reservation = self
-            .space
-            .as_mut()
-            .ok_or(Error::State)?
-            .allocate(extent.1, 4096)
-            .map_err(Error::Range)?;
-        self.reservation = Some(reservation);
-        self.phase = Phase::Reserved;
-        let backend = fault.bar2_table_backend(pci, bits).map_err(Error::Fault)?;
-        let manager = match Manager::<_, N>::new_retaining(
-            backend,
-            Constraints {
-                dma_bits: bits as u8,
-                max_segment_bytes: 4096,
-                segment_boundary_mask: u64::MAX,
-            },
-        ) {
-            Ok(m) => m,
-            Err((error, backend)) => {
-                self.pending_dma = Some(backend);
-                return Err(Error::Dma(error));
+        unsafe {
+            let fault = self.fault.as_ref().ok_or(Error::State)?;
+            let extent = fault.unpublished_extent().map_err(Error::Fault)?;
+            // Full49-bit4K formats are implemented. No truncated BAR2 root shape is
+            // inferred from a hidden range; installation still validates that shape.
+            if self.range.end_exclusive > 1u64 << 49 {
+                return Err(Error::Range(VaError::InvalidRange));
             }
-        };
-        self.root = Some(UnpublishedRoot::uninitialized(
-            manager,
-            Architecture::Volta,
-            false,
-        ));
-        self.phase = Phase::Building;
-        self.root
-            .as_mut()
-            .ok_or(Error::State)?
-            .initialize()
-            .map_err(Error::Tables)?;
-        if let Some(plan) = self.board {
-            for window in [plan.visible(), Some(plan.hidden())].into_iter().flatten() {
-                for va in (window.start()..window.end_exclusive()).step_by(4096) {
-                    self.root
-                        .as_mut()
-                        .ok_or(Error::State)?
-                        .sparsify_4k(va)
-                        .map_err(Error::Tables)?;
-                    self.sparse_pages += 1;
+            self.extent = Some(extent);
+            self.space = Some(
+                VaSpace::new(self.range.start, self.range.end_exclusive, 4096)
+                    .map_err(Error::Range)?,
+            );
+            let reservation = self
+                .space
+                .as_mut()
+                .ok_or(Error::State)?
+                .allocate(extent.1, 4096)
+                .map_err(Error::Range)?;
+            self.reservation = Some(reservation);
+            self.phase = Phase::Reserved;
+            let backend = fault.bar2_table_backend(pci, bits).map_err(Error::Fault)?;
+            let manager = match Manager::<_, N>::new_retaining(
+                backend,
+                Constraints {
+                    dma_bits: bits as u8,
+                    max_segment_bytes: 4096,
+                    segment_boundary_mask: u64::MAX,
+                },
+            ) {
+                Ok(m) => m,
+                Err((error, backend)) => {
+                    self.pending_dma = Some(backend);
+                    return Err(Error::Dma(error));
                 }
-            }
-        }
-        for offset in (0..extent.1).step_by(4096) {
-            // Selected sysmem/format2 fault template: valid, coherent aperture,
-            // no kind/RO/atomic-disable bits. Actual GV100 cache property is
-            // verified from original005794 (byte468==1 for chipindex0x23).
-            let pte = Pte {
-                address: extent.0 + offset,
-                aperture: Aperture::SystemCoherent,
-                protection: Protection::ReadWriteAtomic,
-                cached: false,
-                access_counters_disabled: false,
             };
+            self.root = Some(UnpublishedRoot::uninitialized(
+                manager,
+                Architecture::Volta,
+                false,
+            ));
+            self.phase = Phase::Building;
             self.root
                 .as_mut()
                 .ok_or(Error::State)?
-                .map_4k(reservation.start + offset, pte)
+                .initialize()
                 .map_err(Error::Tables)?;
-            self.mapped_pages += 1;
+            if let Some(plan) = self.board {
+                for window in [plan.visible(), Some(plan.hidden())].into_iter().flatten() {
+                    for va in (window.start()..window.end_exclusive()).step_by(4096) {
+                        self.root
+                            .as_mut()
+                            .ok_or(Error::State)?
+                            .sparsify_4k(va)
+                            .map_err(Error::Tables)?;
+                        self.sparse_pages += 1;
+                    }
+                }
+            }
+            for offset in (0..extent.1).step_by(4096) {
+                // Selected sysmem/format2 fault template: valid, coherent aperture,
+                // no kind/RO/atomic-disable bits. Actual GV100 cache property is
+                // verified from original005794 (byte468==1 for chipindex0x23).
+                let pte = Pte {
+                    address: extent.0 + offset,
+                    aperture: Aperture::SystemCoherent,
+                    protection: Protection::ReadWriteAtomic,
+                    cached: false,
+                    access_counters_disabled: false,
+                };
+                self.root
+                    .as_mut()
+                    .ok_or(Error::State)?
+                    .map_4k(reservation.start + offset, pte)
+                    .map_err(Error::Tables)?;
+                self.mapped_pages += 1;
+            }
+            self.fault
+                .as_ref()
+                .ok_or(Error::State)?
+                .unpublished_extent()
+                .map_err(Error::Fault)?;
+            self.phase = Phase::Staged;
+            Ok(())
         }
-        self.fault
-            .as_ref()
-            .ok_or(Error::State)?
-            .unpublished_extent()
-            .map_err(Error::Fault)?;
-        self.phase = Phase::Staged;
-        Ok(())
     }
     /// Prepare the exact039298 BAR2 instance in actual coherent DMA memory.
     /// # Safety
@@ -282,78 +289,82 @@ impl<R, const N: usize> FaultBar2<R, N> {
     /// coherent, GPU-volatile system-memory PDB backing (not a VRAM descriptor).
     /// The actual format object and complete board plan must already be present.
     pub unsafe fn prepare_instance(&mut self, pci: *mut c_void, bits: u32) -> Result<(), Error> {
-        if self.phase != Phase::Staged || self.instance.is_some() {
-            return Err(Error::State);
+        unsafe {
+            if self.phase != Phase::Staged || self.instance.is_some() {
+                return Err(Error::State);
+            }
+            let result = self.build_instance(pci, bits);
+            if result.is_err() {
+                self.phase = Phase::Failed;
+            }
+            result
         }
-        let result = self.build_instance(pci, bits);
-        if result.is_err() {
-            self.phase = Phase::Failed;
-        }
-        result
     }
     unsafe fn build_instance(&mut self, pci: *mut c_void, bits: u32) -> Result<(), Error> {
-        let plan = self.board.ok_or(Error::State)?;
-        let root_address = self
-            .root
-            .as_ref()
-            .ok_or(Error::State)?
-            .dma_address()
-            .map_err(Error::Tables)?;
-        let backend = self
-            .fault
-            .as_ref()
-            .ok_or(Error::State)?
-            .bar2_table_backend(pci, bits)
-            .map_err(Error::Fault)?;
-        let manager = match Manager::<_, 1>::new_retaining(
-            backend,
-            Constraints {
-                dma_bits: bits as u8,
-                max_segment_bytes: 4096,
-                segment_boundary_mask: u64::MAX,
-            },
-        ) {
-            Ok(manager) => manager,
-            Err((error, backend)) => {
-                self.pending_instance_dma = Some(backend);
-                return Err(Error::Dma(error));
-            }
-        };
-        self.instance = Some(LinuxInstance::new(manager));
-        let instance = self.instance.as_mut().ok_or(Error::State)?;
-        instance.initialize().map_err(Error::Instance)?;
-        let pdb = ramin::encode_pdb(
-            Some(RootDescriptor {
-                dma_address: root_address,
-                aperture: ramin::Aperture::SystemCoherent,
-                volatile: true,
-            }),
-            Target::Base,
-            false,
-            BaseFeatures {
-                version2: plan.format().version() == 2,
-                big_page_64k: plan.format().big_page_size() == 65536,
-            },
-        )
-        .map_err(Error::Ramin)?;
-        instance
-            .commit(Update {
-                pdb,
-                va_limit: Some(VaLimit {
-                    offset: 0x208,
-                    value: plan.va_limit() | 4095,
+        unsafe {
+            let plan = self.board.ok_or(Error::State)?;
+            let root_address = self
+                .root
+                .as_ref()
+                .ok_or(Error::State)?
+                .dma_address()
+                .map_err(Error::Tables)?;
+            let backend = self
+                .fault
+                .as_ref()
+                .ok_or(Error::State)?
+                .bar2_table_backend(pci, bits)
+                .map_err(Error::Fault)?;
+            let manager = match Manager::<_, 1>::new_retaining(
+                backend,
+                Constraints {
+                    dma_bits: bits as u8,
+                    max_segment_bytes: 4096,
+                    segment_boundary_mask: u64::MAX,
+                },
+            ) {
+                Ok(manager) => manager,
+                Err((error, backend)) => {
+                    self.pending_instance_dma = Some(backend);
+                    return Err(Error::Dma(error));
+                }
+            };
+            self.instance = Some(LinuxInstance::new(manager));
+            let instance = self.instance.as_mut().ok_or(Error::State)?;
+            instance.initialize().map_err(Error::Instance)?;
+            let pdb = ramin::encode_pdb(
+                Some(RootDescriptor {
+                    dma_address: root_address,
+                    aperture: ramin::Aperture::SystemCoherent,
+                    volatile: true,
                 }),
-                ats: None,
-                magic: None,
-            })
-            .map_err(Error::Instance)?;
-        instance.flush_system_memory().map_err(Error::Instance)?;
-        self.fault
-            .as_ref()
-            .ok_or(Error::State)?
-            .unpublished_extent()
-            .map_err(Error::Fault)?;
-        Ok(())
+                Target::Base,
+                false,
+                BaseFeatures {
+                    version2: plan.format().version() == 2,
+                    big_page_64k: plan.format().big_page_size() == 65536,
+                },
+            )
+            .map_err(Error::Ramin)?;
+            instance
+                .commit(Update {
+                    pdb,
+                    va_limit: Some(VaLimit {
+                        offset: 0x208,
+                        value: plan.va_limit() | 4095,
+                    }),
+                    ats: None,
+                    magic: None,
+                })
+                .map_err(Error::Instance)?;
+            instance.flush_system_memory().map_err(Error::Instance)?;
+            self.fault
+                .as_ref()
+                .ok_or(Error::State)?
+                .unpublished_extent()
+                .map_err(Error::Fault)?;
+            Ok(())
+        }
     }
     pub fn sparse_pages(&self) -> u64 {
         self.sparse_pages
@@ -411,65 +422,67 @@ impl<R, const N: usize> FaultBar2<R, N> {
     /// TLB/sysmembar/CPU-visible scratch setup. Keep this owner on this task while
     /// its operation guard is retained; do not recursively acquire that lock.
     pub unsafe fn issue_bind(&mut self, mode: BindMode, gpu: GpuId) -> Result<(), Error> {
-        if self.phase != Phase::Frozen
-            || self.board.is_none()
-            || self.pins.is_none()
-            || self.instance_pin.is_none()
-            || self.bind_registers.is_some()
-            || self.tlb_registers.is_some()
-        {
-            return Err(Error::State);
-        }
-        if (mode == BindMode::Virtual && self.bind.is_some())
-            || (mode == BindMode::Physical && self.bind.is_none())
-        {
-            return Err(Error::State);
-        }
-        let location = if mode == BindMode::Virtual {
-            Some(bar2::InstanceLocation {
-                address: self.unpublished_instance_address()?,
-                aperture: ramin::Aperture::SystemCoherent,
-            })
-        } else {
-            None
-        };
-        let word = bar2::encode_bind(mode, location).map_err(Error::Board)?;
-        let registers = self
-            .fault
-            .as_ref()
-            .ok_or(Error::State)?
-            .bar2_registers()
-            .map_err(Error::Fault)?;
-        self.bind_registers = Some(registers);
-        self.bind = Some(BindProgress {
-            mode,
-            phase: BindPhase::WriteAttempted,
-            word,
-            gpu,
-            remaining: 0,
-            last_timeout: NvStatus::OK,
-            failure: None,
-        });
-        let result = (|| {
-            self.bind_registers
-                .as_mut()
+        unsafe {
+            if self.phase != Phase::Frozen
+                || self.board.is_none()
+                || self.pins.is_none()
+                || self.instance_pin.is_none()
+                || self.bind_registers.is_some()
+                || self.tlb_registers.is_some()
+            {
+                return Err(Error::State);
+            }
+            if (mode == BindMode::Virtual && self.bind.is_some())
+                || (mode == BindMode::Physical && self.bind.is_none())
+            {
+                return Err(Error::State);
+            }
+            let location = if mode == BindMode::Virtual {
+                Some(bar2::InstanceLocation {
+                    address: self.unpublished_instance_address()?,
+                    aperture: ramin::Aperture::SystemCoherent,
+                })
+            } else {
+                None
+            };
+            let word = bar2::encode_bind(mode, location).map_err(Error::Board)?;
+            let registers = self
+                .fault
+                .as_ref()
                 .ok_or(Error::State)?
-                .write(0x1714, word)
-                .map_err(|code| Error::Fault(fault_owner::Error::Gpu(code)))?;
-            // Linux's actual full mb is stronger than original WC sfence; it
-            // does not claim that the bind or prior GPU memory accesses finished.
-            self.fault
-                .as_mut()
-                .ok_or(Error::State)?
-                .flush_bar2_cpu_writes()
+                .bar2_registers()
                 .map_err(Error::Fault)?;
-            self.bind.as_mut().ok_or(Error::State)?.phase = BindPhase::Fenced;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            self.fail_bind(error);
+            self.bind_registers = Some(registers);
+            self.bind = Some(BindProgress {
+                mode,
+                phase: BindPhase::WriteAttempted,
+                word,
+                gpu,
+                remaining: 0,
+                last_timeout: NvStatus::OK,
+                failure: None,
+            });
+            let result = (|| {
+                self.bind_registers
+                    .as_mut()
+                    .ok_or(Error::State)?
+                    .write(0x1714, word)
+                    .map_err(|code| Error::Fault(fault_owner::Error::Gpu(code)))?;
+                // Linux's actual full mb is stronger than original WC sfence; it
+                // does not claim that the bind or prior GPU memory accesses finished.
+                self.fault
+                    .as_mut()
+                    .ok_or(Error::State)?
+                    .flush_bar2_cpu_writes()
+                    .map_err(Error::Fault)?;
+                self.bind.as_mut().ok_or(Error::State)?.phase = BindPhase::Fenced;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.fail_bind(error);
+            }
+            result
         }
-        result
     }
     pub fn bind_progress(&self) -> Option<&BindProgress> {
         self.bind.as_ref()
@@ -579,34 +592,36 @@ impl<R, const N: usize> FaultBar2<R, N> {
         timing: &mut T,
         session: &mut Session,
     ) -> Result<(), Error> {
-        let bind = self.bind.ok_or(Error::State)?;
-        if self.phase != Phase::Frozen
-            || bind.mode != BindMode::Virtual
-            || bind.phase != BindPhase::Complete
-            || self.bind_registers.is_some()
-            || self.tlb.is_some()
-            || self.tlb_registers.is_some()
-            || self.pins.is_none()
-            || self.instance_pin.is_none()
-        {
-            return Err(Error::State);
+        unsafe {
+            let bind = self.bind.ok_or(Error::State)?;
+            if self.phase != Phase::Frozen
+                || bind.mode != BindMode::Virtual
+                || bind.phase != BindPhase::Complete
+                || self.bind_registers.is_some()
+                || self.tlb.is_some()
+                || self.tlb_registers.is_some()
+                || self.pins.is_none()
+                || self.instance_pin.is_none()
+            {
+                return Err(Error::State);
+            }
+            let operation =
+                rm_tlb::Invalidate::coherent_root(bind.gpu, self.unpublished_root_address()?)
+                    .map_err(Error::Tlb)?;
+            let registers = self
+                .fault
+                .as_ref()
+                .ok_or(Error::State)?
+                .bar2_registers()
+                .map_err(Error::Fault)?;
+            self.tlb_registers = Some(registers);
+            self.tlb = Some(operation);
+            self.tlb
+                .as_mut()
+                .ok_or(Error::State)?
+                .begin(timing, session)
+                .map_err(Error::Tlb)
         }
-        let operation =
-            rm_tlb::Invalidate::coherent_root(bind.gpu, self.unpublished_root_address()?)
-                .map_err(Error::Tlb)?;
-        let registers = self
-            .fault
-            .as_ref()
-            .ok_or(Error::State)?
-            .bar2_registers()
-            .map_err(Error::Fault)?;
-        self.tlb_registers = Some(registers);
-        self.tlb = Some(operation);
-        self.tlb
-            .as_mut()
-            .ok_or(Error::State)?
-            .begin(timing, session)
-            .map_err(Error::Tlb)
     }
     pub fn tlb_phase(&self) -> Option<rm_tlb::Phase> {
         self.tlb.as_ref().map(rm_tlb::Invalidate::phase)
@@ -742,36 +757,38 @@ impl<R, const N: usize> FaultBar2<R, N> {
     /// fault producer reference before thaw. IRQ/deferred users must be joined.
     /// A CPU fence, BAR2 bind issuance or soft removal flag is not completion.
     pub unsafe fn thaw_after_gpu_quiescence(&mut self) -> Result<(), Error> {
-        self.bind_registers = None;
-        self.tlb_registers = None;
-        if let Some(pin) = self.instance_pin.take() {
-            match self
-                .instance
-                .as_mut()
-                .ok_or(Error::State)?
-                .thaw_after_gpu_quiescence(pin)
-            {
-                Ok(()) => {}
-                Err((error, pin)) => {
-                    self.instance_pin = Some(pin);
-                    return Err(Error::Instance(error));
+        unsafe {
+            self.bind_registers = None;
+            self.tlb_registers = None;
+            if let Some(pin) = self.instance_pin.take() {
+                match self
+                    .instance
+                    .as_mut()
+                    .ok_or(Error::State)?
+                    .thaw_after_gpu_quiescence(pin)
+                {
+                    Ok(()) => {}
+                    Err((error, pin)) => {
+                        self.instance_pin = Some(pin);
+                        return Err(Error::Instance(error));
+                    }
                 }
             }
-        }
-        let pins = self.pins.take().ok_or(Error::State)?;
-        match self
-            .root
-            .as_mut()
-            .ok_or(Error::State)?
-            .thaw_after_gpu_quiescence(pins)
-        {
-            Ok(()) => {
-                self.phase = Phase::Staged;
-                Ok(())
-            }
-            Err(error) => {
-                self.pins = Some(error.pins);
-                Err(Error::Tables(error.error))
+            let pins = self.pins.take().ok_or(Error::State)?;
+            match self
+                .root
+                .as_mut()
+                .ok_or(Error::State)?
+                .thaw_after_gpu_quiescence(pins)
+            {
+                Ok(()) => {
+                    self.phase = Phase::Staged;
+                    Ok(())
+                }
+                Err(error) => {
+                    self.pins = Some(error.pins);
+                    Err(Error::Tables(error.error))
+                }
             }
         }
     }

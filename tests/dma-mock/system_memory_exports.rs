@@ -19,11 +19,13 @@ mod gpu {
     }
     impl GpuLease {
         pub unsafe fn acquire_pinned(gpu: *mut KernelGpu) -> Result<Self, i32> {
-            if gpu.is_null() {
-                return Err(-22);
+            unsafe {
+                if gpu.is_null() {
+                    return Err(-22);
+                }
+                (*gpu).references.fetch_add(1, Ordering::SeqCst);
+                Ok(Self { gpu })
             }
-            (*gpu).references.fetch_add(1, Ordering::SeqCst);
-            Ok(Self { gpu })
         }
         pub fn matches_pci(&self, pci: *mut core::ffi::c_void) -> bool {
             unsafe { (*self.gpu).pci == pci }
@@ -44,7 +46,7 @@ use core::{
     ffi::c_void,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-extern "C" {
+unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_live_dma() -> u32;

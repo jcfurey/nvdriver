@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Emulate original exact580 channel predicates with register/lookup/log calls intercepted.
 No GPU or native target execution. Relocations are linked into an isolated Unicorn memory image.
 """

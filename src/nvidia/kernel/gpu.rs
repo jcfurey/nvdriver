@@ -8,7 +8,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use nv_rs_core::hardware::{self, BootRegisters};
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_pci_power_get(pci: *mut c_void) -> i32;
     fn nv_rs_pci_power_put(pci: *mut c_void);
     fn nv_rs_gpu_module_get() -> bool;
@@ -169,7 +169,10 @@ impl PmState {
             Err(_) => 0,
         };
         let prev = self.flags.load(Ordering::Acquire);
-        self.flags.store((prev & !(0x3 << 16)) | ((mode & 0x3) << 16), Ordering::Release);
+        self.flags.store(
+            (prev & !(0x3 << 16)) | ((mode & 0x3) << 16),
+            Ordering::Release,
+        );
         mode
     }
 
@@ -204,9 +207,9 @@ impl PmState {
         }
         let cur = self.flags.load(Ordering::Acquire);
         if cur & PM_FLAG_SUSPENDED != 0 {
-            let incremented = self
-                .suspend_count
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+            let incremented =
+                self.suspend_count
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
             return match incremented {
                 Ok(_) => Ok(SuspendDecision::Nested),
                 Err(_) => Err(-75),
@@ -336,15 +339,17 @@ impl GpuLease {
         guard: &mut LockedGpuRegisters,
         owner: SoftwareOwner,
     ) -> Result<(), (i32, SoftwareOwner)> {
-        if !guard.matches_gpu(self) {
-            return Err((-19, owner));
+        unsafe {
+            if !guard.matches_gpu(self) {
+                return Err((-19, owner));
+            }
+            let slot = &mut *(*self.raw.as_ptr()).software.get();
+            if slot.is_some() {
+                return Err((-17, owner));
+            }
+            *slot = Some(owner);
+            Ok(())
         }
-        let slot = &mut *(*self.raw.as_ptr()).software.get();
-        if slot.is_some() {
-            return Err((-17, owner));
-        }
-        *slot = Some(owner);
-        Ok(())
     }
     /// # Safety
     /// Same scoped-exclusive operation contract as install_software. The
@@ -354,14 +359,16 @@ impl GpuLease {
         guard: &mut LockedGpuRegisters,
         operations: &'static SoftwareOperations,
     ) -> Result<NonNull<c_void>, i32> {
-        if !guard.matches_gpu(self) || self.removed() {
-            return Err(-19);
+        unsafe {
+            if !guard.matches_gpu(self) || self.removed() {
+                return Err(-19);
+            }
+            let owner = (&*(*self.raw.as_ptr()).software.get()).as_ref().ok_or(-2)?;
+            if !core::ptr::eq(owner.operations, operations) {
+                return Err(-22);
+            }
+            Ok(owner.allocation)
         }
-        let owner = (&*(*self.raw.as_ptr()).software.get()).as_ref().ok_or(-2)?;
-        if !core::ptr::eq(owner.operations, operations) {
-            return Err(-22);
-        }
-        Ok(owner.allocation)
     }
     /// Exact retained storage identity, including probe generation. Two live
     /// leases prevent either allocation from being freed/reused. This grants
@@ -419,41 +426,43 @@ impl GpuLease {
     /// Caller executes in an active module context (file/probe/removal, or an
     /// exit-joined worker); release of the final module reference occurs there.
     pub unsafe fn acquire_pinned(storage: *mut KernelGpu) -> Result<Self, i32> {
-        if !valid(storage) {
-            return Err(-22);
-        }
-        if !nv_rs_gpu_module_get() {
-            return Err(-19);
-        }
-        let counter = &*ptr::addr_of!((*storage).lifetime);
-        let acquired = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-            if state & (REMOVED | CLOSED) != 0
-                || state & REFERENCES == 0
-                || state & REFERENCES == REFERENCES
-            {
-                None
-            } else {
-                Some(state + 1)
+        unsafe {
+            if !valid(storage) {
+                return Err(-22);
             }
-        });
-        if let Err(state) = acquired {
-            nv_rs_gpu_module_put();
-            return Err(
-                if state & (REMOVED | CLOSED) != 0 || state & REFERENCES == 0 {
-                    -19
+            if !nv_rs_gpu_module_get() {
+                return Err(-19);
+            }
+            let counter = &*ptr::addr_of!((*storage).lifetime);
+            let acquired = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                if state & (REMOVED | CLOSED) != 0
+                    || state & REFERENCES == 0
+                    || state & REFERENCES == REFERENCES
+                {
+                    None
                 } else {
-                    -75
-                },
-            );
+                    Some(state + 1)
+                }
+            });
+            if let Err(state) = acquired {
+                nv_rs_gpu_module_put();
+                return Err(
+                    if state & (REMOVED | CLOSED) != 0 || state & REFERENCES == 0 {
+                        -19
+                    } else {
+                        -75
+                    },
+                );
+            }
+            if (*storage).cleanup.is_none() {
+                release(storage);
+                nv_rs_gpu_module_put();
+                return Err(-95);
+            }
+            Ok(Self {
+                raw: NonNull::new_unchecked(storage),
+            })
         }
-        if (*storage).cleanup.is_none() {
-            release(storage);
-            nv_rs_gpu_module_put();
-            return Err(-95);
-        }
-        Ok(Self {
-            raw: NonNull::new_unchecked(storage),
-        })
     }
     pub fn try_clone(&self) -> Result<Self, i32> {
         unsafe { Self::acquire_pinned(self.raw.as_ptr()) }
@@ -479,10 +488,12 @@ impl GpuLease {
     /// The caller holds the device-open gate. Removal joins that gate before
     /// disabling PCI access. The lease pins the PCI owner through power put.
     pub(crate) unsafe fn with_open_power<R>(&self, body: impl FnOnce() -> R) -> Result<R, i32> {
-        self.identity()?;
-        let _power = PowerReference::acquire((*self.raw.as_ptr()).pci)?;
-        self.identity()?;
-        Ok(body())
+        unsafe {
+            self.identity()?;
+            let _power = PowerReference::acquire((*self.raw.as_ptr()).pci)?;
+            self.identity()?;
+            Ok(body())
+        }
     }
     /// Immutable boot-derived architecture/implementation admitted at probe.
     /// GV100 uses raw0x14, not RM control-architecture0x140. This does not prove
@@ -530,23 +541,25 @@ impl GpuLease {
     /// Drop must occur on the acquiring task. Registry/operation/PCI lock order
     /// must be consistent; do not acquire a removal-held registry lock inside.
     pub unsafe fn lock_register_io(&self) -> Result<LockedGpuRegisters, i32> {
-        let registers = self.register_io()?;
-        let cleanup = (*registers.gpu.raw.as_ptr()).cleanup.ok_or(-95)?;
-        let operation = cleanup.operation.ok_or(-95)?;
-        let status = (operation.lock)(cleanup.owner);
-        if status != 0 {
-            return Err(status);
+        unsafe {
+            let registers = self.register_io()?;
+            let cleanup = (*registers.gpu.raw.as_ptr()).cleanup.ok_or(-95)?;
+            let operation = cleanup.operation.ok_or(-95)?;
+            let status = (operation.lock)(cleanup.owner);
+            if status != 0 {
+                return Err(status);
+            }
+            // Acquisition may have slept while removal marked GPU removed.
+            if registers.gpu.removed() {
+                (operation.unlock)(cleanup.owner);
+                return Err(-19);
+            }
+            Ok(LockedGpuRegisters {
+                registers,
+                owner: cleanup.owner,
+                unlock: operation.unlock,
+            })
         }
-        // Acquisition may have slept while removal marked GPU removed.
-        if registers.gpu.removed() {
-            (operation.unlock)(cleanup.owner);
-            return Err(-19);
-        }
-        Ok(LockedGpuRegisters {
-            registers,
-            owner: cleanup.owner,
-            unlock: operation.unlock,
-        })
     }
 }
 
@@ -558,11 +571,13 @@ pub struct LockedGpuRegisters {
 struct PowerReference(NonNull<c_void>);
 impl PowerReference {
     unsafe fn acquire(pci: NonNull<c_void>) -> Result<Self, i32> {
-        let status = nv_rs_pci_power_get(pci.as_ptr());
-        if status != 0 {
-            return Err(status);
+        unsafe {
+            let status = nv_rs_pci_power_get(pci.as_ptr());
+            if status != 0 {
+                return Err(status);
+            }
+            Ok(Self(pci))
         }
-        Ok(Self(pci))
     }
 }
 impl Drop for PowerReference {
@@ -582,11 +597,13 @@ impl LockedGpuRegisters {
         &mut self,
         operation: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, i32> {
-        self.registers.gpu.identity()?;
-        let pci = (*self.registers.gpu.raw.as_ptr()).pci;
-        let _power = PowerReference::acquire(pci)?;
-        self.registers.gpu.identity()?;
-        Ok(operation(self))
+        unsafe {
+            self.registers.gpu.identity()?;
+            let pci = (*self.registers.gpu.raw.as_ptr()).pci;
+            let _power = PowerReference::acquire(pci)?;
+            self.registers.gpu.identity()?;
+            Ok(operation(self))
+        }
     }
 
     /// Exact retained owner identity only; this grants no hardware readiness.
@@ -677,36 +694,40 @@ impl Drop for GpuLease {
 }
 /// Caller consumes exactly one live reference and makes no further storage access.
 unsafe fn release(storage: *mut KernelGpu) {
-    let previous = (&*ptr::addr_of!((*storage).lifetime)).fetch_sub(1, Ordering::AcqRel);
-    if previous & REFERENCES == 1 && previous & REMOVED != 0 {
-        finish_removed(storage);
+    unsafe {
+        let previous = (&*ptr::addr_of!((*storage).lifetime)).fetch_sub(1, Ordering::AcqRel);
+        if previous & REFERENCES == 1 && previous & REMOVED != 0 {
+            finish_removed(storage);
+        }
     }
 }
 unsafe fn finish_removed(storage: *mut KernelGpu) {
-    if (&*ptr::addr_of!((*storage).lifetime))
-        .compare_exchange(
-            REMOVED,
-            REMOVED | CLOSED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return;
-    }
-    // No live lease or driver reference exists now. Only here may &mut form.
-    let result = (&mut *storage).close_resources();
-    let cleanup = (*storage).cleanup;
-    if result.is_ok() {
-        ptr::drop_in_place(storage);
-        if let Some(c) = cleanup {
-            (c.destroy)(c.owner);
+    unsafe {
+        if (&*ptr::addr_of!((*storage).lifetime))
+            .compare_exchange(
+                REMOVED,
+                REMOVED | CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
         }
-    } else {
-        // Transfer a reference to the cleanup worker before scheduling it.
-        (&*ptr::addr_of!((*storage).lifetime)).store(REMOVED | 1, Ordering::Release);
-        if let Some(c) = cleanup {
-            (c.retry)(c.owner);
+        // No live lease or driver reference exists now. Only here may &mut form.
+        let result = (&mut *storage).close_resources();
+        let cleanup = (*storage).cleanup;
+        if result.is_ok() {
+            ptr::drop_in_place(storage);
+            if let Some(c) = cleanup {
+                (c.destroy)(c.owner);
+            }
+        } else {
+            // Transfer a reference to the cleanup worker before scheduling it.
+            (&*ptr::addr_of!((*storage).lifetime)).store(REMOVED | 1, Ordering::Release);
+            if let Some(c) = cleanup {
+                (c.retry)(c.owner);
+            }
         }
     }
 }
@@ -715,53 +736,55 @@ impl KernelGpu {
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
     pub unsafe fn prepare(pci: *mut c_void, info: ProbeInfo) -> Result<Self, i32> {
-        if pci.is_null()
-            || info.vendor != 0x10de
-            || hardware::product(info.device, info.subvendor, info.subdevice).is_none()
-        {
-            return Err(-19);
-        }
-        if info.boot0 & info.boot42 == u32::MAX {
-            return Err(-19);
-        }
-        let architecture = (info.boot42 >> 24) & 63;
-        let implementation = (info.boot42 >> 20) & 15;
-        let soc = hardware::soc_key(info.boot0);
-        // Tuple admission does not establish a live HAL factory or hardware
-        // state. Never fabricate factory slots/readiness from this match.
-        if !hardware::CHIPS.iter().any(|t| {
-            if t.soc == 0 {
-                info.boot42 != 0
-                    && t.architecture != 0
-                    && t.architecture == architecture
-                    && t.implementation == implementation
-            } else {
-                t.soc == soc
+        unsafe {
+            if pci.is_null()
+                || info.vendor != 0x10de
+                || hardware::product(info.device, info.subvendor, info.subdevice).is_none()
+            {
+                return Err(-19);
             }
-        }) {
-            return Err(-95);
+            if info.boot0 & info.boot42 == u32::MAX {
+                return Err(-19);
+            }
+            let architecture = (info.boot42 >> 24) & 63;
+            let implementation = (info.boot42 >> 20) & 15;
+            let soc = hardware::soc_key(info.boot0);
+            // Tuple admission does not establish a live HAL factory or hardware
+            // state. Never fabricate factory slots/readiness from this match.
+            if !hardware::CHIPS.iter().any(|t| {
+                if t.soc == 0 {
+                    info.boot42 != 0
+                        && t.architecture != 0
+                        && t.architecture == architecture
+                        && t.implementation == implementation
+                } else {
+                    t.soc == soc
+                }
+            }) {
+                return Err(-95);
+            }
+            // Original PCI probe begins with a conservative 32-bit DMA mask. A
+            // verified chip/platform capability must widen it before wider use.
+            let dma = LinuxDma::from_owned_pci(pci, 32).map_err(|e| e.0)?;
+            Ok(Self {
+                lifetime: AtomicU32::new(1),
+                boot_dma_retained: AtomicBool::new(false),
+                pm: PmState::new(),
+                cleanup: None,
+                pci: NonNull::new_unchecked(pci),
+                dma: Some(dma),
+                boot: BootRegisters {
+                    boot0: info.boot0,
+                    boot1: info.boot1,
+                    boot42: info.boot42,
+                },
+                device: info.device,
+                architecture,
+                implementation,
+                pci_identity: None,
+                software: UnsafeCell::new(None),
+            })
         }
-        // Original PCI probe begins with a conservative 32-bit DMA mask. A
-        // verified chip/platform capability must widen it before wider use.
-        let dma = LinuxDma::from_owned_pci(pci, 32).map_err(|e| e.0)?;
-        Ok(Self {
-            lifetime: AtomicU32::new(1),
-            boot_dma_retained: AtomicBool::new(false),
-            pm: PmState::new(),
-            cleanup: None,
-            pci: NonNull::new_unchecked(pci),
-            dma: Some(dma),
-            boot: BootRegisters {
-                boot0: info.boot0,
-                boot1: info.boot1,
-                boot42: info.boot42,
-            },
-            device: info.device,
-            architecture,
-            implementation,
-            pci_identity: None,
-            software: UnsafeCell::new(None),
-        })
     }
     pub fn close(&mut self) -> Result<(), i32> {
         // For ordinary exclusively-owned Rust values only. Pinned C storage
@@ -817,7 +840,7 @@ impl KernelGpu {
 /// The C probe exclusively owns valid initialized storage, before publishing
 /// any registry entry or exposing a lease. Facts come from its retained PCI
 /// device. No lookup or other reference to storage may race this initialization.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
     storage: *mut KernelGpu,
     domain: u32,
@@ -826,23 +849,25 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
     function: u32,
     flags: u32,
 ) -> i32 {
-    if !valid(storage) || bus > 255 || slot > 31 || function > 7 || flags & !1 != 0 {
-        return -22;
+    unsafe {
+        if !valid(storage) || bus > 255 || slot > 31 || function > 7 || flags & !1 != 0 {
+            return -22;
+        }
+        if (*storage).lifetime.load(Ordering::Acquire) != 1 {
+            return -16;
+        }
+        if (*storage).pci_identity.is_some() {
+            return -17;
+        }
+        (*storage).pci_identity = Some(PciIdentity {
+            domain,
+            bus: bus as u8,
+            slot: slot as u8,
+            function: function as u8,
+            is_virtfn: flags & 1 != 0,
+        });
+        0
     }
-    if (*storage).lifetime.load(Ordering::Acquire) != 1 {
-        return -16;
-    }
-    if (*storage).pci_identity.is_some() {
-        return -17;
-    }
-    (*storage).pci_identity = Some(PciIdentity {
-        domain,
-        bus: bus as u8,
-        slot: slot as u8,
-        function: function as u8,
-        is_virtfn: flags & 1 != 0,
-    });
-    0
 }
 fn claim_base_close(counter: &AtomicU32) -> Result<(), i32> {
     counter
@@ -853,31 +878,33 @@ fn claim_base_close(counter: &AtomicU32) -> Result<(), i32> {
 fn valid<T>(p: *const T) -> bool {
     !p.is_null() && (p as usize).is_multiple_of(mem::align_of::<T>())
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_gpu_state_size() -> usize {
     mem::size_of::<KernelGpu>()
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_gpu_state_align() -> usize {
     mem::align_of::<KernelGpu>()
 }
 /// # Safety
 /// Pointers refer to correctly sized kernel allocations; storage is uninitialized.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_prepare(
     pci: *mut c_void,
     info: *const ProbeInfo,
     storage: *mut KernelGpu,
 ) -> i32 {
-    if !valid(info) || !valid(storage) {
-        return -22;
-    }
-    match KernelGpu::prepare(pci, ptr::read(info)) {
-        Ok(gpu) => {
-            ptr::write(storage, gpu);
-            0
+    unsafe {
+        if !valid(info) || !valid(storage) {
+            return -22;
         }
-        Err(error) => error,
+        match KernelGpu::prepare(pci, ptr::read(info)) {
+            Ok(gpu) => {
+                ptr::write(storage, gpu);
+                0
+            }
+            Err(error) => error,
+        }
     }
 }
 /// # Safety
@@ -885,7 +912,7 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare(
 /// final GPU reference is destroyed, and destroy frees this pinned storage.
 /// Optional lock/unlock are supplied as a pair. A nonzero lock result must not
 /// retain its mutex; success must remain locked until the matching unlock.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
     pci: *mut c_void,
     info: *const ProbeInfo,
@@ -896,29 +923,31 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
     lock: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     unlock: Option<unsafe extern "C" fn(*mut c_void)>,
 ) -> i32 {
-    if !valid(info) || !valid(storage) || owner.is_null() {
-        return -22;
-    }
-    let (Some(destroy), Some(retry)) = (destroy, retry) else {
-        return -22;
-    };
-    let operation = match (lock, unlock) {
-        (Some(lock), Some(unlock)) => Some(Operation { lock, unlock }),
-        (None, None) => None,
-        _ => return -22,
-    };
-    match KernelGpu::prepare(pci, ptr::read(info)) {
-        Ok(mut gpu) => {
-            gpu.cleanup = Some(Cleanup {
-                owner,
-                destroy,
-                retry,
-                operation,
-            });
-            ptr::write(storage, gpu);
-            0
+    unsafe {
+        if !valid(info) || !valid(storage) || owner.is_null() {
+            return -22;
         }
-        Err(error) => error,
+        let (Some(destroy), Some(retry)) = (destroy, retry) else {
+            return -22;
+        };
+        let operation = match (lock, unlock) {
+            (Some(lock), Some(unlock)) => Some(Operation { lock, unlock }),
+            (None, None) => None,
+            _ => return -22,
+        };
+        match KernelGpu::prepare(pci, ptr::read(info)) {
+            Ok(mut gpu) => {
+                gpu.cleanup = Some(Cleanup {
+                    owner,
+                    destroy,
+                    retry,
+                    operation,
+                });
+                ptr::write(storage, gpu);
+                0
+            }
+            Err(error) => error,
+        }
     }
 }
 /// # Safety
@@ -926,79 +955,89 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
 /// base close with first lookup. Managed owner storage always returns Busy and
 /// must use owner_remove/final-reference cleanup. Unmanaged quiescent storage
 /// may be destroyed on success. No &mut is formed on the Busy path.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_close(storage: *mut KernelGpu) -> i32 {
-    if !valid(storage) {
-        return -22;
-    }
-    if (*storage).cleanup.is_some() {
-        return -16;
-    }
-    if let Err(e) = claim_base_close(&*ptr::addr_of!((*storage).lifetime)) {
-        return e;
-    }
-    match (&mut *storage).close_resources() {
-        Ok(()) => {
-            ptr::drop_in_place(storage);
-            0
+    unsafe {
+        if !valid(storage) {
+            return -22;
         }
-        Err(e) => {
-            (&*ptr::addr_of!((*storage).lifetime)).store(1, Ordering::Release);
-            e
+        if (*storage).cleanup.is_some() {
+            return -16;
+        }
+        if let Err(e) = claim_base_close(&*ptr::addr_of!((*storage).lifetime)) {
+            return e;
+        }
+        match (&mut *storage).close_resources() {
+            Ok(()) => {
+                ptr::drop_in_place(storage);
+                0
+            }
+            Err(e) => {
+                (&*ptr::addr_of!((*storage).lifetime)).store(1, Ordering::Release);
+                e
+            }
         }
     }
 }
 /// # Safety
 /// Called only during exclusive probe setup before publishing storage/leases.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_set_cleanup(
     storage: *mut KernelGpu,
     owner: *mut c_void,
     destroy: Option<unsafe extern "C" fn(*mut c_void)>,
     retry: Option<unsafe extern "C" fn(*mut c_void)>,
 ) -> i32 {
-    if !valid(storage) || owner.is_null() {
-        return -22;
+    unsafe {
+        if !valid(storage) || owner.is_null() {
+            return -22;
+        }
+        let (Some(destroy), Some(retry)) = (destroy, retry) else {
+            return -22;
+        };
+        if (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire) != 1 {
+            return -16;
+        }
+        if (*storage).cleanup.is_some() {
+            return -16;
+        }
+        ptr::write(
+            ptr::addr_of_mut!((*storage).cleanup),
+            Some(Cleanup {
+                owner,
+                destroy,
+                retry,
+                operation: None,
+            }),
+        );
+        0
     }
-    let (Some(destroy), Some(retry)) = (destroy, retry) else {
-        return -22;
-    };
-    if (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire) != 1 {
-        return -16;
-    }
-    if (*storage).cleanup.is_some() {
-        return -16;
-    }
-    ptr::write(
-        ptr::addr_of_mut!((*storage).cleanup),
-        Some(Cleanup {
-            owner,
-            destroy,
-            retry,
-            operation: None,
-        }),
-    );
-    0
 }
 /// # Safety
 /// Driver still owns its base reference. Blocks new acquisitions/readiness.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_mark_removed(storage: *mut KernelGpu) {
-    (&*ptr::addr_of!((*storage).lifetime)).fetch_or(REMOVED, Ordering::AcqRel);
+    unsafe {
+        (&*ptr::addr_of!((*storage).lifetime)).fetch_or(REMOVED, Ordering::AcqRel);
+    }
 }
 /// # Safety
 /// PCI/IRQ access has been quiesced/marked removed. Consume the driver base
 /// reference exactly once, as the caller's LAST access to its cleanup context.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_release_driver(storage: *mut KernelGpu) {
-    nv_rs_gpu_mark_removed(storage);
-    release(storage);
+    unsafe {
+        nv_rs_gpu_mark_removed(storage);
+        release(storage);
+    }
 }
 /// # Safety
 /// Called by the serialized cleanup worker holding the retained retry reference.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_retry_cleanup(storage: *mut KernelGpu) {
-    release(storage);
+    unsafe {
+        release(storage);
+    }
 }
 
 /// Begin S3 (`action = 1`, Standby) or S4 (`action = 0`, Hibernate) suspend.
@@ -1006,88 +1045,94 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_cleanup(storage: *mut KernelGpu) {
 /// already suspended (nested refcount incremented), or negative errno.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_begin(
     storage: *mut KernelGpu,
     action: u32,
     runtime_was_active: bool,
     out_gpu_id: *mut u32,
 ) -> i32 {
-    if !valid(storage) {
-        return -22;
-    }
-    let Some(pm_action) = PmAction::from_u32(action) else {
-        return -22;
-    };
-    let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
-    if state & (REMOVED | CLOSED) != 0 {
-        return -19;
-    }
-    if !out_gpu_id.is_null() {
-        let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
-        ptr::write(out_gpu_id, gpu_id);
-    }
-    match (&*ptr::addr_of!((*storage).pm)).begin_suspend(pm_action, runtime_was_active) {
-        Ok(SuspendDecision::Nested) => 0,
-        Ok(SuspendDecision::Perform) => 1,
-        Err(errno) => errno,
+    unsafe {
+        if !valid(storage) {
+            return -22;
+        }
+        let Some(pm_action) = PmAction::from_u32(action) else {
+            return -22;
+        };
+        let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
+        if state & (REMOVED | CLOSED) != 0 {
+            return -19;
+        }
+        if !out_gpu_id.is_null() {
+            let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
+            ptr::write(out_gpu_id, gpu_id);
+        }
+        match (&*ptr::addr_of!((*storage).pm)).begin_suspend(pm_action, runtime_was_active) {
+            Ok(SuspendDecision::Nested) => 0,
+            Ok(SuspendDecision::Perform) => 1,
+            Err(errno) => errno,
+        }
     }
 }
 
 /// Roll back a failed suspend transition.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_rollback(storage: *mut KernelGpu) {
-    if !valid(storage) {
-        return;
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).rollback_suspend();
     }
-    (&*ptr::addr_of!((*storage).pm)).rollback_suspend();
 }
 
 /// Begin S3/S4 resume. Returns `1` when caller must restore PCI/hardware and
 /// call `nv_rs_gpu_pm_resume_finish`, `0` for no-op / nested remaining, or `< 0`.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_resume_begin(
     storage: *mut KernelGpu,
     out_flags: *mut u32,
     out_gpu_id: *mut u32,
 ) -> i32 {
-    if !valid(storage) {
-        return -22;
-    }
-    let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
-    if state & (REMOVED | CLOSED) != 0 {
-        return -19;
-    }
-    if !out_gpu_id.is_null() {
-        let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
-        ptr::write(out_gpu_id, gpu_id);
-    }
-    match (&*ptr::addr_of!((*storage).pm)).begin_resume() {
-        ResumeDecision::AlreadyRunning | ResumeDecision::NestedRemaining => {
-            if !out_flags.is_null() {
-                ptr::write(out_flags, 0);
-            }
-            0
+    unsafe {
+        if !valid(storage) {
+            return -22;
         }
-        ResumeDecision::Perform {
-            from_hibernate,
-            restart_runtime,
-        } => {
-            if !out_flags.is_null() {
-                let mut flags = 0u32;
-                if from_hibernate {
-                    flags |= PM_RESUME_FLAG_FROM_HIBERNATE;
+        let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
+        if state & (REMOVED | CLOSED) != 0 {
+            return -19;
+        }
+        if !out_gpu_id.is_null() {
+            let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
+            ptr::write(out_gpu_id, gpu_id);
+        }
+        match (&*ptr::addr_of!((*storage).pm)).begin_resume() {
+            ResumeDecision::AlreadyRunning | ResumeDecision::NestedRemaining => {
+                if !out_flags.is_null() {
+                    ptr::write(out_flags, 0);
                 }
-                if restart_runtime {
-                    flags |= PM_RESUME_FLAG_RESTART_RUNTIME;
-                }
-                ptr::write(out_flags, flags);
+                0
             }
-            1
+            ResumeDecision::Perform {
+                from_hibernate,
+                restart_runtime,
+            } => {
+                if !out_flags.is_null() {
+                    let mut flags = 0u32;
+                    if from_hibernate {
+                        flags |= PM_RESUME_FLAG_FROM_HIBERNATE;
+                    }
+                    if restart_runtime {
+                        flags |= PM_RESUME_FLAG_RESTART_RUNTIME;
+                    }
+                    ptr::write(out_flags, flags);
+                }
+                1
+            }
         }
     }
 }
@@ -1095,12 +1140,14 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_begin(
 /// Complete S3/S4 resume after hardware & runtime engines are back online.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_resume_finish(storage: *mut KernelGpu) {
-    if !valid(storage) {
-        return;
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        (&*ptr::addr_of!((*storage).pm)).finish_resume();
     }
-    (&*ptr::addr_of!((*storage).pm)).finish_resume();
 }
 
 /// RTD3 dynamic runtime suspend (`nv_pmops_runtime_suspend` -> `rm_transition_dynamic_power`).
@@ -1108,25 +1155,27 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_finish(storage: *mut KernelGpu) {
 /// active leases hold the GPU, or negative errno.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
     storage: *mut KernelGpu,
     runtime_was_active: bool,
 ) -> i32 {
-    if !valid(storage) {
-        return -22;
-    }
-    let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
-    if state & (REMOVED | CLOSED) != 0 {
-        return -19;
-    }
-    let refs = state & REFERENCES;
-    let pm = &*ptr::addr_of!((*storage).pm);
-    let _ = pm.evaluate_rtd3_policy(0, refs);
-    match pm.runtime_suspend(refs, runtime_was_active) {
-        Ok(RuntimeSuspendDecision::Noop) => 0,
-        Ok(RuntimeSuspendDecision::Perform) => 1,
-        Err(errno) => errno,
+    unsafe {
+        if !valid(storage) {
+            return -22;
+        }
+        let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
+        if state & (REMOVED | CLOSED) != 0 {
+            return -19;
+        }
+        let refs = state & REFERENCES;
+        let pm = &*ptr::addr_of!((*storage).pm);
+        let _ = pm.evaluate_rtd3_policy(0, refs);
+        match pm.runtime_suspend(refs, runtime_was_active) {
+            Ok(RuntimeSuspendDecision::Noop) => 0,
+            Ok(RuntimeSuspendDecision::Perform) => 1,
+            Err(errno) => errno,
+        }
     }
 }
 
@@ -1135,35 +1184,37 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
 /// `out_flags & PM_RESUME_FLAG_RESTART_RUNTIME`, `0` for no-op, or `< 0`.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
     storage: *mut KernelGpu,
     out_flags: *mut u32,
 ) -> i32 {
-    if !valid(storage) {
-        return -22;
-    }
-    let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
-    if state & (REMOVED | CLOSED) != 0 {
-        return -19;
-    }
-    match (&*ptr::addr_of!((*storage).pm)).runtime_resume() {
-        RuntimeResumeDecision::Noop => {
-            if !out_flags.is_null() {
-                ptr::write(out_flags, 0);
-            }
-            0
+    unsafe {
+        if !valid(storage) {
+            return -22;
         }
-        RuntimeResumeDecision::Perform { restart_runtime } => {
-            if !out_flags.is_null() {
-                let flags = if restart_runtime {
-                    PM_RESUME_FLAG_RESTART_RUNTIME
-                } else {
-                    0
-                };
-                ptr::write(out_flags, flags);
+        let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
+        if state & (REMOVED | CLOSED) != 0 {
+            return -19;
+        }
+        match (&*ptr::addr_of!((*storage).pm)).runtime_resume() {
+            RuntimeResumeDecision::Noop => {
+                if !out_flags.is_null() {
+                    ptr::write(out_flags, 0);
+                }
+                0
             }
-            1
+            RuntimeResumeDecision::Perform { restart_runtime } => {
+                if !out_flags.is_null() {
+                    let flags = if restart_runtime {
+                        PM_RESUME_FLAG_RESTART_RUNTIME
+                    } else {
+                        0
+                    };
+                    ptr::write(out_flags, flags);
+                }
+                1
+            }
         }
     }
 }
@@ -1171,12 +1222,14 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
 /// Query whether the GPU is currently in system S3/S4 suspend.
 /// # Safety
 /// `storage` is a live `KernelGpu` or null.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_is_suspended(storage: *const KernelGpu) -> bool {
-    if !valid(storage) {
-        return false;
+    unsafe {
+        if !valid(storage) {
+            return false;
+        }
+        (&*ptr::addr_of!((*storage).pm)).is_suspended()
     }
-    (&*ptr::addr_of!((*storage).pm)).is_suspended()
 }
 
 const _: () = assert!(mem::size_of::<ProbeInfo>() == 20);

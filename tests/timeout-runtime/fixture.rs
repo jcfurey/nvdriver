@@ -24,7 +24,7 @@ use nv_rs_core::gpu::{
 };
 use std::num::{NonZeroU32, NonZeroU64};
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-extern "C" {
+unsafe extern "C" {
     fn fixture_timeout_word(offset: usize, bytes: usize) -> u64;
     fn fixture_registry_options(options: *const core::ffi::c_char);
     fn fixture_context(pid: u64, cpu: u32, context: u32, flags: u32);

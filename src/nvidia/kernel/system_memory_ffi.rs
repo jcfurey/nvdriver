@@ -60,32 +60,34 @@ fn valid<T>(p: *const T) -> bool {
 fn code(result: Result<(), NvStatus>) -> u32 {
     result.err().unwrap_or(NvStatus::OK).0
 }
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
 }
 /// Use the same-module C untyped-copy bridge to preserve pointer bytes and
 /// potentially uninitialized padding. Caller forgets the source afterwards.
 /// An explicit foreign symbol avoids unsupported compiler memcpy GOT lowering.
 unsafe fn transfer_owner(destination: *mut Owner, source: &Owner) {
-    nv_rs_copy_owned(
-        destination.cast(),
-        (source as *const Owner).cast(),
-        mem::size_of::<Owner>(),
-    );
+    unsafe {
+        nv_rs_copy_owned(
+            destination.cast(),
+            (source as *const Owner).cast(),
+            mem::size_of::<Owner>(),
+        );
+    }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_sysmem_state_size() -> usize {
     mem::size_of::<Owner>()
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_sysmem_state_align() -> usize {
     mem::align_of::<Owner>()
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_sysmem_pin_size() -> usize {
     mem::size_of::<PinStorage>()
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_sysmem_pin_align() -> usize {
     mem::align_of::<PinStorage>()
 }
@@ -95,7 +97,7 @@ pub extern "C" fn nv_rs_sysmem_pin_align() -> usize {
 /// If initialized=1, close is mandatory even when the returned errno is nonzero.
 /// Acquisition and final close run in active VFS/probe/removal or exit-joined
 /// worker context, preserving executing module code through the final put.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_prepare(
     pci: *mut c_void,
     gpu: *mut KernelGpu,
@@ -103,69 +105,71 @@ pub unsafe extern "C" fn nv_rs_sysmem_prepare(
     storage: *mut Owner,
     initialized: *mut u32,
 ) -> i32 {
-    if !valid(config) || !valid(storage) || !valid(initialized) {
-        return -22;
-    }
-    ptr::write(initialized, 0);
-    let c = ptr::read(config);
-    if c.flags & !15 != 0 || c.reserved != 0 || !(32..=64).contains(&c.dma_bits) {
-        return -22;
-    }
-    let lease = match GpuLease::acquire_pinned(gpu) {
-        Ok(lease) => lease,
-        Err(error) => return error,
-    };
-    if !lease.matches_pci(pci) {
-        return -22;
-    }
-    let policy = Policy {
-        ready: false,
-        privilege: c.privilege,
-        vgx_hypervisor: c.flags & 1 != 0,
-        virtualized_or_fwclient: c.flags & 2 != 0,
-        confidential_computing: c.flags & 4 != 0,
-        physical_contiguous: c.flags & 8 != 0,
-        os_page_size: c.os_page,
-        gpu_page_size: c.gpu_page,
-        cpu_cache_mode: c.cache_mode,
-    };
-    let constraints = Constraints {
-        dma_bits: c.dma_bits as u8,
-        max_segment_bytes: c.max_segment,
-        segment_boundary_mask: c.boundary_mask,
-    };
-    let preparation = Owner::prepare(
-        pci,
-        Some(lease),
-        c.root,
-        c.parent,
-        c.object,
-        policy,
-        constraints,
-    );
-    let result = match &preparation {
-        Ok(owner) => {
-            transfer_owner(storage, owner);
-            0
+    unsafe {
+        if !valid(config) || !valid(storage) || !valid(initialized) {
+            return -22;
         }
-        Err(failure) => {
-            transfer_owner(storage, &failure.owner);
-            failure.error
+        ptr::write(initialized, 0);
+        let c = ptr::read(config);
+        if c.flags & !15 != 0 || c.reserved != 0 || !(32..=64).contains(&c.dma_bits) {
+            return -22;
         }
-    };
-    // Ownership was copied into C's storage, including its raw/ManuallyDrop
-    // fields. Keep explicit transfer semantics if Owner later gains Drop.
-    // Wrapping the whole return in ManuallyDrop creates an extra large move
-    // which this compiler lowers to an unsupported kernel GOT memcpy call.
-    #[allow(clippy::forget_non_drop)]
-    mem::forget(preparation);
-    ptr::write(initialized, 1);
-    result
+        let lease = match GpuLease::acquire_pinned(gpu) {
+            Ok(lease) => lease,
+            Err(error) => return error,
+        };
+        if !lease.matches_pci(pci) {
+            return -22;
+        }
+        let policy = Policy {
+            ready: false,
+            privilege: c.privilege,
+            vgx_hypervisor: c.flags & 1 != 0,
+            virtualized_or_fwclient: c.flags & 2 != 0,
+            confidential_computing: c.flags & 4 != 0,
+            physical_contiguous: c.flags & 8 != 0,
+            os_page_size: c.os_page,
+            gpu_page_size: c.gpu_page,
+            cpu_cache_mode: c.cache_mode,
+        };
+        let constraints = Constraints {
+            dma_bits: c.dma_bits as u8,
+            max_segment_bytes: c.max_segment,
+            segment_boundary_mask: c.boundary_mask,
+        };
+        let preparation = Owner::prepare(
+            pci,
+            Some(lease),
+            c.root,
+            c.parent,
+            c.object,
+            policy,
+            constraints,
+        );
+        let result = match &preparation {
+            Ok(owner) => {
+                transfer_owner(storage, owner);
+                0
+            }
+            Err(failure) => {
+                transfer_owner(storage, &failure.owner);
+                failure.error
+            }
+        };
+        // Ownership was copied into C's storage, including its raw/ManuallyDrop
+        // fields. Keep explicit transfer semantics if Owner later gains Drop.
+        // Wrapping the whole return in ManuallyDrop creates an extra large move
+        // which this compiler lowers to an unsupported kernel GOT memcpy call.
+        #[allow(clippy::forget_non_drop)]
+        mem::forget(preparation);
+        ptr::write(initialized, 1);
+        result
+    }
 }
 /// # Safety
 /// Owner is initialized; buffers are independent copied kernel allocations of
 /// the stated lengths. Caller serializes against close and every owner call.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_allocate(
     owner: *mut Owner,
     request: *mut u8,
@@ -173,129 +177,141 @@ pub unsafe extern "C" fn nv_rs_sysmem_allocate(
     params: *mut u8,
     params_bytes: usize,
 ) -> u32 {
-    if !valid(owner)
-        || request.is_null()
-        || params.is_null()
-        || request_bytes != 48
-        || params_bytes != 128
-    {
-        return NvStatus::INVALID_ARGUMENT.0;
+    unsafe {
+        if !valid(owner)
+            || request.is_null()
+            || params.is_null()
+            || request_bytes != 48
+            || params_bytes != 128
+        {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let request = slice::from_raw_parts_mut(request, request_bytes);
+        let mut decoded = match RmAlloc::decode(request) {
+            Ok(request) => request,
+            Err(_) => return NvStatus::INVALID_ARGUMENT.0,
+        };
+        let params = slice::from_raw_parts_mut(params, params_bytes);
+        let status = (*owner).allocate(&mut decoded, params);
+        request[40..44].copy_from_slice(&status.0.to_le_bytes());
+        status.0
     }
-    let request = slice::from_raw_parts_mut(request, request_bytes);
-    let mut decoded = match RmAlloc::decode(request) {
-        Ok(request) => request,
-        Err(_) => return NvStatus::INVALID_ARGUMENT.0,
-    };
-    let params = slice::from_raw_parts_mut(params, params_bytes);
-    let status = (*owner).allocate(&mut decoded, params);
-    request[40..44].copy_from_slice(&status.0.to_le_bytes());
-    status.0
 }
 /// # Safety
 /// Pointers are valid independent kernel allocations; owner initialized/locked.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_info(owner: *const Owner, output: *mut Info) -> u32 {
-    if !valid(owner) || !valid(output) {
-        return NvStatus::INVALID_ARGUMENT.0;
+    unsafe {
+        if !valid(owner) || !valid(output) {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let Some(d) = (*owner).descriptor() else {
+            return 0x40;
+        };
+        ptr::write(
+            output,
+            Info {
+                root: d.root,
+                parent: d.parent,
+                object: d.object,
+                attr: d.attr,
+                attr2: d.attr2,
+                reserved: 0,
+                size: d.size,
+                limit: d.limit,
+                device_address: d.device_address,
+            },
+        );
+        0
     }
-    let Some(d) = (*owner).descriptor() else {
-        return 0x40;
-    };
-    ptr::write(
-        output,
-        Info {
-            root: d.root,
-            parent: d.parent,
-            object: d.object,
-            attr: d.attr,
-            attr2: d.attr2,
-            reserved: 0,
-            size: d.size,
-            limit: d.limit,
-            device_address: d.device_address,
-        },
-    );
-    0
 }
 /// # Safety
 /// pin points to uninitialized correctly sized storage and cannot alias owner.
 /// Caller retains owner/pin storage until unpin; close cannot consume live pins.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_pin(
     owner: *mut Owner,
     kind: u32,
     pin: *mut PinStorage,
 ) -> u32 {
-    if !valid(owner) || !valid(pin) {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let kind = match kind {
-        1 => PinKind::GpuMapping,
-        2 => PinKind::InFlight,
-        _ => return NvStatus::INVALID_ARGUMENT.0,
-    };
-    match (*owner).pin(kind) {
-        Ok(value) => {
-            ptr::write(
-                pin,
-                PinStorage {
-                    owner,
-                    pin: Some(value),
-                },
-            );
-            0
+    unsafe {
+        if !valid(owner) || !valid(pin) {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
-        Err(error) => error.0,
+        let kind = match kind {
+            1 => PinKind::GpuMapping,
+            2 => PinKind::InFlight,
+            _ => return NvStatus::INVALID_ARGUMENT.0,
+        };
+        match (*owner).pin(kind) {
+            Ok(value) => {
+                ptr::write(
+                    pin,
+                    PinStorage {
+                        owner,
+                        pin: Some(value),
+                    },
+                );
+                0
+            }
+            Err(error) => error.0,
+        }
     }
 }
 /// # Safety
 /// Actual GPU mappings/work represented by pin have completed/been withdrawn.
 /// Caller supplies live initialized pin storage and serialized live owner.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_unpin(owner: *mut Owner, pin: *mut PinStorage) -> u32 {
-    if !valid(owner) || !valid(pin) {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    if (*pin).owner != owner {
-        return NvStatus::INVALID_ARGUMENT.0;
-    }
-    let Some(value) = (*pin).pin.take() else {
-        return NvStatus::INVALID_ARGUMENT.0;
-    };
-    match (*owner).unpin_after_gpu_quiescence(value) {
-        Ok(()) => 0,
-        Err(failure) => {
-            (*pin).pin = Some(failure.pin);
-            0x40
+    unsafe {
+        if !valid(owner) || !valid(pin) {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        if (*pin).owner != owner {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let Some(value) = (*pin).pin.take() else {
+            return NvStatus::INVALID_ARGUMENT.0;
+        };
+        match (*owner).unpin_after_gpu_quiescence(value) {
+            Ok(()) => 0,
+            Err(failure) => {
+                (*pin).pin = Some(failure.pin);
+                0x40
+            }
         }
     }
 }
 /// # Safety
 /// Owner is live/serialized; caller establishes proper CPU/device ownership.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_sync(
     owner: *mut Owner,
     direction: u32,
     offset: u64,
     bytes: u64,
 ) -> u32 {
-    if !valid(owner) {
-        return NvStatus::INVALID_ARGUMENT.0;
+    unsafe {
+        if !valid(owner) {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        code(match direction {
+            1 => (*owner).sync_for_device(offset, bytes),
+            2 => (*owner).sync_for_cpu(offset, bytes),
+            _ => Err(NvStatus::INVALID_ARGUMENT),
+        })
     }
-    code(match direction {
-        1 => (*owner).sync_for_device(offset, bytes),
-        2 => (*owner).sync_for_cpu(offset, bytes),
-        _ => Err(NvStatus::INVALID_ARGUMENT),
-    })
 }
 /// # Safety
 /// Owner is initialized/serialized; caller frees storage only after NV_OK.
 /// Caller remains in active VFS/probe/removal or exit-joined worker context
 /// through the final module reference release and function return.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_close(owner: *mut Owner) -> u32 {
-    if !valid(owner) {
-        return NvStatus::INVALID_ARGUMENT.0;
+    unsafe {
+        if !valid(owner) {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        code((*owner).close())
     }
-    code((*owner).close())
 }

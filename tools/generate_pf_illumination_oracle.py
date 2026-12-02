@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute original logo wrapper/read callbacks in isolated Unicorn RAM only."""
 from pathlib import Path
 import hashlib,itertools,json,struct,warnings

@@ -30,7 +30,7 @@ pub struct Info {
     pub copied: u32,
     pub reserved: u32,
 }
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rom_fw_create(
         pci: *mut c_void,
         bits: u32,
@@ -80,14 +80,16 @@ struct LinuxBackend {
 }
 impl LinuxBackend {
     unsafe fn new(pci: *mut c_void, bits: u32, alignment: u64) -> Result<Self, i32> {
-        let mut context = core::ptr::null_mut();
-        let code = nv_rs_rom_fw_create(pci, bits, alignment, &mut context);
-        if code != 0 {
-            return Err(code);
+        unsafe {
+            let mut context = core::ptr::null_mut();
+            let code = nv_rs_rom_fw_create(pci, bits, alignment, &mut context);
+            if code != 0 {
+                return Err(code);
+            }
+            Ok(Self {
+                context: Some(NonNull::new(context).ok_or(-5)?),
+            })
         }
-        Ok(Self {
-            context: Some(NonNull::new(context).ok_or(-5)?),
-        })
     }
     fn raw(&self) -> Result<*mut c_void, NvStatus> {
         self.context.map(NonNull::as_ptr).ok_or(NvStatus(0x40))
@@ -214,32 +216,34 @@ impl<I: OwnedCandidate> Pipeline<I> {
         bits: u32,
         alignment: u64,
     ) -> Result<Self, PrepareFailure<I>> {
-        let mut owner = Self {
-            image: Some(image),
-            gpu: None,
-            copy: None,
-            pending_backend: None,
-            closed: false,
-        };
-        let lease = match owner.image.as_ref().unwrap().clone_lifetime() {
-            Ok(value) => value,
-            Err(error) => return Err(PrepareFailure { error, owner }),
-        };
-        owner.gpu = Some(ManuallyDrop::new(lease));
-        let error = (|| {
-            let gpu = owner.gpu.as_ref().unwrap();
-            if !gpu.matches_pci(pci) {
-                return Err(-22);
+        unsafe {
+            let mut owner = Self {
+                image: Some(image),
+                gpu: None,
+                copy: None,
+                pending_backend: None,
+                closed: false,
+            };
+            let lease = match owner.image.as_ref().unwrap().clone_lifetime() {
+                Ok(value) => value,
+                Err(error) => return Err(PrepareFailure { error, owner }),
+            };
+            owner.gpu = Some(ManuallyDrop::new(lease));
+            let error = (|| {
+                let gpu = owner.gpu.as_ref().unwrap();
+                if !gpu.matches_pci(pci) {
+                    return Err(-22);
+                }
+                let _operation = gpu.lock_register_io()?;
+                let backend = LinuxBackend::new(pci, bits, alignment)?;
+                owner.copy = Some(CopyOwner::new(backend));
+                gpu.identity()?;
+                Ok(())
+            })();
+            match error {
+                Ok(()) => Ok(owner),
+                Err(error) => Err(PrepareFailure { error, owner }),
             }
-            let _operation = gpu.lock_register_io()?;
-            let backend = LinuxBackend::new(pci, bits, alignment)?;
-            owner.copy = Some(CopyOwner::new(backend));
-            gpu.identity()?;
-            Ok(())
-        })();
-        match error {
-            Ok(()) => Ok(owner),
-            Err(error) => Err(PrepareFailure { error, owner }),
         }
     }
     pub fn candidate(&self) -> Option<&I> {
@@ -256,19 +260,21 @@ impl<I: OwnedCandidate> Pipeline<I> {
     /// This call only builds the FWcopy resource; winner/source/patch/cache and
     /// eventual device-consumer protocols remain mandatory before final use.
     pub unsafe fn copy_image(&mut self, gpu_530c: u32) -> Result<Outcome, i32> {
-        if self.closed {
-            return Err(-19);
+        unsafe {
+            if self.closed {
+                return Err(-19);
+            }
+            let gpu = self.gpu.as_ref().ok_or(-19)?;
+            let _operation = gpu.lock_register_io()?;
+            let image = self.image.as_ref().ok_or(-19)?.bytes()?;
+            let copy = self.copy.as_mut().ok_or(-19)?;
+            let outcome = copy.run(Some(image), gpu_530c);
+            if let Err(error) = gpu.identity() {
+                let _ = copy.cleanup();
+                return Err(error);
+            }
+            Ok(outcome)
         }
-        let gpu = self.gpu.as_ref().ok_or(-19)?;
-        let _operation = gpu.lock_register_io()?;
-        let image = self.image.as_ref().ok_or(-19)?.bytes()?;
-        let copy = self.copy.as_mut().ok_or(-19)?;
-        let outcome = copy.run(Some(image), gpu_530c);
-        if let Err(error) = gpu.identity() {
-            let _ = copy.cleanup();
-            return Err(error);
-        }
-        Ok(outcome)
     }
     /// Complete the recovered selected-candidate constructor tail.
     ///
@@ -299,50 +305,53 @@ impl<I: OwnedCandidate> Pipeline<I> {
         owner_key: u64,
         gpu_530c: u32,
     ) -> Result<nv_rs_core::gpu::rom_tail::Outcome, FinishError> {
-        if self.closed {
-            return Err(FinishError::Unavailable(-19));
+        unsafe {
+            if self.closed {
+                return Err(FinishError::Unavailable(-19));
+            }
+            let gpu = self.gpu.as_ref().ok_or(FinishError::Unavailable(-19))?;
+            let _operation = gpu.lock_register_io().map_err(FinishError::Unavailable)?;
+            let (architecture, implementation) =
+                gpu.identity().map_err(FinishError::Unavailable)?;
+            let factory = nv_rs_core::gpu::rom_dcb_factory::Gv100PfFactory::select(
+                architecture,
+                implementation,
+                runtime,
+            )
+            .map_err(FinishError::Factory)?;
+            let image = self.image.as_mut().ok_or(FinishError::Unavailable(-19))?;
+            let copy = self.copy.as_mut().ok_or(FinishError::Unavailable(-19))?;
+            let result = image
+                .with_tail_candidate(|backing, declared| {
+                    nv_rs_core::gpu::rom_tail::finish_selected(
+                        backing,
+                        declared,
+                        state,
+                        factory,
+                        packed_pci,
+                        platform_92b,
+                        register_routes,
+                        registry,
+                        cache,
+                        owner_key,
+                        copy,
+                        gpu_530c,
+                    )
+                })
+                .map_err(FinishError::Unavailable)?
+                .map_err(FinishError::Stage)?;
+            // Original frees its temporary buffer after every returned NVstatus,
+            // even a cache owner-table failure that already published an image.
+            // GPU clone and CopyOwner keep cleanup/module ownership independently.
+            drop(self.image.take());
+            if let Err(error) = gpu.identity() {
+                return Err(FinishError::Removed {
+                    error,
+                    outcome: result,
+                });
+            }
+            Ok(result)
         }
-        let gpu = self.gpu.as_ref().ok_or(FinishError::Unavailable(-19))?;
-        let _operation = gpu.lock_register_io().map_err(FinishError::Unavailable)?;
-        let (architecture, implementation) = gpu.identity().map_err(FinishError::Unavailable)?;
-        let factory = nv_rs_core::gpu::rom_dcb_factory::Gv100PfFactory::select(
-            architecture,
-            implementation,
-            runtime,
-        )
-        .map_err(FinishError::Factory)?;
-        let image = self.image.as_mut().ok_or(FinishError::Unavailable(-19))?;
-        let copy = self.copy.as_mut().ok_or(FinishError::Unavailable(-19))?;
-        let result = image
-            .with_tail_candidate(|backing, declared| {
-                nv_rs_core::gpu::rom_tail::finish_selected(
-                    backing,
-                    declared,
-                    state,
-                    factory,
-                    packed_pci,
-                    platform_92b,
-                    register_routes,
-                    registry,
-                    cache,
-                    owner_key,
-                    copy,
-                    gpu_530c,
-                )
-            })
-            .map_err(FinishError::Unavailable)?
-            .map_err(FinishError::Stage)?;
-        // Original frees its temporary buffer after every returned NVstatus,
-        // even a cache owner-table failure that already published an image.
-        // GPU clone and CopyOwner keep cleanup/module ownership independently.
-        drop(self.image.take());
-        if let Err(error) = gpu.identity() {
-            return Err(FinishError::Removed {
-                error,
-                outcome: result,
-            });
-        }
-        Ok(result)
     }
     pub fn info(&self) -> Result<Info, i32> {
         if self.closed {
@@ -356,30 +365,32 @@ impl<I: OwnedCandidate> Pipeline<I> {
     /// Every device consumer must have stopped before freeing this allocation.
     /// Retain self on error: WB restoration/pages/PCI/module remain owned.
     pub unsafe fn close(&mut self) -> Result<(), i32> {
-        if self.closed {
-            return Ok(());
+        unsafe {
+            if self.closed {
+                return Ok(());
+            }
+            if let Some(copy) = self.copy.as_mut() {
+                copy.cleanup().map_err(|_| -16)?;
+            }
+            if let Some(copy) = self.copy.take() {
+                self.pending_backend = Some(match copy.into_backend() {
+                    Ok(value) => value,
+                    Err(copy) => {
+                        self.copy = Some(copy);
+                        return Err(-16);
+                    }
+                });
+            }
+            if let Some(backend) = self.pending_backend.as_mut() {
+                backend.close()?;
+            }
+            self.pending_backend = None;
+            if let Some(mut gpu) = self.gpu.take() {
+                ManuallyDrop::drop(&mut gpu);
+            }
+            self.closed = true;
+            Ok(())
         }
-        if let Some(copy) = self.copy.as_mut() {
-            copy.cleanup().map_err(|_| -16)?;
-        }
-        if let Some(copy) = self.copy.take() {
-            self.pending_backend = Some(match copy.into_backend() {
-                Ok(value) => value,
-                Err(copy) => {
-                    self.copy = Some(copy);
-                    return Err(-16);
-                }
-            });
-        }
-        if let Some(backend) = self.pending_backend.as_mut() {
-            backend.close()?;
-        }
-        self.pending_backend = None;
-        if let Some(mut gpu) = self.gpu.take() {
-            ManuallyDrop::drop(&mut gpu);
-        }
-        self.closed = true;
-        Ok(())
     }
     pub fn into_candidate(mut self) -> Result<I, Self> {
         if self.closed && self.image.is_some() {

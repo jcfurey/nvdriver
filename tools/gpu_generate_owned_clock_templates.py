@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Immutable original clock templates and exact native constructor identities."""
 from pathlib import Path
 import json,argparse,hashlib,subprocess,re
@@ -33,7 +33,7 @@ with f.open('rb') as stream:
  report={'source_sha256':source_sha,'headers':len(meta['templates']),'token_encoding':'Immutable original rodata/text section offset+1. Object lifetime IDs use separate per-registry tags.','constructor_functions':['020711','020712'],'same_named_020592_text_offsets':[hex(v['st_value']) for v in symbols if v.name=='_nv020592rm'],'crystal_slot18':'0x1d9ad0','conditional_parent_slot18':'0x1fd7e0','fixed_bindings_from_context':{k:hex(v) for k,v in fixed.items()},'limits':'Original immutable headers only. Constructed object/owner state and all missing services remain required.'}
 channel=re.search(r'channel\s*=\s*"([^"]+)"',(r/'rust-toolchain.toml').read_text())[1]
 rustfmt=Path.home()/'.rustup/toolchains'/f'{channel}-x86_64-unknown-linux-gnu/bin/rustfmt'
-code=subprocess.run([str(rustfmt),'--edition','2021'],input=code,text=True,capture_output=True,check=True).stdout
+code=subprocess.run([str(rustfmt),'--edition','2024'],input=code,text=True,capture_output=True,check=True).stdout
 for out,text in [(r/'src/nvidia/src/gpu/clock_owned_templates.rs',code),(r/'reports/gpu-clock-owned-templates.json',json.dumps(report,indent=2)+'\n')]:
  if a.check:
   if out.read_text()!=text:raise SystemExit('Stale '+str(out))

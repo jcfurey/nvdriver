@@ -1,7 +1,7 @@
 use super::*;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use small_vm::{Error, Layout, Phase, Program, Role, SmallVm};
-extern "C" {
+unsafe extern "C" {
     fn fixture_fail_nth_dma(n: u32);
     fn fixture_small_vm_produce(address: u64, index: u32, value: u32) -> i32;
     fn fixture_small_vm_pte(address: u64, readonly: u32) -> u64;

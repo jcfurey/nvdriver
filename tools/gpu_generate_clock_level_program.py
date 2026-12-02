@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Compile pinned020153 inference into safe, fixed-width owned-image operations.
 Unsupported syntax fails; all memory/provider effects remain checked Rust.
 Original machine-instruction image comparisons validate the resulting program.
@@ -140,7 +140,7 @@ for key in ['param_1','param_2','param_3','param_4','param_5','unaff_RBP']:code+
 code+='const LOCAL_COUNT:usize='+str(len(vars))+';\n'
 for name in ['_nv021326rm','_nv021357rm','_nv021342rm']:code+='const TEMPLATE_'+name[3:9]+':u64='+str(globals[name])+';\n'
 # Format only small trailing declarations; skip tables for stable bounded source.
-channel=re.search(r'channel\s*=\s*"([^"]+)"',(r/'rust-toolchain.toml').read_text())[1];rustfmt=Path.home()/'.rustup/toolchains'/f'{channel}-x86_64-unknown-linux-gnu/bin/rustfmt';code=subprocess.run([str(rustfmt),'--edition','2021'],input=code,text=True,capture_output=True,check=True).stdout
+channel=re.search(r'channel\s*=\s*"([^"]+)"',(r/'rust-toolchain.toml').read_text())[1];rustfmt=Path.home()/'.rustup/toolchains'/f'{channel}-x86_64-unknown-linux-gnu/bin/rustfmt';code=subprocess.run([str(rustfmt),'--edition','2024'],input=code,text=True,capture_output=True,check=True).stdout
 report={'artifact_sha256':artifact_sha,'inferred_c_sha256':hashlib.sha256(source.encode()).hexdigest(),'variables':len(vars),'expressions':len(exprs),'operations':len(ops),'calls':calls,'limits':'Generated fulloriginalinferredC control/store program. Actualboundownedmemory/services and independentoriginalinstructionparity remain required. No native/GPU execution.'}
 for dest,content in [(r/'src/nvidia/src/gpu/clock_level_program.rs',code),(r/'reports/gpu-clock-level-program.json',json.dumps(report,indent=2)+'\n')]:
  if options.check:assert dest.read_text()==content,'Stale '+str(dest)

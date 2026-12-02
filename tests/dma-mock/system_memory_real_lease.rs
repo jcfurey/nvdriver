@@ -17,7 +17,7 @@ use core::{
 };
 use std::sync::Mutex;
 static LOCK: Mutex<()> = Mutex::new(());
-extern "C" {
+unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_alloc_calls() -> u32;
@@ -31,45 +31,49 @@ struct Cleanup {
     destroyed: *const AtomicU32,
 }
 unsafe extern "C" fn destroy(owner: *mut c_void) {
-    let owner = Box::from_raw(owner.cast::<Cleanup>());
-    assert_eq!(fixture_pci_close(owner.pci), 0);
-    (*owner.destroyed).fetch_add(1, Ordering::AcqRel);
-    drop(Box::from_raw(owner.gpu));
+    unsafe {
+        let owner = Box::from_raw(owner.cast::<Cleanup>());
+        assert_eq!(fixture_pci_close(owner.pci), 0);
+        (*owner.destroyed).fetch_add(1, Ordering::AcqRel);
+        drop(Box::from_raw(owner.gpu));
+    }
 }
 unsafe extern "C" fn retry(_: *mut c_void) {
     panic!("unexpected root-DMA cleanup failure");
 }
 unsafe fn prepare(destroyed: &AtomicU32) -> (*mut c_void, *mut gpu::KernelGpu) {
-    let pci = fixture_pci_create();
-    let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
-    let cleanup = Box::into_raw(Box::new(Cleanup {
-        gpu: storage,
-        pci,
-        destroyed,
-    }));
-    let info = gpu::ProbeInfo {
-        vendor: 0x10de,
-        device: 0x1db5,
-        subvendor: 0x10de,
-        subdevice: 0,
-        boot0: 0x140000a1,
-        boot1: 0,
-        boot42: 0x14000000,
-    };
-    assert_eq!(
-        gpu::nv_rs_gpu_prepare_owned(
+    unsafe {
+        let pci = fixture_pci_create();
+        let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
+        let cleanup = Box::into_raw(Box::new(Cleanup {
+            gpu: storage,
             pci,
-            &info,
-            storage.cast(),
-            cleanup.cast(),
-            Some(destroy),
-            Some(retry),
-            None,
-            None
-        ),
-        0
-    );
-    (pci, storage.cast())
+            destroyed,
+        }));
+        let info = gpu::ProbeInfo {
+            vendor: 0x10de,
+            device: 0x1db5,
+            subvendor: 0x10de,
+            subdevice: 0,
+            boot0: 0x140000a1,
+            boot1: 0,
+            boot42: 0x14000000,
+        };
+        assert_eq!(
+            gpu::nv_rs_gpu_prepare_owned(
+                pci,
+                &info,
+                storage.cast(),
+                cleanup.cast(),
+                Some(destroy),
+                Some(retry),
+                None,
+                None
+            ),
+            0
+        );
+        (pci, storage.cast())
+    }
 }
 #[repr(C)]
 struct Config {
@@ -104,21 +108,23 @@ fn config() -> Config {
 }
 type Memory = system_memory::KernelSystemMemory<Option<gpu::GpuLease>>;
 unsafe fn memory(pci: *mut c_void, gpu: *mut gpu::KernelGpu) -> Memory {
-    let mut storage = MaybeUninit::<Memory>::uninit();
-    let mut initialized = 0;
-    let cfg = config();
-    assert_eq!(
-        ffi::nv_rs_sysmem_prepare(
-            pci,
-            gpu,
-            (&cfg as *const Config).cast(),
-            storage.as_mut_ptr(),
-            &mut initialized
-        ),
-        0
-    );
-    assert_eq!(initialized, 1);
-    storage.assume_init()
+    unsafe {
+        let mut storage = MaybeUninit::<Memory>::uninit();
+        let mut initialized = 0;
+        let cfg = config();
+        assert_eq!(
+            ffi::nv_rs_sysmem_prepare(
+                pci,
+                gpu,
+                (&cfg as *const Config).cast(),
+                storage.as_mut_ptr(),
+                &mut initialized
+            ),
+            0
+        );
+        assert_eq!(initialized, 1);
+        storage.assume_init()
+    }
 }
 #[test]
 fn actual_lease_runs_c_export_contract_and_prepared_gpu_allocates_nothing() {

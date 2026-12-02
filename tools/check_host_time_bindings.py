@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original RM-to-OS thunk relocations and nanosecond argument instructions only."""
 import hashlib,json,struct,warnings
 from pathlib import Path

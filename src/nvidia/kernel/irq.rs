@@ -22,7 +22,7 @@ pub const INTX: u32 = 4;
 pub const NONE: u32 = 0;
 pub const HANDLED: u32 = 1;
 pub const WAKE_THREAD: u32 = 2;
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_registry_msi_options(
         global: *mut *const c_char,
         per_device: *mut *const c_char,
@@ -88,31 +88,33 @@ impl ColdRegistration {
     /// The caller admitted the GV100 physical profile and retains D0 and the
     /// device-open gate. No producer can enable sources until HAL binding.
     pub(crate) unsafe fn register(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            use nv_rs_core::gpu::gv100::stall::{mask_before_registration, ColdMaskError};
-            mask_before_registration(guard).map_err(|error| match error {
-                ColdMaskError::Access(NvStatus(0xf)) => -19,
-                ColdMaskError::Access(_) => -5,
-                ColdMaskError::StillEnabled { .. } => -16,
-            })?;
+        unsafe {
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                use nv_rs_core::gpu::gv100::stall::{mask_before_registration, ColdMaskError};
+                mask_before_registration(guard).map_err(|error| match error {
+                    ColdMaskError::Access(NvStatus(0xf)) => -19,
+                    ColdMaskError::Access(_) => -5,
+                    ColdMaskError::StillEnabled { .. } => -16,
+                })?;
+            }
+            let policy = ColdPciPolicy::resolve(guard)?;
+            let mut raw = ptr::null_mut();
+            let status = nv_rs_irq_register_cold_pci(
+                guard.pci_token(),
+                policy.msi_config,
+                policy.admitted_msix_vectors,
+                policy.msi_capable,
+                policy.legacy_irq_present,
+                &mut raw,
+            );
+            if status != 0 {
+                return Err(status);
+            }
+            Ok(Self(LinuxIrq {
+                raw: Some(NonNull::new(raw).ok_or(-5)?),
+            }))
         }
-        let policy = ColdPciPolicy::resolve(guard)?;
-        let mut raw = ptr::null_mut();
-        let status = nv_rs_irq_register_cold_pci(
-            guard.pci_token(),
-            policy.msi_config,
-            policy.admitted_msix_vectors,
-            policy.msi_capable,
-            policy.legacy_irq_present,
-            &mut raw,
-        );
-        if status != 0 {
-            return Err(status);
-        }
-        Ok(Self(LinuxIrq {
-            raw: Some(NonNull::new(raw).ok_or(-5)?),
-        }))
     }
 
     pub(crate) fn raw_ptr(&self) -> *mut c_void {
@@ -127,15 +129,17 @@ impl ColdRegistration {
         ops: &IrqCallbacks,
         context: NonNull<c_void>,
     ) -> Result<LinuxIrq, (i32, Self)> {
-        let raw = match self.0.pointer() {
-            Ok(raw) => raw,
-            Err(error) => return Err((error, self)),
-        };
-        let status = nv_rs_irq_bind(raw.as_ptr(), ops, context.as_ptr());
-        if status != 0 {
-            return Err((status, self));
+        unsafe {
+            let raw = match self.0.pointer() {
+                Ok(raw) => raw,
+                Err(error) => return Err((error, self)),
+            };
+            let status = nv_rs_irq_bind(raw.as_ptr(), ops, context.as_ptr());
+            if status != 0 {
+                return Err((status, self));
+            }
+            Ok(self.0)
         }
-        Ok(self.0)
     }
 
     pub(crate) fn mode(&self) -> u32 {
@@ -249,21 +253,23 @@ impl LinuxIrq {
         ops: &IrqCallbacks,
         context: NonNull<c_void>,
     ) -> Result<Self, i32> {
-        let mut raw = core::ptr::null_mut();
-        let status = nv_rs_irq_prepare(
-            pci.lease_pointer(),
-            allowed,
-            max,
-            ops,
-            context.as_ptr(),
-            &mut raw,
-        );
-        if status != 0 {
-            return Err(status);
+        unsafe {
+            let mut raw = core::ptr::null_mut();
+            let status = nv_rs_irq_prepare(
+                pci.lease_pointer(),
+                allowed,
+                max,
+                ops,
+                context.as_ptr(),
+                &mut raw,
+            );
+            if status != 0 {
+                return Err(status);
+            }
+            Ok(Self {
+                raw: Some(NonNull::new(raw).ok_or(-5)?),
+            })
         }
-        Ok(Self {
-            raw: Some(NonNull::new(raw).ok_or(-5)?),
-        })
     }
     /// Prepare interrupts for a new, nonpersistent PCI adapter startup.
     /// # Safety
@@ -275,23 +281,25 @@ impl LinuxIrq {
         ops: &IrqCallbacks,
         context: NonNull<c_void>,
     ) -> Result<Self, i32> {
-        let mut raw = core::ptr::null_mut();
-        let status = nv_rs_irq_prepare_cold_pci(
-            pci.lease_pointer(),
-            policy.msi_config,
-            policy.admitted_msix_vectors,
-            policy.msi_capable,
-            policy.legacy_irq_present,
-            ops,
-            context.as_ptr(),
-            &mut raw,
-        );
-        if status != 0 {
-            return Err(status);
+        unsafe {
+            let mut raw = core::ptr::null_mut();
+            let status = nv_rs_irq_prepare_cold_pci(
+                pci.lease_pointer(),
+                policy.msi_config,
+                policy.admitted_msix_vectors,
+                policy.msi_capable,
+                policy.legacy_irq_present,
+                ops,
+                context.as_ptr(),
+                &mut raw,
+            );
+            if status != 0 {
+                return Err(status);
+            }
+            Ok(Self {
+                raw: Some(NonNull::new(raw).ok_or(-5)?),
+            })
         }
-        Ok(Self {
-            raw: Some(NonNull::new(raw).ok_or(-5)?),
-        })
     }
 
     fn pointer(&self) -> Result<NonNull<c_void>, i32> {

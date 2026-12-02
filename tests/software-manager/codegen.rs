@@ -12,20 +12,20 @@ mod system_os;
 mod system_platform;
 use core::num::NonZeroU64;
 use software_manager::Manager;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static SM_INIT: fn(nv_rs_core::hypervisor::HypervisorType) -> Result<(), i32> =
     software_manager::initialize;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static SM_SHUT: fn() -> Result<(), i32> = software_manager::shutdown;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static SM_RANGE: fn(&mut Manager) -> Result<NonZeroU64, i32> = Manager::reserve_device_range;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static SM_KEY: fn(&mut Manager) -> Result<nv_rs_core::gpu::timeout::GpuId, i32> =
     Manager::allocate_timeout_key;
 fn scoped_key() -> Result<u32, i32> {
     software_manager::with(|m| m.allocate_timeout_key().map(|id| id.0))
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static SM_WITH: fn() -> Result<u32, i32> = scoped_key;
 
 #[panic_handler]

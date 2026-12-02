@@ -14,6 +14,10 @@ bind_one() {
     [ -c "$src" ] || return 0
     local src_dev
     src_dev=$(stat -Lc '%t:%T' "$src")
+    if [ -L "$dst" ]; then
+        # Always replace symlinks with real bind mounts: nvidia-ctk cdi generate skips symlinks (#158).
+        rm -f "$dst"
+    fi
     if mountpoint -q "$dst" 2>/dev/null; then
         local dst_dev
         dst_dev=$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)

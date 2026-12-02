@@ -60,18 +60,36 @@ static bool bringup_bar1;
 module_param(bringup_bar1, bool, 0400);
 MODULE_PARM_DESC(bringup_bar1, "With bringup >= 4: during first-open stage::load while BAR2 is bound, run BAR1 KernelBus PostLoad setup, proof mapping, and unbind (notes 4231xxxx). Off: levels 1 to 9 make no BAR1 access");
 bool nv_rs_bringup_bar1(void) { return bringup_bar1; }
-static bool runtime_engines;
+#ifdef NV_RS_PCI_TEST_EDU
+static bool runtime_engines = false;
+#else
+static bool runtime_engines = true;
+#endif
 module_param(runtime_engines, bool, 0400);
-MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions; tears down on remove");
+MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
-static unsigned int v100_hbm_ndiv = 82;
+static unsigned int v100_hbm_ndiv = 0;
 module_param(v100_hbm_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 0=stock 877.5MHz)");
+MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
+static char v100_hbm_ndiv_map[256] = "";
+module_param_string(v100_hbm_ndiv_map, v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map), 0644);
+MODULE_PARM_DESC(v100_hbm_ndiv_map, "Optional per-PCI-BDF GV100 HBM2 NDIV overrides, e.g. '0000:81:00.0=67,82:00.0=82' (runtime-writable via sysfs)");
+size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map));
+    if (n > cap)
+        n = cap;
+    memcpy(out, v100_hbm_ndiv_map, n);
+    return n;
+}
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
 {
     pr_info("nvidia_rs: GV100 HBM2 clock unlocked: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us)\n",
@@ -83,6 +101,20 @@ static unsigned int v100_p0_gpc_ndiv = 190;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
+static char v100_p0_gpc_ndiv_map[256] = "";
+module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);
+MODULE_PARM_DESC(v100_p0_gpc_ndiv_map, "Optional per-PCI-BDF GV100 P0 GPC NDIV overrides, e.g. '0000:81:00.0=172,82:00.0=190' (runtime-writable via sysfs)");
+size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map));
+    if (n > cap)
+        n = cap;
+    memcpy(out, v100_p0_gpc_ndiv_map, n);
+    return n;
+}
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
 MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)");
@@ -95,6 +127,22 @@ u32 nv_rs_v100_p0_volt_uv(void) {
         return 1050000u;
     return v100_p0_volt_uv;
 }
+static unsigned int force_pcie_gen = 0;
+module_param(force_pcie_gen, uint, 0644);
+MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
+u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
+static bool idle_pstate = false;
+module_param(idle_pstate, bool, 0644);
+MODULE_PARM_DESC(idle_pstate, "Opt-in built-in headless idle P-state power governor (default 0; 1 steps GPC to low-power idle after idle_pstate_delay_s, #169)");
+bool nv_rs_idle_pstate(void) { return READ_ONCE(idle_pstate); }
+static unsigned int idle_pstate_delay_s = 5;
+module_param(idle_pstate_delay_s, uint, 0644);
+MODULE_PARM_DESC(idle_pstate_delay_s, "Consecutive idle seconds before idle_pstate steps down clocks (default 5, #169)");
+u32 nv_rs_idle_pstate_delay_s(void) { return READ_ONCE(idle_pstate_delay_s); }
+static unsigned int vram_limit_mb = 0;
+module_param(vram_limit_mb, uint, 0444);
+MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
+u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz)
 {
     pr_info("nvidia_rs: GV100 P0 boost active: GPC %u.%u -> %u.%u MHz, XBAR %u.%u MHz\n",
@@ -168,6 +216,20 @@ u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
     return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
            ((u32)pdev->bus->number << 8) |
            (u32)PCI_SLOT(pdev->devfn);
+}
+
+bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *func)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev;
+    if (!device || !domain || !bus || !dev || !func)
+        return false;
+    pdev = to_pci_dev(device);
+    *domain = (u16)pci_domain_nr(pdev->bus);
+    *bus = pdev->bus->number;
+    *dev = (u8)PCI_SLOT(pdev->devfn);
+    *func = (u8)PCI_FUNC(pdev->devfn);
+    return true;
 }
 
 static int runtime_kthread_fn(void *data)
@@ -383,7 +445,10 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
-        wait_for_completion(&owner->runtime_stopped);
+        if (!wait_for_completion_timeout(&owner->runtime_stopped, msecs_to_jiffies(10000))) {
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
+        }
         owner->runtime_started = false;
         owner->runtime_parked = false;
     }

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """End-to-end Unicorn binary oracle + mock-hardware Boot-to-CUDA verification harness
 for Pillar 1A & 2A Live Kernel Runtime Wiring:
 

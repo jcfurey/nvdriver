@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Exact580 Device cuInit control instructions in isolated RAM, no GPU/native calls."""
 from pathlib import Path
 import argparse,hashlib,json,struct,warnings

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Read original ELF symbols/source only; never call or change the driver."""
 from pathlib import Path
 import hashlib

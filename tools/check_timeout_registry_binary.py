@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute whole closed580059508/059485 with scripted registry/log/assert.
 No kernel load, physical GPU access or NBSI fallback implementation is implied.
 """

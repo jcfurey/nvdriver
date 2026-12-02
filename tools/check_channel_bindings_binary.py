@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Evaluate original pure vtable-setter machine instructions under Unicorn, no target calls."""
 import hashlib,json,struct,warnings
 from pathlib import Path

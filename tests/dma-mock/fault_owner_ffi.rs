@@ -22,10 +22,12 @@ unsafe fn prepare_owner(
     pci: *mut c_void,
     entries: u32,
 ) -> Result<FaultOwner<Registers>, (Error, FaultOwner<Registers>)> {
-    let lease = kernel_gpu::GpuLease::acquire_pinned(gpu).unwrap();
-    let transferred = lease.try_clone().unwrap();
-    drop(lease);
-    FaultOwner::prepare(transferred, pci, 32, entries)
+    unsafe {
+        let lease = kernel_gpu::GpuLease::acquire_pinned(gpu).unwrap();
+        let transferred = lease.try_clone().unwrap();
+        drop(lease);
+        FaultOwner::prepare(transferred, pci, 32, entries)
+    }
 }
 #[test]
 fn actual_factory_retains_same_gpu_and_module_before_any_activation() {
@@ -149,7 +151,7 @@ fn active_owner_survives_ring_failure_until_explicit_quiesced_close() {
         assert_eq!(closed.load(Ordering::Acquire), 0);
     }
 }
-extern "C" {
+unsafe extern "C" {
     fn fixture_fault_size_config(value: u32, capacity: u32, fail_at: u32);
     fn fixture_fault_size_lock() -> i32;
     fn fixture_fault_size_unlock();
@@ -158,50 +160,52 @@ extern "C" {
     fn fixture_fault_size_disable();
 }
 unsafe extern "C" fn size_lock(_: *mut c_void) -> i32 {
-    fixture_fault_size_lock()
+    unsafe { fixture_fault_size_lock() }
 }
 unsafe extern "C" fn size_unlock(_: *mut c_void) {
-    fixture_fault_size_unlock()
+    unsafe { fixture_fault_size_unlock() }
 }
 pub(super) unsafe fn prepare_size_gpu(
     destroyed: &AtomicU32,
     retries: &AtomicU32,
     closed: &AtomicI32,
 ) -> (*mut kernel_gpu::KernelGpu, *mut c_void) {
-    let pci = fixture_pci_create();
-    let storage = Box::into_raw(Box::new(
-        core::mem::MaybeUninit::<kernel_gpu::KernelGpu>::uninit(),
-    ));
-    let owner = Box::into_raw(Box::new(GpuTestOwner {
-        gpu: storage,
-        pci,
-        destroyed,
-        retries,
-        close_result: closed,
-    }));
-    let info = kernel_gpu::ProbeInfo {
-        vendor: 0x10de,
-        device: 0x1db5,
-        subvendor: 0x10de,
-        subdevice: 0,
-        boot0: 0x140000a1,
-        boot1: 0,
-        boot42: 0x14000000,
-    };
-    assert_eq!(
-        kernel_gpu::nv_rs_gpu_prepare_owned(
+    unsafe {
+        let pci = fixture_pci_create();
+        let storage = Box::into_raw(Box::new(
+            core::mem::MaybeUninit::<kernel_gpu::KernelGpu>::uninit(),
+        ));
+        let owner = Box::into_raw(Box::new(GpuTestOwner {
+            gpu: storage,
             pci,
-            &info,
-            storage.cast(),
-            owner.cast(),
-            Some(destroy_gpu_owner),
-            Some(retry_gpu_owner),
-            Some(size_lock),
-            Some(size_unlock)
-        ),
-        0
-    );
-    (storage.cast(), pci)
+            destroyed,
+            retries,
+            close_result: closed,
+        }));
+        let info = kernel_gpu::ProbeInfo {
+            vendor: 0x10de,
+            device: 0x1db5,
+            subvendor: 0x10de,
+            subdevice: 0,
+            boot0: 0x140000a1,
+            boot1: 0,
+            boot42: 0x14000000,
+        };
+        assert_eq!(
+            kernel_gpu::nv_rs_gpu_prepare_owned(
+                pci,
+                &info,
+                storage.cast(),
+                owner.cast(),
+                Some(destroy_gpu_owner),
+                Some(retry_gpu_owner),
+                Some(size_lock),
+                Some(size_unlock)
+            ),
+            0
+        );
+        (storage.cast(), pci)
+    }
 }
 #[test]
 fn actual_default_size_registers_under_gpu_lock_determine_allocation_capacity() {
@@ -291,7 +295,7 @@ fn default_setup_uncertain_write_or_live_producer_retains_pin_without_allocation
     }
 }
 
-extern "C" {
+unsafe extern "C" {
     fn fixture_fault_cpu_fail_alloc(fail: bool);
     fn fixture_fault_cpu_fail_free(count: u32);
     fn fixture_fault_cpu_live() -> u32;

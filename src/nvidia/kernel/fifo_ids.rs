@@ -16,7 +16,7 @@ use nv_rs_core::{
     },
     gpu::timer::interrupt,
 };
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(p: *mut c_void) -> i32;
     fn nv_rs_clock_store_process_context() -> bool;
@@ -107,63 +107,65 @@ impl FifoNamespace {
     /// a self-pinning cycle. groups is its actual selected group capacity, not the
     /// RM GPU-instance count, hardware ceiling, or guessed channel capacity.
     pub unsafe fn attach_gv100(gpu: GpuLease, groups: u16) -> Result<Self, CreationFailure> {
-        if !nv_rs_clock_store_process_context() {
-            return Err(CreationFailure {
-                error: Error::Context,
-                owner: None,
-                gpu: Some(gpu),
-            });
-        }
-        if gpu.identity() != Ok((0x14, 0)) {
-            return Err(CreationFailure {
-                error: Error::Gpu(-19),
-                owner: None,
-                gpu: Some(gpu),
-            });
-        }
-        if groups == 0 || groups > 4096 {
-            return Err(CreationFailure {
-                error: Error::Ids(ids::Error::Argument),
-                owner: None,
-                gpu: Some(gpu),
-            });
-        }
-        let pointer = match NonNull::new(
-            nv_rs_clock_store_alloc(mem::size_of::<Stored>()).cast::<Stored>(),
-        ) {
-            Some(pointer) => pointer,
-            None => {
+        unsafe {
+            if !nv_rs_clock_store_process_context() {
                 return Err(CreationFailure {
-                    error: Error::Allocation,
+                    error: Error::Context,
                     owner: None,
                     gpu: Some(gpu),
-                })
+                });
             }
-        };
-        let raw = pointer.as_ptr();
-        // kvzalloc provides the two inert integer-only owners in place.
-        ptr::addr_of_mut!((*raw).gpu).write(ManuallyDrop::new(gpu));
-        ptr::addr_of_mut!((*raw).references).write(AtomicU32::new(1));
-        let mut owner = Self {
-            pointer: Some(pointer),
-        };
-        let initialized = (&mut *(*raw).ids.get())
-            .initialize(groups)
-            .map_err(Error::Ids)
-            .and_then(|()| {
-                (&mut *(*raw).deadlines.get())
-                    .initialize(groups)
-                    .map_err(Error::Deadline)
-            });
-        if let Err(error) = initialized {
-            let _ = owner.close();
-            return Err(CreationFailure {
-                error,
-                owner: Some(owner),
-                gpu: None,
-            });
+            if gpu.identity() != Ok((0x14, 0)) {
+                return Err(CreationFailure {
+                    error: Error::Gpu(-19),
+                    owner: None,
+                    gpu: Some(gpu),
+                });
+            }
+            if groups == 0 || groups > 4096 {
+                return Err(CreationFailure {
+                    error: Error::Ids(ids::Error::Argument),
+                    owner: None,
+                    gpu: Some(gpu),
+                });
+            }
+            let pointer = match NonNull::new(
+                nv_rs_clock_store_alloc(mem::size_of::<Stored>()).cast::<Stored>(),
+            ) {
+                Some(pointer) => pointer,
+                None => {
+                    return Err(CreationFailure {
+                        error: Error::Allocation,
+                        owner: None,
+                        gpu: Some(gpu),
+                    })
+                }
+            };
+            let raw = pointer.as_ptr();
+            // kvzalloc provides the two inert integer-only owners in place.
+            ptr::addr_of_mut!((*raw).gpu).write(ManuallyDrop::new(gpu));
+            ptr::addr_of_mut!((*raw).references).write(AtomicU32::new(1));
+            let mut owner = Self {
+                pointer: Some(pointer),
+            };
+            let initialized = (&mut *(*raw).ids.get())
+                .initialize(groups)
+                .map_err(Error::Ids)
+                .and_then(|()| {
+                    (&mut *(*raw).deadlines.get())
+                        .initialize(groups)
+                        .map_err(Error::Deadline)
+                });
+            if let Err(error) = initialized {
+                let _ = owner.close();
+                return Err(CreationFailure {
+                    error,
+                    owner: Some(owner),
+                    gpu: None,
+                });
+            }
+            Ok(owner)
         }
-        Ok(owner)
     }
     pub fn matches_gpu(&self, gpu: &GpuLease) -> bool {
         self.pointer
@@ -205,9 +207,11 @@ impl FifoNamespace {
         timer: &mut impl deadline::Timer,
         mode: deadline::Mode,
     ) -> Result<(), NvStatus> {
-        let stored = self.pointer.ok_or(NvStatus(0x40))?.as_ref();
-        let _lock = lock(stored);
-        deadline::rearm_locked(&*stored.deadlines.get(), timer, mode)
+        unsafe {
+            let stored = self.pointer.ok_or(NvStatus(0x40))?.as_ref();
+            let _lock = lock(stored);
+            deadline::rearm_locked(&*stored.deadlines.get(), timer, mode)
+        }
     }
 
     /// # Safety
@@ -224,16 +228,18 @@ impl FifoNamespace {
         mode: deadline::Mode,
         expire: impl FnMut(u16) -> Result<(), NvStatus>,
     ) -> Result<Option<Result<(), NvStatus>>, NvStatus> {
-        let stored = self.pointer.ok_or(NvStatus(0x40))?.as_ref();
-        if !stored.gpu.matches_pci(pci.token()) {
-            return Err(NvStatus(0x40));
+        unsafe {
+            let stored = self.pointer.ok_or(NvStatus(0x40))?.as_ref();
+            if !stored.gpu.matches_pci(pci.token()) {
+                return Err(NvStatus(0x40));
+            }
+            let mut owner = DeadlineOwner {
+                stored,
+                timer,
+                expire,
+            };
+            timer::service_fifo_interrupt(pci, kind, &mut owner, mode)
         }
-        let mut owner = DeadlineOwner {
-            stored,
-            timer,
-            expire,
-        };
-        timer::service_fifo_interrupt(pci, kind, &mut owner, mode)
     }
 
     pub fn close(&mut self) -> Result<(), Error> {

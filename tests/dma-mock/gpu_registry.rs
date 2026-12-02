@@ -11,7 +11,7 @@ use std::sync::{
     Arc, Barrier, Mutex,
 };
 static TEST_LOCK: Mutex<()> = Mutex::new(());
-extern "C" {
+unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_module_pins() -> u32;
@@ -22,10 +22,12 @@ struct Cleanup {
     destroyed: Arc<AtomicUsize>,
 }
 unsafe extern "C" fn destroy(raw: *mut c_void) {
-    let owner = Box::from_raw(raw.cast::<Cleanup>());
-    assert_eq!(fixture_pci_close(owner.pci), 0);
-    drop(Box::from_raw(owner.gpu));
-    owner.destroyed.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        let owner = Box::from_raw(raw.cast::<Cleanup>());
+        assert_eq!(fixture_pci_close(owner.pci), 0);
+        drop(Box::from_raw(owner.gpu));
+        owner.destroyed.fetch_add(1, Ordering::SeqCst);
+    }
 }
 unsafe extern "C" fn retry(_: *mut c_void) {
     panic!("unexpected cleanup retry");

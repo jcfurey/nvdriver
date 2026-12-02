@@ -25,14 +25,16 @@ pub unsafe fn initialize<D: RegisterIo>(
     state: &mut rom_source::State,
     display: Option<rom_source::Display<'_, D>>,
 ) -> Result<u8, Error> {
-    let mut boot = owner.lock_register_io().map_err(Error::Unavailable)?;
-    let (architecture, implementation) = owner.identity().map_err(Error::Unavailable)?;
-    let selection = rom_source::Selection::select(architecture, implementation, runtime)
-        .map_err(Error::Factory)?;
-    let queried =
-        rom_source::initialize(selection, state, &mut boot, display).map_err(Error::Stage)?;
-    if let Err(error) = owner.identity() {
-        return Err(Error::Removed { error, queried });
+    unsafe {
+        let mut boot = owner.lock_register_io().map_err(Error::Unavailable)?;
+        let (architecture, implementation) = owner.identity().map_err(Error::Unavailable)?;
+        let selection = rom_source::Selection::select(architecture, implementation, runtime)
+            .map_err(Error::Factory)?;
+        let queried =
+            rom_source::initialize(selection, state, &mut boot, display).map_err(Error::Stage)?;
+        if let Err(error) = owner.identity() {
+            return Err(Error::Removed { error, queried });
+        }
+        Ok(queried)
     }
-    Ok(queried)
 }

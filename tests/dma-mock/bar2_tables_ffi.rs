@@ -1,7 +1,7 @@
 use super::*;
 use bar2_tables::LinuxArena;
 use nv_rs_core::mmu::{Aperture, Architecture, Protection, Pte};
-extern "C" {
+unsafe extern "C" {
     fn fixture_volta_fault_sys_pte(address: u64) -> u64;
     fn fixture_fail_nth_dma(n: u32);
 }

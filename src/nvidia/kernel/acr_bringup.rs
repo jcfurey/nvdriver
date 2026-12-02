@@ -62,7 +62,7 @@ use nv_rs_core::{
     mmu::{bar2_setup, engine_discovery::EngineRecord, engine_discovery::Topology, placement},
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -1226,7 +1226,7 @@ impl Buffers {
 /// `storage` holds at least `bytes` bytes and nothing else refers to them
 /// while the slice lives.
 unsafe fn slice<'a>(storage: &'a Storage, bytes: usize) -> &'a mut [u8] {
-    core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(), bytes)
+    unsafe { core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(), bytes) }
 }
 
 /// The unload on its own frame: the image preparation the constructor makes
@@ -1472,7 +1472,7 @@ impl<'a> Prepared<'a> {
     /// No other reference to the workspace is alive: the caller is a level
     /// above, called between the steps of this one.
     pub(crate) unsafe fn workspace(&self) -> &'a mut Workspace {
-        &mut *self.buffers.workspace.pointer.cast::<Workspace>().as_ptr()
+        unsafe { &mut *self.buffers.workspace.pointer.cast::<Workspace>().as_ptr() }
     }
 }
 

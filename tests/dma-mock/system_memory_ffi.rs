@@ -12,7 +12,7 @@ use nv_rs_core::{
 use std::{cell::RefCell, rc::Rc};
 use system_memory::{GpuLifetime, KernelSystemMemory};
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-extern "C" {
+unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_live_dma() -> u32;
@@ -90,12 +90,14 @@ fn params() -> [u8; 128] {
     p
 }
 unsafe fn owner(pci: *mut c_void, state: Rc<RefCell<State>>) -> KernelSystemMemory<TestLease> {
-    state.borrow_mut().leases += 1;
-    match KernelSystemMemory::prepare(pci, TestLease(state), 1, 2, 3, facts(), constraints()) {
-        Ok(owner) => owner,
-        Err(mut failure) => {
-            failure.owner.close().unwrap();
-            panic!("prepare {}", failure.error);
+    unsafe {
+        state.borrow_mut().leases += 1;
+        match KernelSystemMemory::prepare(pci, TestLease(state), 1, 2, 3, facts(), constraints()) {
+            Ok(owner) => owner,
+            Err(mut failure) => {
+                failure.owner.close().unwrap();
+                panic!("prepare {}", failure.error);
+            }
         }
     }
 }

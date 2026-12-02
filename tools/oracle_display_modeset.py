@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """Standalone x86_64 Unicorn binary oracle for Display / EVO / NvDisplay & Modeset parity.
 
 Executes real 580.178.04 `nv-kernel.o_binary` functions in Unicorn and verifies exact

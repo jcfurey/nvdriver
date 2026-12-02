@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 from pathlib import Path
 import json,subprocess,os,time,hashlib
 ROOT=Path('/home/geodd/nvidia-driver/analysis-580.178.04');OUT=Path('/home/geodd/nvidia-driver-rs/reports/gpu-falcon-bootstrap-rea');OUT.mkdir(parents=True,exist_ok=True)

@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Recover bounded selected original ACR packed bundle storage, CPU-only.
 Payloads are artifact evidence, not authenticated/ready firmware objects.
 """

@@ -28,7 +28,7 @@ type Bar2Mapping = crate::shared_bar2::Mapping<Registers>;
 type Fault = crate::fault_owner::FaultOwner<Registers>;
 type IrqRegisters<'a> = crate::pci::IrqRegisters<'a>;
 type IrqDispatch = fn(&mut IrqRegisters<'_>, Engine) -> nv_rs_abi::NvStatus;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_NONSTALL_SERVICE: unsafe fn(
     &crate::pci::LinuxPci,
     &nonstall::DeviceState,
@@ -44,21 +44,21 @@ unsafe fn gv100_nonstall_service(
     routes: Option<&StallRoutes<'_>>,
     dispatch: IrqDispatch,
 ) -> Result<nonstall::ServiceResult, nv_rs_abi::NvStatus> {
-    nonstall::service(&mut pci.irq_registers(), state, routes, dispatch)
+    unsafe { nonstall::service(&mut pci.irq_registers(), state, routes, dispatch) }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_TIMER_ACK: unsafe fn(
     &crate::pci::LinuxPci,
     interrupt::Kind,
     Option<fn()>,
 ) -> Result<bool, nv_rs_abi::NvStatus> = crate::timer::service_interrupt::<fn()>;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_FIFO_DEADLINE: fn(
     &mut crate::fifo_ids::ChannelIds,
     u64,
     u32,
 ) -> Result<(), crate::fifo_ids::Error> = crate::fifo_ids::ChannelIds::schedule_deadline;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_FIFO_NAMESPACE: unsafe fn(
     GpuLease,
     u16,
@@ -67,11 +67,11 @@ pub static NV_RS_AUDIT_GV100_FIFO_NAMESPACE: unsafe fn(
     crate::fifo_ids::CreationFailure,
 > = crate::fifo_ids::FifoNamespace::attach_gv100;
 type DeadlineExpiry = fn(u16) -> Result<(), nv_rs_abi::NvStatus>;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_FIFO_ROTATION: fn(&mut u32, &mut [timeslice::Member]) =
     timeslice::select_round_robin;
 type TimesliceDiagnostic = fn(timeslice::Diagnostic);
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_RUNLIST_PREEMPT: unsafe fn(
     &GpuLease,
     &crate::pci::LinuxPci,
@@ -84,7 +84,7 @@ pub static NV_RS_AUDIT_GV100_RUNLIST_PREEMPT: unsafe fn(
     nv_rs_abi::NvStatus,
 > = crate::fifo_init::preempt_runlist;
 type ContextRestriction = fn(u8) -> Result<bool, nv_rs_abi::NvStatus>;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_FIFO_CONTEXT: unsafe fn(
     &crate::pci::LinuxPci,
     &mut context::Command,
@@ -100,9 +100,9 @@ unsafe fn fifo_context(
     policy: &preempt::Policy,
     restricted: ContextRestriction,
 ) -> Result<nv_rs_core::gpu::bringup::ExecutedStatus, nv_rs_abi::NvStatus> {
-    pci.submit_fifo_context(command, policy, restricted)
+    unsafe { pci.submit_fifo_context(command, policy, restricted) }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_FIFO_CONTEXT_WRAPPER: unsafe fn(
     &crate::pci::LinuxPci,
     &mut context::Dispatch,
@@ -112,7 +112,7 @@ pub static NV_RS_AUDIT_GV100_FIFO_CONTEXT_WRAPPER: unsafe fn(
     nv_rs_core::gpu::bringup::ExecutedStatus,
     nv_rs_abi::NvStatus,
 > = crate::pci::LinuxPci::dispatch_fifo_context;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_FIFO_LPWR: fn(
     &mut lpwr::Reference,
     &mut dyn lpwr::Services,
@@ -123,7 +123,7 @@ fn fifo_lpwr(
 ) -> Result<bool, nv_rs_abi::NvStatus> {
     reference.acquire(owner)
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_MUTEX_ACQUIRE: unsafe fn(
     &crate::pci::LinuxPci,
     &mut lpwr::mutex::Mutex,
@@ -132,13 +132,13 @@ pub static NV_RS_AUDIT_GV100_PMU_MUTEX_ACQUIRE: unsafe fn(
     lpwr::Attempt,
     nv_rs_abi::NvStatus,
 > = crate::pci::LinuxPci::try_pmu_lpwr_mutex;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_MUTEX_RELEASE: unsafe fn(
     &crate::pci::LinuxPci,
     &mut lpwr::mutex::Mutex,
     u32,
 ) -> Result<(), nv_rs_abi::NvStatus> = crate::pci::LinuxPci::release_pmu_lpwr_mutex;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_LPWR_ENGINE: fn(
     &mut lpwr::engine::Engine,
     u8,
@@ -151,7 +151,7 @@ fn lpwr_engine(
 ) -> Result<(), nv_rs_abi::NvStatus> {
     lpwr::engine::disable(state, engine, owner)
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_COMMAND_MEMORY: fn(
     u32,
     u32,
@@ -172,12 +172,12 @@ fn pmu_command_memory(
     memory.release(offset)?;
     Ok(allocation)
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_INIT: unsafe fn(
     &crate::pci::LinuxPci,
     &mut crate::pci::PmuPoll<'_, '_>,
 ) -> Result<u32, nv_rs_core::gpu::pmu_irq::Error> = crate::pci::LinuxPci::service_pmu_irq;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_WAIT: unsafe fn(
     &crate::gpu::GpuLease,
     &mut crate::gpu::LockedGpuRegisters,
@@ -188,7 +188,7 @@ pub static NV_RS_AUDIT_GV100_PMU_WAIT: unsafe fn(
     nv_rs_core::gpu::bringup::ExecutedStatus,
     crate::adapter_start::PmuWaitError,
 > = crate::adapter_start::wait_pmu_ready;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_STARTUP: unsafe fn(
     &crate::gpu::GpuLease,
     &mut crate::gpu::LockedGpuRegisters,
@@ -199,14 +199,14 @@ pub static NV_RS_AUDIT_GV100_PMU_STARTUP: unsafe fn(
     nv_rs_core::gpu::bringup::ExecutedStatus,
     crate::adapter_start::PmuWaitError,
 > = pmu_startup;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_STAGE_COMMAND: unsafe fn(
     &crate::pci::LinuxPci,
     &mut crate::pci::PmuMailbox,
     u32,
     &[u8],
 ) -> Result<(), nv_rs_abi::NvStatus> = crate::pci::LinuxPci::stage_pmu_command;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_PUBLISH_COMMAND: unsafe fn(
     &crate::pci::LinuxPci,
     &mut crate::pci::PmuMailbox,
@@ -216,7 +216,7 @@ pub static NV_RS_AUDIT_GV100_PMU_PUBLISH_COMMAND: unsafe fn(
     (),
     nv_rs_core::gpu::pmu_queue::Error,
 > = crate::pci::LinuxPci::publish_pmu_command;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_SUBMIT_COMMAND: unsafe fn(
     &crate::pci::LinuxPci,
     &mut crate::pci::PmuMailbox,
@@ -225,7 +225,7 @@ pub static NV_RS_AUDIT_GV100_PMU_SUBMIT_COMMAND: unsafe fn(
     nv_rs_core::gpu::pmu_sequence::Submitted,
     nv_rs_core::gpu::pmu_sequence::Error,
 > = crate::pci::LinuxPci::submit_pmu_command;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_SUBMIT_SYNC: unsafe fn(
     &crate::gpu::GpuLease,
     &mut crate::gpu::LockedGpuRegisters,
@@ -251,9 +251,9 @@ unsafe fn pmu_startup(
     io: &mut dyn nv_rs_core::gpu::timeout::Io,
     mode: nv_rs_core::gpu::pmu_wait::Mode,
 ) -> Result<nv_rs_core::gpu::bringup::ExecutedStatus, crate::adapter_start::PmuWaitError> {
-    crate::adapter_start::wait_pmu_startup(lease, guard, startup, io, mode)
+    unsafe { crate::adapter_start::wait_pmu_startup(lease, guard, startup, io, mode) }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_STALL_SCOPE: unsafe fn(
     &crate::pci::LinuxPci,
     &nv_rs_core::gpu::gv100::stall_routes::StallRoutes<'_>,
@@ -268,9 +268,9 @@ unsafe fn pmu_stall_scope(
     owner: &mut dyn crate::pci::PmuPollOwner<Context = usize>,
     poll: &mut crate::pci::PmuPoll<'_, '_>,
 ) -> Result<(), nv_rs_abi::NvStatus> {
-    pci.poll_pmu_irqs(routes, registered, owner, poll)
+    unsafe { pci.poll_pmu_irqs(routes, registered, owner, poll) }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_DEFERRED: unsafe fn(
     &mut nv_rs_core::gpu::pmu_deferred::Deferred,
     nv_rs_core::gpu::pmu_deferred::Policy,
@@ -290,9 +290,9 @@ unsafe fn pmu_deferred(
     pci: &crate::pci::LinuxPci,
     services: &mut dyn nv_rs_core::gpu::pmu_deferred::Services,
 ) -> Result<nv_rs_core::gpu::bringup::ExecutedStatus, nv_rs_abi::NvStatus> {
-    state.deliver(policy, cursors, reason, &mut pci.irq_registers(), services)
+    unsafe { state.deliver(policy, cursors, reason, &mut pci.irq_registers(), services) }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_PMU_DEFERRED_WORKER: fn(
     &mut nv_rs_core::gpu::pmu_deferred::Deferred,
     &mut dyn nv_rs_core::gpu::pmu_deferred::Services,
@@ -306,7 +306,7 @@ fn pmu_worker(
 ) -> Result<nv_rs_core::gpu::bringup::ExecutedStatus, nv_rs_abi::NvStatus> {
     state.dispatch_worker(services)
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_FIFO_SWITCH: unsafe fn(
     &GpuLease,
     &crate::pci::LinuxPci,
@@ -318,7 +318,7 @@ pub static NV_RS_AUDIT_GV100_FIFO_SWITCH: unsafe fn(
     switch::Outcome,
     nv_rs_abi::NvStatus,
 > = crate::fifo_init::expire_group;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_FIFO_WEIGHTED: fn(
     u32,
     &mut timeslice::Selection,
@@ -327,7 +327,7 @@ pub static NV_RS_AUDIT_GV100_FIFO_WEIGHTED: fn(
     TimesliceDiagnostic,
 ) -> Result<(), nv_rs_abi::NvStatus> = timeslice::select_member;
 type DeadlineInterruptResult = Result<Option<Result<(), nv_rs_abi::NvStatus>>, nv_rs_abi::NvStatus>;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_FIFO_PTIMER: unsafe fn(
     &crate::fifo_ids::FifoNamespace,
     &crate::pci::LinuxPci,
@@ -344,18 +344,18 @@ unsafe fn fifo_ptimer(
     mode: deadline::Mode,
     expire: DeadlineExpiry,
 ) -> DeadlineInterruptResult {
-    fifo.service_deadline_irq(pci, kind, timer, mode, expire)
+    unsafe { fifo.service_deadline_irq(pci, kind, timer, mode, expire) }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_COLD_PCI_IRQ_POLICY: unsafe fn(
     &mut crate::gpu::LockedGpuRegisters,
 ) -> Result<crate::irq::ColdPciPolicy, i32> = crate::irq::ColdPciPolicy::resolve;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_STALL_PROGRAM: fn(
     &mut crate::gpu::LockedGpuRegisters,
     nv_rs_core::gpu::gv100::stall::StallPolicy,
 ) -> Result<(), nv_rs_abi::NvStatus> = nv_rs_core::gpu::gv100::stall::program;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_STALL_PENDING: fn(
     &nv_rs_core::gpu::gv100::stall_routes::StallRoutes<'_>,
     &mut crate::gpu::LockedGpuRegisters,
@@ -371,7 +371,7 @@ fn gv100_stall_pending(
     routes.pending(io)
 }
 type Gv100EngineCache = nv_rs_core::mmu::engine_cache::EngineCache<22>;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_ENGINE_DISCOVER: fn(
     &mut Gv100EngineCache,
     nv_rs_core::mmu::engine_cache::Owner,
@@ -384,7 +384,7 @@ pub static NV_RS_AUDIT_GV100_ENGINE_DISCOVER: fn(
 > = Gv100EngineCache::discover;
 
 type BoundEngineLookup = fn(u32) -> Result<Option<u32>, nv_rs_abi::NvStatus>;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_GV100_STALL_FROM_FIFO: for<'a, 'b> fn(
     &'a Published<'b>,
     &'a mut [Route],
@@ -402,7 +402,7 @@ fn gv100_stall_from_fifo<'a>(
     StallRoutes::from_fifo(cache, storage, lookup)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_DEVICE_SOFTWARE_PREPARE: unsafe fn(
     &GpuLease,
     &mut crate::gpu::LockedGpuRegisters,
@@ -413,22 +413,22 @@ pub static NV_RS_AUDIT_DEVICE_SOFTWARE_PREPARE: unsafe fn(
 // Retain the new actual canonical CPU accessors and named registry composition.
 // No identity, diagnostics or thread service is invented to instantiate the
 // runtime factory, whose real parent association remains a separate dependency.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_TIMEOUT_FIELDS: fn(
     &crate::pf_software::PfSoftware,
 ) -> Result<crate::pf_software::TimeoutFields, i32> =
     crate::pf_software::PfSoftware::timeout_fields;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_TIMEOUT_COMMIT: unsafe fn(
     &mut crate::pf_software::PfSoftware,
     &nv_rs_core::gpu::timeout::config::Defaults,
 ) -> Result<(), i32> = crate::pf_software::PfSoftware::commit_timeout_defaults;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_TIMEOUT_INTERNAL_COMMIT: unsafe fn(
     &mut crate::pf_software::PfSoftware,
     u32,
 ) -> Result<(), i32> = crate::pf_software::PfSoftware::commit_timeout_override_internal;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_REGISTRY_DWORD_BASE: fn(
     &mut crate::registry::LinuxRegistry,
     &crate::pf_software::PfSoftware,
@@ -437,7 +437,7 @@ pub static NV_RS_AUDIT_REGISTRY_DWORD_BASE: fn(
     nv_rs_core::mmu::init::RegistryRead,
     crate::registry::Error,
 > = crate::registry::LinuxRegistry::read_dword_base;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_REGISTRY_DWORD_COMPLETE: fn(
     &mut crate::registry::CompleteDwordRegistry<'_, '_, '_>,
     &core::ffi::CStr,
@@ -451,7 +451,7 @@ fn registry_dword_complete(
 ) -> Result<nv_rs_core::mmu::init::RegistryRead, nv_rs_abi::NvStatus> {
     registry.read(key)
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_FAULT_PREPARE_DEFAULT: unsafe fn(
     GpuLease,
     *mut c_void,
@@ -461,17 +461,17 @@ pub static NV_RS_AUDIT_FAULT_PREPARE_DEFAULT: unsafe fn(
     Fault,
     (crate::fault_owner::Error, Fault),
 > = Fault::prepare_default;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_FAULT_CLOSE: fn(&mut Fault) -> Result<(), crate::fault_owner::Error> =
     Fault::close_unpublished;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_FAULT_RETIRE: unsafe fn(
     &mut Fault,
 ) -> Result<
     Option<Registers>,
     crate::fault_owner::Error,
 > = Fault::close_after_quiescence;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SHARED_BAR2_PREPARE: unsafe fn(
     crate::fault_owner::FaultOwner<Registers>,
     *mut c_void,
@@ -482,33 +482,33 @@ pub static NV_RS_AUDIT_SHARED_BAR2_PREPARE: unsafe fn(
     Bar2,
     crate::shared_bar2::Failure<Registers>,
 > = Bar2::prepare_after_admission;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SHARED_BAR2_CLOSE: fn(&mut Bar2) -> Result<(), crate::shared_bar2::Error> =
     Bar2::close;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SHARED_BAR2_FREEZE: fn(
     &mut Bar2,
     &mut crate::gpu::LockedGpuRegisters,
 ) -> Result<(), crate::shared_bar2::Error> = Bar2::freeze;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SHARED_BAR2_BIND: unsafe fn(
     &mut Bar2,
     &mut crate::gpu::LockedGpuRegisters,
     nv_rs_core::mmu::bar2::BindMode,
 ) -> Result<(), crate::shared_bar2::Error> = Bar2::issue_bind;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SHARED_BAR2_RETIRE: unsafe fn(
     &mut Bar2,
     Option<&mut crate::gpu::LockedGpuRegisters>,
 ) -> Result<(), crate::shared_bar2::Error> = Bar2::retire_after_gpu_quiescence;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SHARED_BAR2_REFERENCE: fn(
     &Bar2,
 ) -> Result<
     Bar2Reference,
     crate::shared_bar2::Error,
 > = Bar2::reference;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SHARED_BAR2_INSERT: unsafe fn(
     &mut Bar2Reference,
     nv_rs_core::dma::DeviceMapping,
@@ -516,14 +516,14 @@ pub static NV_RS_AUDIT_SHARED_BAR2_INSERT: unsafe fn(
 ) -> crate::fifo_methods::MapAttempt<
     Bar2Mapping,
 > = <Bar2Reference as crate::fifo_methods::Bar2Mapper>::insert_system_coherent;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SHARED_BAR2_REMOVE: unsafe fn(
     &mut Bar2Reference,
     &mut Bar2Mapping,
     Option<&mut crate::gpu::LockedGpuRegisters>,
 ) -> Result<(), nv_rs_abi::NvStatus> = <Bar2Reference as crate::fifo_methods::Bar2Mapper>::remove;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_FIRMWARE_UNPACK: fn(
     nv_rs_core::gpu::firmware_unpack::Header,
     nv_rs_core::gpu::firmware_unpack::Role,
@@ -534,12 +534,12 @@ pub static NV_RS_AUDIT_FIRMWARE_UNPACK: fn(
     crate::firmware::Firmware,
     crate::firmware::CreationFailure,
 > = crate::firmware::Firmware::unpack;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_FIRMWARE_CLOSE: fn(
     &mut crate::firmware::Firmware,
 ) -> Result<(), crate::firmware::Error> = crate::firmware::Firmware::close;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_NATIVE_POPULATE: fn(
     &mut SmallVm,
     u32,
@@ -550,23 +550,23 @@ pub static NV_RS_AUDIT_NATIVE_POPULATE: fn(
     crate::native_program::Error,
 > = crate::native_program::populate;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SMALL_VM_PREPARE: for<'a> unsafe fn(
     GpuLease,
     *mut c_void,
     Layout,
     Program<'a>,
 ) -> Result<SmallVm, PrepareFailure> = SmallVm::prepare;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SMALL_VM_FREEZE: fn(&mut SmallVm) -> Result<(), Error> = SmallVm::freeze;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_SMALL_VM_CLOSE: fn(&mut SmallVm) -> Result<(), Error> = SmallVm::close;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_QMD: fn(&mut [u32; QMD_WORDS], Validated, NonZeroU32) = gv100::write_qmd;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_CONSTANTS: fn(&mut [u32; CONSTANT_WORDS], Validated, u32) =
     gv100::write_constants;
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static NV_RS_AUDIT_PUSHBUFFER: fn(
     &mut [u32; PUSH_WORDS],
     Validated,

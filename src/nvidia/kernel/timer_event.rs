@@ -20,7 +20,7 @@ use nv_rs_core::gpu::{
 const INVALID: NvStatus = NvStatus(0x40);
 const QUEUED: u32 = 4;
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_clock_store_process_context() -> bool;
     fn nv_rs_event_work_create(
         callback: unsafe extern "C" fn(*mut c_void),
@@ -265,7 +265,9 @@ impl<C: Dispatch> CallbackState<C> {
     }
 }
 unsafe extern "C" fn deferred<C: Dispatch>(raw: *mut c_void) {
-    (&*raw.cast::<CallbackState<C>>()).service();
+    unsafe {
+        (&*raw.cast::<CallbackState<C>>()).service();
+    }
 }
 unsafe impl<C: Dispatch> nano_timer::Callback for CallbackState<C> {
     fn fire(&self) {

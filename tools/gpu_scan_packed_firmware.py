@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Bounded packed-descriptor scan; matches are candidates, not HAL selection."""
 from pathlib import Path
 from elftools.elf.elffile import ELFFile

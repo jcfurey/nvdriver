@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Side-by-side Mock GV100 Card Comparator.
 
 Builds a Mock GV100 Card responder directly from the real recorded 0000:b3:00.0

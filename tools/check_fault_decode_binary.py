@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Execute original deferred service and queue pop instructions with handler mocks."""
 import hashlib,json,struct,warnings
 from pathlib import Path

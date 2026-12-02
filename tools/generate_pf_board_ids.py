@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Recover PF board policy from original Load instruction relocation operands."""
 from pathlib import Path
 import argparse,hashlib,json,struct,subprocess
@@ -21,7 +21,7 @@ with B.open('rb') as f:
  data=e.get_section_by_name('.rodata').data()[start:end]
  ids=list(struct.unpack('<'+str(len(data)//4)+'I',data));assert len(ids)==314 and ids[0]==0x1f8
 generated='// Original580 _nv031218 board-ID policy, see reports/gpu-pf-board-ids.json.\npub const IDS: &[u32] = &['+','.join(hex(n) for n in ids)+'];\n'
-generated=subprocess.check_output([str(Path.home()/'.cargo/bin/rustfmt'),'--edition','2021','--emit','stdout'],input=generated,text=True)
+generated=subprocess.check_output([str(Path.home()/'.cargo/bin/rustfmt'),'--edition','2024','--emit','stdout'],input=generated,text=True)
 report={'original_rm_sha256':hashlib.sha256(B.read_bytes()).hexdigest(),'section':'.rodata','offset':hex(start),'end_exclusive':hex(end),'entry_width':4,'instruction_evidence':'reports/gpu-gv100-hal-audit-rea/_nv031218rm.rea.json','ids':ids,'data_sha256':hashlib.sha256(data).hexdigest(),'comparison':'Original MOVZX reads only low16 of each u32 entry; initial ID is immediate0x1f8.'}
 out=R/'src/nvidia/src/gpu/pf_board_ids.rs';meta=R/'reports/gpu-pf-board-ids.json'
 if args.check:

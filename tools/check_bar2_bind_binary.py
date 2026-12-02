@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Original selected format/levels/default getter and complete BAR2 instance bytes.
 Private Unicorn execution only. Address/aperture/volatility getters are explicit
 owned-descriptor models; no native driver, MMIO, root bind or TLB runs.

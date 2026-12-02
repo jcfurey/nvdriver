@@ -49,7 +49,7 @@ use nv_rs_core::{
     mmu::{engine_discovery::EngineRecord, placement},
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
 }
 
