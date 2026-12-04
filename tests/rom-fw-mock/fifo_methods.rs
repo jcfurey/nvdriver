@@ -32,9 +32,7 @@ unsafe extern "C" fn foreign_destroy(context: *mut c_void) {
     }
 }
 unsafe extern "C" fn foreign_retry(_: *mut c_void) {
-    unsafe {
-        panic!("unexpected foreign cleanup retry");
-    }
+    panic!("unexpected foreign cleanup retry");
 }
 unsafe extern "C" fn foreign_lock(context: *mut c_void) -> i32 {
     unsafe {
@@ -129,27 +127,25 @@ unsafe impl Bar2Mapper for Mapper {
         backing: DeviceMapping,
         operation: &mut crate::gpu::LockedGpuRegisters,
     ) -> MapAttempt<Mapping> {
-        unsafe {
-            assert!(operation.matches_gpu(&self.gpu));
-            assert_eq!(crate::LOCKED.load(core::sync::atomic::Ordering::Acquire), 1);
-            assert_eq!(backing.address & 4095, 0);
-            assert!((4096..=0x7000).contains(&backing.bytes));
-            let mut state = self.state.borrow_mut();
-            state.calls += 1;
-            state.live += 1;
-            let token = state.calls as u64;
-            MapAttempt {
-                mapping: Some(Mapping {
-                    token,
-                    address: 0x1_0000_0000 + token * 0x10000,
-                    retired: false,
-                }),
-                status: if state.fail_insert == state.calls {
-                    Err(NvStatus(0x31))
-                } else {
-                    Ok(())
-                },
-            }
+        assert!(operation.matches_gpu(&self.gpu));
+        assert_eq!(crate::LOCKED.load(core::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(backing.address & 4095, 0);
+        assert!((4096..=0x7000).contains(&backing.bytes));
+        let mut state = self.state.borrow_mut();
+        state.calls += 1;
+        state.live += 1;
+        let token = state.calls as u64;
+        MapAttempt {
+            mapping: Some(Mapping {
+                token,
+                address: 0x1_0000_0000 + token * 0x10000,
+                retired: false,
+            }),
+            status: if state.fail_insert == state.calls {
+                Err(NvStatus(0x31))
+            } else {
+                Ok(())
+            },
         }
     }
     fn address(&self, mapping: &Mapping) -> Result<u64, NvStatus> {
@@ -161,20 +157,18 @@ unsafe impl Bar2Mapper for Mapper {
         mapping: &mut Mapping,
         operation: Option<&mut crate::gpu::LockedGpuRegisters>,
     ) -> Result<(), NvStatus> {
-        unsafe {
-            assert!(operation.unwrap().matches_gpu(&self.gpu));
-            assert_eq!(crate::LOCKED.load(core::sync::atomic::Ordering::Acquire), 1);
-            let mut state = self.state.borrow_mut();
-            if state.fail_remove {
-                state.fail_remove = false;
-                return Err(NvStatus(0x65));
-            }
-            assert!(!mapping.retired);
-            mapping.retired = true;
-            state.live -= 1;
-            state.removed.push(mapping.token);
-            Ok(())
+        assert!(operation.unwrap().matches_gpu(&self.gpu));
+        assert_eq!(crate::LOCKED.load(core::sync::atomic::Ordering::Acquire), 1);
+        let mut state = self.state.borrow_mut();
+        if state.fail_remove {
+            state.fail_remove = false;
+            return Err(NvStatus(0x65));
         }
+        assert!(!mapping.retired);
+        mapping.retired = true;
+        state.live -= 1;
+        state.removed.push(mapping.token);
+        Ok(())
     }
     fn close(&mut self) -> Result<(), NvStatus> {
         let mut state = self.state.borrow_mut();

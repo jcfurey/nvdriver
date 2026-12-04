@@ -1,3 +1,6 @@
+#[path = "../../src/nvidia/kernel/clock.rs"]
+#[allow(dead_code)]
+mod clock;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 #[allow(dead_code)]
 mod dma;
@@ -41,6 +44,12 @@ mod native_program;
 #[path = "../../src/nvidia/kernel/page_tables.rs"]
 #[allow(dead_code)]
 mod page_tables;
+#[path = "../../src/nvidia/kernel/pci.rs"]
+#[allow(dead_code)]
+mod pci;
+#[path = "../../src/nvidia/kernel/timer.rs"]
+#[allow(dead_code)]
+mod timer;
 #[path = "../../src/nvidia/kernel/rm_device_controls.rs"]
 #[allow(dead_code)]
 mod rm_device_controls;
@@ -175,18 +184,14 @@ unsafe extern "C" fn destroy(raw: *mut c_void) {
     }
 }
 unsafe extern "C" fn retry(_: *mut c_void) {
-    unsafe { panic!("unexpected cleanup retry") }
+    panic!("unexpected cleanup retry")
 }
 unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
-    unsafe {
-        assert_eq!(LOCKED.swap(1, Ordering::AcqRel), 0);
-        0
-    }
+    assert_eq!(LOCKED.swap(1, Ordering::AcqRel), 0);
+    0
 }
 unsafe extern "C" fn unlock(_: *mut c_void) {
-    unsafe {
-        assert_eq!(LOCKED.swap(0, Ordering::AcqRel), 1);
-    }
+    assert_eq!(LOCKED.swap(0, Ordering::AcqRel), 1);
 }
 unsafe fn prepare() -> (*mut c_void, *mut gpu::KernelGpu, gpu::GpuLease) {
     unsafe {

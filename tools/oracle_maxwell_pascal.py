@@ -9,17 +9,136 @@ Exports `run_checks()` returning a list of:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
 import struct
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "tools"))
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
 
-from rmapi_binary_emulator import Emulator  # noqa: E402
+if TYPE_CHECKING:
+    from rmapi_binary_emulator import Emulator
+
+
+GM107_DEV_MMU_REL = "nvidia-uvm/hwref/maxwell/gm107/dev_mmu.h"
+GP100_DEV_MMU_REL = "nvidia-uvm/hwref/pascal/gp100/dev_mmu.h"
+
+GM107_EXPECTED_DEFS: dict[str, str] = {
+    "NV_MMU_PDE_APERTURE_BIG": "(0*32+1):(0*32+0)",
+    "NV_MMU_PDE_SIZE": "(0*32+3):(0*32+2)",
+    "NV_MMU_PDE_ADDRESS_BIG_SYS": "(0*32+31):(0*32+4)",
+    "NV_MMU_PDE_ADDRESS_BIG_VID": "(0*32+31-3):(0*32+4)",
+    "NV_MMU_PDE_APERTURE_SMALL": "(1*32+1):(1*32+0)",
+    "NV_MMU_PDE_VOL_SMALL": "(1*32+2):(1*32+2)",
+    "NV_MMU_PDE_VOL_BIG": "(1*32+3):(1*32+3)",
+    "NV_MMU_PDE_ADDRESS_SMALL_SYS": "(1*32+31):(1*32+4)",
+    "NV_MMU_PTE_VALID": "(0*32+0):(0*32+0)",
+    "NV_MMU_PTE_PRIVILEGE": "(0*32+1):(0*32+1)",
+    "NV_MMU_PTE_READ_ONLY": "(0*32+2):(0*32+2)",
+    "NV_MMU_PTE_ENCRYPTED": "(0*32+3):(0*32+3)",
+    "NV_MMU_PTE_ADDRESS_SYS": "(0*32+31):(0*32+4)",
+    "NV_MMU_PTE_ADDRESS_VID": "(0*32+31-3):(0*32+4)",
+    "NV_MMU_PTE_VOL": "(1*32+0):(1*32+0)",
+    "NV_MMU_PTE_APERTURE": "(1*32+2):(1*32+1)",
+    "NV_MMU_PTE_LOCK": "(1*32+3):(1*32+3)",
+    "NV_MMU_PTE_KIND": "(1*32+11):(1*32+4)",
+    "NV_MMU_PTE_COMPTAGLINE": "(1*32+28):(1*32+12)",
+    "NV_MMU_PTE_READ_DISABLE": "(1*32+30):(1*32+30)",
+    "NV_MMU_PTE_WRITE_DISABLE": "(1*32+31):(1*32+31)",
+}
+
+GP100_EXPECTED_DEFS: tuple[tuple[str, str], ...] = (
+    ("NV_MMU_VER2_PDE_IS_PDE", "0:0"),
+    ("NV_MMU_VER2_PDE_APERTURE", "2:1"),
+    ("NV_MMU_VER2_PDE_VOL", "3:3"),
+    ("NV_MMU_VER2_PTE_VALID", "0:0"),
+    ("NV_MMU_VER2_PTE_APERTURE", "2:1"),
+    ("NV_MMU_VER2_PTE_VOL", "3:3"),
+    ("NV_MMU_VER2_PTE_ENCRYPTED", "4:4"),
+    ("NV_MMU_VER2_PTE_PRIVILEGE", "5:5"),
+    ("NV_MMU_VER2_PTE_READ_ONLY", "6:6"),
+    ("NV_MMU_VER2_PTE_ATOMIC_DISABLE", "7:7"),
+    ("NV_MMU_VER2_PTE_KIND", "63:56"),
+)
+
+
+def discover_hwref_header(relpath: str, kernel_src: str | Path | None = None) -> tuple[Path | None, bool]:
+    """Return `(path, is_explicit)` for a shipped 580.178.04 hwref header.
+
+    When `kernel_src` or `NV_RS_KERNEL_SRC` is explicitly specified (including an
+    empty string), never fall back to system `/usr/src` locations so a typo or
+    empty override fails visibly.
+    """
+    if kernel_src is not None:
+        raw = str(kernel_src).strip()
+        if not raw:
+            return None, True
+        return Path(raw).expanduser().resolve() / relpath, True
+    if "NV_RS_KERNEL_SRC" in os.environ:
+        raw = os.environ["NV_RS_KERNEL_SRC"].strip()
+        if not raw:
+            return None, True
+        return Path(raw).expanduser().resolve() / relpath, True
+
+    candidates: list[Path] = []
+    analysis_root = os.environ.get("NV_RS_ANALYSIS_ROOT")
+    if analysis_root:
+        ar = Path(analysis_root).expanduser()
+        candidates.append(ar / "extracted/kernel" / relpath)
+        candidates.append(ar / "sources/nvidia-580.178.04" / relpath)
+    candidates.extend(
+        (
+            Path("/usr/src/nvidia-580.178.04") / relpath,
+            Path("/usr/src/nvidia-srv-580.178.04") / relpath,
+        )
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand, False
+    return None, False
+
+
+def _macro_matches(text: str, macro: str, bits: str) -> bool:
+    pattern = rf"^[ \t]*#define[ \t]+{re.escape(macro)}[ \t]+{re.escape(bits)}[ \t]*(?:/\*.*?\*/[ \t]*|//.*)?$"
+    return bool(re.search(pattern, text, re.MULTILINE))
+
+
+def check_gm107_dev_mmu_hwref(
+    kernel_src: str | Path | None = None, *, require_hwref: bool = False
+) -> list[str]:
+    diffs: list[str] = []
+    hdr, is_explicit = discover_hwref_header(GM107_DEV_MMU_REL, kernel_src)
+    if hdr is None or not hdr.is_file():
+        if is_explicit or require_hwref:
+            diffs.append(f"gm107/dev_mmu.h not found: {hdr or GM107_DEV_MMU_REL}")
+        return diffs
+    text = hdr.read_text()
+    for macro, bits in GM107_EXPECTED_DEFS.items():
+        if not _macro_matches(text, macro, bits):
+            diffs.append(f"gm107/dev_mmu.h mismatch for {macro} (expected {bits})")
+    return diffs
+
+
+def check_gp100_dev_mmu_hwref(
+    kernel_src: str | Path | None = None, *, require_hwref: bool = False
+) -> list[str]:
+    diffs: list[str] = []
+    hdr, is_explicit = discover_hwref_header(GP100_DEV_MMU_REL, kernel_src)
+    if hdr is None or not hdr.is_file():
+        if is_explicit or require_hwref:
+            diffs.append(f"gp100/dev_mmu.h not found: {hdr or GP100_DEV_MMU_REL}")
+        return diffs
+    text = hdr.read_text()
+    for macro, bits in GP100_EXPECTED_DEFS:
+        if not _macro_matches(text, macro, bits):
+            diffs.append(f"gp100/dev_mmu.h mismatch for {macro} (expected {bits})")
+    return diffs
 
 # ---------------------------------------------------------------------------
 # Reference Rust-equivalent encoders (exact mirror of src/nvidia/src/gpu/legacy_hal.rs)
@@ -215,7 +334,12 @@ def check_mmu_v1_levels(emu: Emulator) -> dict:
     return {"name": "mmu_v1_levels_gm10x_64k_128k", "passed": not diffs, "diffs": diffs}
 
 
-def check_mmu_v1_pde_pte_hwref_and_binary(emu: Emulator) -> dict:
+def check_mmu_v1_pde_pte_hwref_and_binary(
+    emu: Emulator,
+    *,
+    kernel_src: str | Path | None = None,
+    require_hwref: bool = False,
+) -> dict:
     diffs: list[str] = []
     # Execute _nv040765rm (PDE multi) and _nv040780rm (PTE) in Unicorn to verify
     # they run cleanly and populate descriptor structs without error.
@@ -232,35 +356,7 @@ def check_mmu_v1_pde_pte_hwref_and_binary(emu: Emulator) -> dict:
         diffs.append("_nv040780rm produced all-zero PTE descriptor")
 
     # Cross-check bit positions against shipped 580.178.04 gm107/dev_mmu.h
-    hdr = Path("/usr/src/nvidia-srv-580.178.04/nvidia-uvm/hwref/maxwell/gm107/dev_mmu.h")
-    if hdr.exists():
-        text = hdr.read_text()
-        expected_defs = {
-            "NV_MMU_PDE_APERTURE_BIG": "(0*32+1):(0*32+0)",
-            "NV_MMU_PDE_SIZE": "(0*32+3):(0*32+2)",
-            "NV_MMU_PDE_ADDRESS_BIG_SYS": "(0*32+31):(0*32+4)",
-            "NV_MMU_PDE_ADDRESS_BIG_VID": "(0*32+31-3):(0*32+4)",
-            "NV_MMU_PDE_APERTURE_SMALL": "(1*32+1):(1*32+0)",
-            "NV_MMU_PDE_VOL_SMALL": "(1*32+2):(1*32+2)",
-            "NV_MMU_PDE_VOL_BIG": "(1*32+3):(1*32+3)",
-            "NV_MMU_PDE_ADDRESS_SMALL_SYS": "(1*32+31):(1*32+4)",
-            "NV_MMU_PTE_VALID": "(0*32+0):(0*32+0)",
-            "NV_MMU_PTE_PRIVILEGE": "(0*32+1):(0*32+1)",
-            "NV_MMU_PTE_READ_ONLY": "(0*32+2):(0*32+2)",
-            "NV_MMU_PTE_ENCRYPTED": "(0*32+3):(0*32+3)",
-            "NV_MMU_PTE_ADDRESS_SYS": "(0*32+31):(0*32+4)",
-            "NV_MMU_PTE_ADDRESS_VID": "(0*32+31-3):(0*32+4)",
-            "NV_MMU_PTE_VOL": "(1*32+0):(1*32+0)",
-            "NV_MMU_PTE_APERTURE": "(1*32+2):(1*32+1)",
-            "NV_MMU_PTE_LOCK": "(1*32+3):(1*32+3)",
-            "NV_MMU_PTE_KIND": "(1*32+11):(1*32+4)",
-            "NV_MMU_PTE_COMPTAGLINE": "(1*32+28):(1*32+12)",
-            "NV_MMU_PTE_READ_DISABLE": "(1*32+30):(1*32+30)",
-            "NV_MMU_PTE_WRITE_DISABLE": "(1*32+31):(1*32+31)",
-        }
-        for macro, bits in expected_defs.items():
-            if not re.search(rf"#define\s+{macro}\s+{re.escape(bits)}", text):
-                diffs.append(f"gm107/dev_mmu.h mismatch for {macro} (expected {bits})")
+    diffs.extend(check_gm107_dev_mmu_hwref(kernel_src, require_hwref=require_hwref))
 
     # Verify Rust golden bit vectors
     pde_vec = rust_encode_pde_v1(1, 1, 0x0001_2345_0000, True, 2, True, 0x0009_ABCD_0000)
@@ -302,7 +398,12 @@ def check_mmu_v2_pascal_version_and_levels(emu: Emulator) -> dict:
     return {"name": "mmu_v2_pascal_version_and_levels_gp10x", "passed": not diffs, "diffs": diffs}
 
 
-def check_mmu_v2_pascal_pde_pte_hwref_and_binary(emu: Emulator) -> dict:
+def check_mmu_v2_pascal_pde_pte_hwref_and_binary(
+    emu: Emulator,
+    *,
+    kernel_src: str | Path | None = None,
+    require_hwref: bool = False,
+) -> dict:
     diffs: list[str] = []
     # Execute _nv040768rm (PDE single), _nv040766rm (PDE0 dual), _nv040781rm (PTE)
     for fn, args in [
@@ -318,24 +419,7 @@ def check_mmu_v2_pascal_pde_pte_hwref_and_binary(emu: Emulator) -> dict:
             diffs.append(f"{fn} produced all-zero descriptor")
 
     # Cross-check against gp100/dev_mmu.h
-    hdr = Path("/usr/src/nvidia-srv-580.178.04/nvidia-uvm/hwref/pascal/gp100/dev_mmu.h")
-    if hdr.exists():
-        text = hdr.read_text()
-        for macro, bits in [
-            ("NV_MMU_VER2_PDE_IS_PDE", "0:0"),
-            ("NV_MMU_VER2_PDE_APERTURE", "2:1"),
-            ("NV_MMU_VER2_PDE_VOL", "3:3"),
-            ("NV_MMU_VER2_PTE_VALID", "0:0"),
-            ("NV_MMU_VER2_PTE_APERTURE", "2:1"),
-            ("NV_MMU_VER2_PTE_VOL", "3:3"),
-            ("NV_MMU_VER2_PTE_ENCRYPTED", "4:4"),
-            ("NV_MMU_VER2_PTE_PRIVILEGE", "5:5"),
-            ("NV_MMU_VER2_PTE_READ_ONLY", "6:6"),
-            ("NV_MMU_VER2_PTE_ATOMIC_DISABLE", "7:7"),
-            ("NV_MMU_VER2_PTE_KIND", "63:56"),
-        ]:
-            if not re.search(rf"#define\s+{macro}\s+{re.escape(bits)}\b", text):
-                diffs.append(f"gp100/dev_mmu.h mismatch for {macro} (expected {bits})")
+    diffs.extend(check_gp100_dev_mmu_hwref(kernel_src, require_hwref=require_hwref))
 
     # Verify Rust golden bit vectors
     if rust_encode_pde_single_v2(2, True, 0x0000_1234_5678_9000) != 0x0000_0123_4567_890C:
@@ -546,15 +630,61 @@ def check_fifo_runlist_and_ccsr_mmio(emu: Emulator, hooks: MmioHooks) -> dict:
     return {"name": "fifo_runlist_and_ccsr_mmio_maxwell_pascal", "passed": not diffs, "diffs": diffs}
 
 
-def run_checks() -> list[dict]:
+def run_offline_checks(
+    *,
+    kernel_src: str | Path | None = None,
+    require_hwref: bool = False,
+) -> list[dict]:
+    gm107_diffs = check_gm107_dev_mmu_hwref(kernel_src, require_hwref=require_hwref)
+    pde_vec = rust_encode_pde_v1(1, 1, 0x0001_2345_0000, True, 2, True, 0x0009_ABCD_0000)
+    if pde_vec != 0x09AB_CD0E_0123_4505:
+        gm107_diffs.append(f"PDE v1 golden vector: got 0x{pde_vec:016x}, expected 0x09abcd0e01234505")
+    pte_vec = rust_encode_pte_v1(
+        True, True, False, False, 0x0000_55AA_1000, 3, True, 0, True, 0xFE, 0x1_2345, False, True
+    )
+    if pte_vec != 0x9234_5FE9_6055_AA13:
+        gm107_diffs.append(f"PTE v1 golden vector: got 0x{pte_vec:016x}, expected 0x92345fe96055aa13")
+
+    gp100_diffs = check_gp100_dev_mmu_hwref(kernel_src, require_hwref=require_hwref)
+    if rust_encode_pde_single_v2(2, True, 0x0000_1234_5678_9000) != 0x0000_0123_4567_890C:
+        gp100_diffs.append("PDE v2 single golden vector mismatch")
+    if rust_encode_pde_multi_v2(
+        1, True, 0x0000_0001_2345_6700, 3, False, 0x0000_2345_6789_A000
+    ) != (0x0000_0000_1234_567A, 0x0000_0234_5678_9A06):
+        gp100_diffs.append("PDE v2 multi golden vector mismatch")
+    if (
+        rust_encode_pte_v2(
+            True, 1, True, False, True, False, True, 0x0000_0000_ABCD_E000, 2, 0x2_3456, 0xDB
+        )
+        != 0xDB23_4564_0ABC_DEAB
+    ):
+        gp100_diffs.append("PTE v2 golden vector mismatch")
+
+    return [
+        {"name": "mmu_v1_hwref_and_golden_gm10x", "passed": not gm107_diffs, "diffs": gm107_diffs},
+        {"name": "mmu_v2_hwref_and_golden_gp10x", "passed": not gp100_diffs, "diffs": gp100_diffs},
+    ]
+
+
+def run_checks(
+    *,
+    kernel_src: str | Path | None = None,
+    require_hwref: bool = False,
+) -> list[dict]:
+    from rmapi_binary_emulator import Emulator
+
     emu = Emulator()
     hooks = MmioHooks(emu)
     results = [
         check_mmu_v1_version_and_sparse(emu),
         check_mmu_v1_levels(emu),
-        check_mmu_v1_pde_pte_hwref_and_binary(emu),
+        check_mmu_v1_pde_pte_hwref_and_binary(
+            emu, kernel_src=kernel_src, require_hwref=require_hwref
+        ),
         check_mmu_v2_pascal_version_and_levels(emu),
-        check_mmu_v2_pascal_pde_pte_hwref_and_binary(emu),
+        check_mmu_v2_pascal_pde_pte_hwref_and_binary(
+            emu, kernel_src=kernel_src, require_hwref=require_hwref
+        ),
         check_tlb_invalidate_mmio_maxwell_vs_pascal(emu, hooks),
         check_pascal_fault_buffer_intr_mmio(emu, hooks),
         check_acr_hal_and_pmu_reset(emu, hooks),
@@ -563,14 +693,67 @@ def run_checks() -> list[dict]:
     return results
 
 
-if __name__ == "__main__":
-    results = run_checks()
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Unicorn binary & hwref oracle for Maxwell/Pascal MMU, ACR, and FIFO."
+    )
+    ap.add_argument(
+        "--kernel-src",
+        help="Path to NVIDIA 580.178.04 kernel source tree (overrides NV_RS_KERNEL_SRC)",
+    )
+    ap.add_argument(
+        "--require-hwref",
+        action="store_true",
+        help="Fail if gm107/gp100 dev_mmu.h hwref headers cannot be located",
+    )
+    ap.add_argument(
+        "--check-offline",
+        action="store_true",
+        help="Run pure-Python golden-vector and shipped dev_mmu.h hwref checks without Unicorn",
+    )
+    ap.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON output",
+    )
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.check_offline:
+        results = run_offline_checks(
+            kernel_src=args.kernel_src, require_hwref=args.require_hwref
+        )
+    else:
+        results = run_checks(
+            kernel_src=args.kernel_src, require_hwref=args.require_hwref
+        )
     passed = sum(1 for r in results if r["passed"])
     total = len(results)
-    for r in results:
-        status = "PASS" if r["passed"] else "FAIL"
-        print(f"[{status}] {r['name']} (diffs={len(r['diffs'])})")
-        for d in r["diffs"]:
-            print(f"    DIFF: {d}")
-    print(f"\nSummary: {passed}/{total} checks passed, {sum(len(r['diffs']) for r in results)} total diffs")
-    sys.exit(0 if passed == total else 1)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "passed": passed == total,
+                    "passed_count": passed,
+                    "total": total,
+                    "results": results,
+                },
+                indent=2,
+            )
+        )
+    else:
+        for r in results:
+            status = "PASS" if r["passed"] else "FAIL"
+            print(f"[{status}] {r['name']} (diffs={len(r['diffs'])})")
+            for d in r["diffs"]:
+                print(f"    DIFF: {d}")
+        print(
+            f"\nSummary: {passed}/{total} checks passed, {sum(len(r['diffs']) for r in results)} total diffs"
+        )
+    return 0 if passed == total else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

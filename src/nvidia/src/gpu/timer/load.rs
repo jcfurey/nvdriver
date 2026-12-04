@@ -129,11 +129,11 @@ pub fn state_load<B: StateLoad>(
     let hardware = (|| {
         if alarm_present {
             let kind = backend.callback_kind()?;
-            if backend.callback_pending(kind)? as u8 != 0 {
-                if let Some(head) = backend.alarm_active_head()? {
-                    let deadline = backend.alarm_deadline_ns(&head)?;
-                    backend.rearm_alarm(deadline)?;
-                }
+            if backend.callback_pending(kind)? as u8 != 0
+                && let Some(head) = backend.alarm_active_head()?
+            {
+                let deadline = backend.alarm_deadline_ns(&head)?;
+                backend.rearm_alarm(deadline)?;
             }
             // Rearm/pending may change kind. The original reloads248 here.
             let kind = backend.callback_kind()?;

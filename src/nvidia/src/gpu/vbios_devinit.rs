@@ -77,12 +77,14 @@ pub fn is_gpu_posted<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
 }
 
 fn rd16(b: &[u8], off: usize) -> Result<u16, Error> {
-    let s = b.get(off..off + 2).ok_or(Error::Truncated)?;
+    let end = off.checked_add(2).ok_or(Error::Truncated)?;
+    let s = b.get(off..end).ok_or(Error::Truncated)?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
 fn rd32(b: &[u8], off: usize) -> Result<u32, Error> {
-    let s = b.get(off..off + 4).ok_or(Error::Truncated)?;
+    let end = off.checked_add(4).ok_or(Error::Truncated)?;
+    let s = b.get(off..end).ok_or(Error::Truncated)?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
@@ -94,13 +96,18 @@ fn expansion_rom_map(rom: &[u8]) -> (usize, usize) {
     let mut img0_len = 0usize;
     let mut uefi_skip = 0usize;
     let mut idx = 0usize;
-    while off + 0x1a <= rom.len() && rom[off] == 0x55 && rom[off + 1] == 0xaa {
+    while off.checked_add(0x1a).is_some_and(|e| e <= rom.len())
+        && rom[off] == 0x55
+        && rom[off + 1] == 0xaa
+    {
         let pcir_rel = match rd16(rom, off + 0x18) {
             Ok(v) => v as usize,
             Err(_) => break,
         };
-        let pcir = off + pcir_rel;
-        if pcir + 0x16 > rom.len() || &rom[pcir..pcir + 4] != b"PCIR" {
+        let Some(pcir) = off.checked_add(pcir_rel) else {
+            break;
+        };
+        if pcir.checked_add(0x16).is_none_or(|e| e > rom.len()) || &rom[pcir..pcir + 4] != b"PCIR" {
             break;
         }
         let img_len = match rd16(rom, pcir + 0x10) {
@@ -112,7 +119,7 @@ fn expansion_rom_map(rom: &[u8]) -> (usize, usize) {
         if idx == 0 {
             img0_len = img_len;
         } else if ctype == 3 {
-            uefi_skip += img_len;
+            uefi_skip = uefi_skip.saturating_add(img_len);
         }
         if img_len == 0 || (ind & 0x80) != 0 {
             break;
@@ -146,11 +153,16 @@ pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
     }
     let mut ucode_tbl_logical = None;
     for i in 0..tok_cnt {
-        let toff = bit_pos + hdr_sz + i * tok_sz;
+        let toff = i
+            .checked_mul(tok_sz)
+            .and_then(|d| bit_pos.checked_add(hdr_sz)?.checked_add(d))
+            .ok_or(Error::Truncated)?;
         let tid = *rom.get(toff).ok_or(Error::Truncated)?;
-        let dver = *rom.get(toff + 1).ok_or(Error::Truncated)?;
-        let dsz = rd16(rom, toff + 2)?;
-        let dptr = rd16(rom, toff + 4)? as usize;
+        let dver = *rom
+            .get(toff.checked_add(1).ok_or(Error::Truncated)?)
+            .ok_or(Error::Truncated)?;
+        let dsz = rd16(rom, toff.checked_add(2).ok_or(Error::Truncated)?)?;
+        let dptr = rd16(rom, toff.checked_add(4).ok_or(Error::Truncated)?)? as usize;
         if tid == 0x70 && dver == 2 && dsz >= 4 {
             ucode_tbl_logical = Some(rd32(rom, dptr)? as usize);
             break;
@@ -159,7 +171,7 @@ pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
     let ucode_tbl_logical = ucode_tbl_logical.ok_or(Error::NoFalconDataToken)?;
     let (img0_len, uefi_skip) = expansion_rom_map(rom);
     let tbl_off = logical_to_rom(ucode_tbl_logical, img0_len, uefi_skip);
-    if tbl_off + 6 > rom.len() {
+    if tbl_off.checked_add(6).is_none_or(|e| e > rom.len()) {
         return Err(Error::NoPmuLookupTable);
     }
     let tbl_ver = rom[tbl_off];
@@ -171,10 +183,15 @@ pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
     }
     let mut devinit_desc_off = None;
     for i in 0..tbl_ec {
-        let eoff = tbl_off + tbl_hs + i * tbl_es;
+        let eoff = i
+            .checked_mul(tbl_es)
+            .and_then(|d| tbl_off.checked_add(tbl_hs)?.checked_add(d))
+            .ok_or(Error::Truncated)?;
         let app_id = *rom.get(eoff).ok_or(Error::Truncated)?;
-        let tgt_id = *rom.get(eoff + 1).ok_or(Error::Truncated)?;
-        let data_off = rd32(rom, eoff + 2)? as usize;
+        let tgt_id = *rom
+            .get(eoff.checked_add(1).ok_or(Error::Truncated)?)
+            .ok_or(Error::Truncated)?;
+        let data_off = rd32(rom, eoff.checked_add(2).ok_or(Error::Truncated)?)? as usize;
         if app_id == 4 && tgt_id == 1 {
             devinit_desc_off = Some(logical_to_rom(data_off, img0_len, uefi_skip));
             break;
@@ -185,27 +202,46 @@ pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
     if stored_sz == 0 || (stored_sz & 1) != 0 {
         return Err(Error::BadUcodeDesc);
     }
-    let interface_off = rd32(rom, desc_off + 0x0c)?;
-    let imem_phys_base = rd32(rom, desc_off + 0x10)?;
-    let imem_load_size = rd32(rom, desc_off + 0x14)?;
-    let imem_virt_base = rd32(rom, desc_off + 0x18)?;
-    let imem_sec_base = rd32(rom, desc_off + 0x1c)?;
-    let imem_sec_size = rd32(rom, desc_off + 0x20)?;
-    let dmem_offset = rd32(rom, desc_off + 0x24)?;
-    let dmem_phys_base = rd32(rom, desc_off + 0x28)?;
-    let dmem_load_size = rd32(rom, desc_off + 0x2c)?;
-    let ucode_rom_offset = desc_off + 0x30;
-    if ucode_rom_offset + (stored_sz as usize) > rom.len() {
+    let interface_off = rd32(rom, desc_off.checked_add(0x0c).ok_or(Error::Truncated)?)?;
+    let imem_phys_base = rd32(rom, desc_off.checked_add(0x10).ok_or(Error::Truncated)?)?;
+    let imem_load_size = rd32(rom, desc_off.checked_add(0x14).ok_or(Error::Truncated)?)?;
+    let imem_virt_base = rd32(rom, desc_off.checked_add(0x18).ok_or(Error::Truncated)?)?;
+    let imem_sec_base = rd32(rom, desc_off.checked_add(0x1c).ok_or(Error::Truncated)?)?;
+    let imem_sec_size = rd32(rom, desc_off.checked_add(0x20).ok_or(Error::Truncated)?)?;
+    let dmem_offset = rd32(rom, desc_off.checked_add(0x24).ok_or(Error::Truncated)?)?;
+    let dmem_phys_base = rd32(rom, desc_off.checked_add(0x28).ok_or(Error::Truncated)?)?;
+    let dmem_load_size = rd32(rom, desc_off.checked_add(0x2c).ok_or(Error::Truncated)?)?;
+    let ucode_rom_offset = desc_off.checked_add(0x30).ok_or(Error::Truncated)?;
+    let ucode_end = ucode_rom_offset
+        .checked_add(stored_sz as usize)
+        .ok_or(Error::Truncated)?;
+    let imem_rom_end = ucode_rom_offset
+        .checked_add(imem_load_size as usize)
+        .ok_or(Error::Truncated)?;
+    let dmem_rom_end = ucode_rom_offset
+        .checked_add(dmem_offset as usize)
+        .and_then(|base| base.checked_add(dmem_load_size as usize))
+        .ok_or(Error::Truncated)?;
+    if ucode_end > rom.len() || imem_rom_end > rom.len() || dmem_rom_end > rom.len() {
         return Err(Error::Truncated);
     }
     let iface_delta = interface_off
         .checked_sub(dmem_phys_base)
         .ok_or(Error::NoAppInterface)?;
-    let iface_rom = ucode_rom_offset + (dmem_offset as usize) + (iface_delta as usize);
+    let iface_rom = ucode_rom_offset
+        .checked_add(dmem_offset as usize)
+        .and_then(|v| v.checked_add(iface_delta as usize))
+        .ok_or(Error::NoAppInterface)?;
     let iface_ver = *rom.get(iface_rom).ok_or(Error::NoAppInterface)?;
-    let iface_hdr_sz = *rom.get(iface_rom + 1).ok_or(Error::NoAppInterface)? as usize;
-    let iface_ent_sz = *rom.get(iface_rom + 2).ok_or(Error::NoAppInterface)? as usize;
-    let iface_cnt = *rom.get(iface_rom + 3).ok_or(Error::NoAppInterface)? as usize;
+    let iface_hdr_sz = *rom
+        .get(iface_rom.checked_add(1).ok_or(Error::NoAppInterface)?)
+        .ok_or(Error::NoAppInterface)? as usize;
+    let iface_ent_sz = *rom
+        .get(iface_rom.checked_add(2).ok_or(Error::NoAppInterface)?)
+        .ok_or(Error::NoAppInterface)? as usize;
+    let iface_cnt = *rom
+        .get(iface_rom.checked_add(3).ok_or(Error::NoAppInterface)?)
+        .ok_or(Error::NoAppInterface)? as usize;
     if iface_ver != 1 || iface_hdr_sz < 4 || iface_ent_sz < 8 || iface_cnt == 0 {
         return Err(Error::NoAppInterface);
     }
@@ -213,14 +249,20 @@ pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
     let mut devinit_iface_rom = None;
     let mut boot_status_dmem_off = None;
     for i in 0..iface_cnt {
-        let eoff = iface_rom + iface_hdr_sz + i * iface_ent_sz;
+        let eoff = i
+            .checked_mul(iface_ent_sz)
+            .and_then(|d| iface_rom.checked_add(iface_hdr_sz)?.checked_add(d))
+            .ok_or(Error::Truncated)?;
         let aid = rd32(rom, eoff)?;
-        let aoff = rd32(rom, eoff + 4)?;
+        let aoff = rd32(rom, eoff.checked_add(4).ok_or(Error::Truncated)?)?;
         if aid == 1 && devinit_iface_rom.is_none() {
             let delta = aoff
                 .checked_sub(dmem_phys_base)
                 .ok_or(Error::NoDevinitInterface)?;
-            let abs = ucode_rom_offset + (dmem_offset as usize) + (delta as usize);
+            let abs = ucode_rom_offset
+                .checked_add(dmem_offset as usize)
+                .and_then(|v| v.checked_add(delta as usize))
+                .ok_or(Error::NoDevinitInterface)?;
             if rd16(rom, abs)? == 1 {
                 devinit_iface_rom = Some(abs);
             }
@@ -229,18 +271,26 @@ pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
         }
     }
     let di_rom = devinit_iface_rom.ok_or(Error::NoDevinitInterface)?;
-    let tables_dmem_off = rd32(rom, di_rom + 0x08)?;
-    let tables_rom_logical = rd32(rom, di_rom + 0x0c)? as usize;
-    let scripts_dmem_off = rd32(rom, di_rom + 0x10)?;
-    let scripts_rom_logical = rd32(rom, di_rom + 0x14)? as usize;
-    let scripts_size = u32::from(rd16(rom, di_rom + 0x1c)?);
+    let tables_dmem_off = rd32(rom, di_rom.checked_add(0x08).ok_or(Error::Truncated)?)?;
+    let tables_rom_logical = rd32(rom, di_rom.checked_add(0x0c).ok_or(Error::Truncated)?)? as usize;
+    let scripts_dmem_off = rd32(rom, di_rom.checked_add(0x10).ok_or(Error::Truncated)?)?;
+    let scripts_rom_logical =
+        rd32(rom, di_rom.checked_add(0x14).ok_or(Error::Truncated)?)? as usize;
+    let scripts_size = u32::from(rd16(
+        rom,
+        di_rom.checked_add(0x1c).ok_or(Error::Truncated)?,
+    )?);
     let tables_size = scripts_dmem_off
         .checked_sub(tables_dmem_off)
         .ok_or(Error::NoDevinitInterface)?;
     let tables_rom_off = logical_to_rom(tables_rom_logical, img0_len, uefi_skip);
     let scripts_rom_off = logical_to_rom(scripts_rom_logical, img0_len, uefi_skip);
-    if tables_rom_off + (tables_size as usize) > rom.len()
-        || scripts_rom_off + (scripts_size as usize) > rom.len()
+    if tables_rom_off
+        .checked_add(tables_size as usize)
+        .is_none_or(|e| e > rom.len())
+        || scripts_rom_off
+            .checked_add(scripts_size as usize)
+            .is_none_or(|e| e > rom.len())
     {
         return Err(Error::Truncated);
     }
@@ -293,13 +343,21 @@ pub fn pack_devinit_buffers(
         return Err(Error::OversizedImage);
     }
     let code_dst_start = img.imem_phys_base as usize;
-    let code_dst_end = code_dst_start + (img.imem_load_size as usize);
+    let code_dst_end = code_dst_start
+        .checked_add(img.imem_load_size as usize)
+        .ok_or(Error::BufferTooSmall)?;
     if code_buf.len() < code_sz || code_dst_end > code_buf.len() {
         return Err(Error::BufferTooSmall);
     }
-    let dmem_end = (img.dmem_phys_base as usize) + (img.dmem_load_size as usize);
-    let tbl_end = (img.tables_dmem_off as usize) + (img.tables_size as usize);
-    let scr_end = (img.scripts_dmem_off as usize) + (img.scripts_size as usize);
+    let dmem_end = (img.dmem_phys_base as usize)
+        .checked_add(img.dmem_load_size as usize)
+        .ok_or(Error::BufferTooSmall)?;
+    let tbl_end = (img.tables_dmem_off as usize)
+        .checked_add(img.tables_size as usize)
+        .ok_or(Error::BufferTooSmall)?;
+    let scr_end = (img.scripts_dmem_off as usize)
+        .checked_add(img.scripts_size as usize)
+        .ok_or(Error::BufferTooSmall)?;
     if data_buf.len() < data_sz
         || dmem_end > data_buf.len()
         || tbl_end > data_buf.len()
@@ -308,31 +366,52 @@ pub fn pack_devinit_buffers(
         return Err(Error::BufferTooSmall);
     }
 
+    let imem_src = img
+        .ucode_rom_offset
+        .checked_add(img.imem_load_size as usize)
+        .and_then(|end| rom.get(img.ucode_rom_offset..end))
+        .ok_or(Error::Truncated)?;
+    let dmem_rom = img
+        .ucode_rom_offset
+        .checked_add(img.dmem_offset as usize)
+        .ok_or(Error::Truncated)?;
+    let dmem_src = dmem_rom
+        .checked_add(img.dmem_load_size as usize)
+        .and_then(|end| rom.get(dmem_rom..end))
+        .ok_or(Error::Truncated)?;
+    let tables_src = img
+        .tables_rom_off
+        .checked_add(img.tables_size as usize)
+        .and_then(|end| rom.get(img.tables_rom_off..end))
+        .ok_or(Error::Truncated)?;
+    let scripts_src = img
+        .scripts_rom_off
+        .checked_add(img.scripts_size as usize)
+        .and_then(|end| rom.get(img.scripts_rom_off..end))
+        .ok_or(Error::Truncated)?;
+
     zero_bytes(&mut code_buf[..code_sz]);
-    copy_bytes(
-        &mut code_buf[code_dst_start..code_dst_end],
-        &rom[img.ucode_rom_offset..img.ucode_rom_offset + img.imem_load_size as usize],
-    );
+    copy_bytes(&mut code_buf[code_dst_start..code_dst_end], imem_src);
 
     zero_bytes(&mut data_buf[..data_sz]);
-    let dmem_rom = img.ucode_rom_offset + (img.dmem_offset as usize);
     copy_bytes(
         &mut data_buf[img.dmem_phys_base as usize..dmem_end],
-        &rom[dmem_rom..dmem_rom + img.dmem_load_size as usize],
+        dmem_src,
     );
     if let Some(bs_off) = img.boot_status_dmem_off {
-        let z = (bs_off as usize) + 8;
-        if z + 4 <= data_buf.len() {
-            copy_bytes(&mut data_buf[z..z + 4], &0u32.to_le_bytes());
+        if let Some(z) = (bs_off as usize).checked_add(8) {
+            if z.checked_add(4).is_some_and(|e| e <= data_buf.len()) {
+                copy_bytes(&mut data_buf[z..z + 4], &0u32.to_le_bytes());
+            }
         }
     }
     copy_bytes(
         &mut data_buf[img.tables_dmem_off as usize..tbl_end],
-        &rom[img.tables_rom_off..img.tables_rom_off + img.tables_size as usize],
+        tables_src,
     );
     copy_bytes(
         &mut data_buf[img.scripts_dmem_off as usize..scr_end],
-        &rom[img.scripts_rom_off..img.scripts_rom_off + img.scripts_size as usize],
+        scripts_src,
     );
 
     Ok(PackedDevinit {
@@ -850,7 +929,7 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
             ]);
             (sbe, dbe)
         }
-        _ => return Err(NvStatus(0x31)), // NV_ERR_NOT_SUPPORTED
+        _ => return Err(NvStatus(0x56)), // NV_ERR_NOT_SUPPORTED
     };
     Ok(InfoRomEcc {
         header,
@@ -892,7 +971,7 @@ pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
         (2, 0) => 128u16,
         (2, 1) => 40u16,
         (3, 0) => 128u16,
-        _ => return Err(NvStatus(0x31)),
+        _ => return Err(NvStatus(0x56)),
     };
     let page_size_log2 = raw[8];
     let retired_count = raw[9];
@@ -1245,6 +1324,43 @@ mod tests {
         let h100 = BoardSkuQuirks::for_sku(0x18, 0x0, 0x2330);
         assert!(
             h100.gsp_rm_default && h100.confidential_compute_capable && h100.row_remapper_supported
+        );
+    }
+
+    #[test]
+    fn pack_devinit_buffers_rejects_truncated_rom_slices_without_panicking() {
+        let img = DevinitImage {
+            ucode_rom_offset: 0x100,
+            imem_phys_base: 0,
+            imem_load_size: 0x200,
+            imem_virt_base: 0,
+            imem_sec_base: 0,
+            imem_sec_size: 0,
+            dmem_offset: 0x200,
+            dmem_phys_base: 0,
+            dmem_load_size: 0x100,
+            boot_status_dmem_off: None,
+            tables_dmem_off: 0x100,
+            tables_rom_off: 0x400,
+            tables_size: 0x40,
+            scripts_dmem_off: 0x140,
+            scripts_rom_off: 0x440,
+            scripts_size: 0x40,
+        };
+        let short_rom = [0u8; 0x180]; // too short for imem_load_size
+        let mut code_buf = [0u8; 0x400];
+        let mut data_buf = [0u8; 0x400];
+        assert_eq!(
+            pack_devinit_buffers(&short_rom, &img, &mut code_buf, &mut data_buf),
+            Err(Error::Truncated)
+        );
+
+        let mut bad_dst = img;
+        bad_dst.imem_phys_base = u32::MAX;
+        let full_rom = [0u8; 0x800];
+        assert_eq!(
+            pack_devinit_buffers(&full_rom, &bad_dst, &mut code_buf, &mut data_buf),
+            Err(Error::BufferTooSmall)
         );
     }
 }

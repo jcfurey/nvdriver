@@ -49,16 +49,29 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --nvflash)    NVFLASH="${2:-}"; shift 2 ;;
-        --rom)        ROM="${2:-}"; shift 2 ;;
+        --nvflash)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --nvflash requires a value." >&2; usage; exit 2; }
+            NVFLASH="$2"; shift 2 ;;
+        --rom)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --rom requires a value." >&2; usage; exit 2; }
+            ROM="$2"; shift 2 ;;
         --flash)      DO_FLASH=1; shift ;;
-        --index)      ONLY_INDEX="${2:-}"; shift 2 ;;
-        --backup-dir) BACKUP_DIR="${2:-}"; shift 2 ;;
+        --index)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --index requires a value." >&2; usage; exit 2; }
+            ONLY_INDEX="$2"; shift 2 ;;
+        --backup-dir)
+            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --backup-dir requires a value." >&2; usage; exit 2; }
+            BACKUP_DIR="$2"; shift 2 ;;
         --no-backup)  DO_BACKUP=0; shift ;;
         -h|--help)    usage; exit 0 ;;
         *)            echo "Unknown option: $1" >&2; usage; exit 2 ;;
     esac
 done
+
+if [[ -n "$ONLY_INDEX" && ! "$ONLY_INDEX" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --index must be a non-negative integer, got: $ONLY_INDEX" >&2
+    exit 2
+fi
 
 if [[ -z "$NVFLASH" || -z "$ROM" ]]; then
     echo "ERROR: --nvflash and --rom are required." >&2
@@ -129,9 +142,9 @@ fi
 echo "Waking PCIe hierarchy to D0 (power/control=on) and enabling BAR0 memory space..."
 for bdf in "${GPU_BDFS[@]}"; do
     cur="$(readlink -f "/sys/bus/pci/devices/$bdf")"
-    # Collect GPU + all PCIe ancestor bridges, then wake top-down.
+    # Collect GPU + all PCIe ancestor bridges (any PCI domain), then wake top-down.
     chain=()
-    while [[ "$cur" == */0000:* ]]; do
+    while [[ "$cur" =~ /[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$ ]]; do
         chain=("$cur" "${chain[@]}")
         cur="$(dirname "$cur")"
     done
@@ -196,6 +209,17 @@ if [[ ${#ADAPTER_INDICES[@]} -eq 0 ]]; then
 fi
 
 if [[ -n "$ONLY_INDEX" ]]; then
+    found=0
+    for idx in "${ADAPTER_INDICES[@]}"; do
+        if [[ "$idx" == "$ONLY_INDEX" ]]; then
+            found=1
+            break
+        fi
+    done
+    if [[ $found -eq 0 ]]; then
+        echo "ERROR: requested --index $ONLY_INDEX not found in detected adapters (${ADAPTER_INDICES[*]})." >&2
+        exit 1
+    fi
     ADAPTER_INDICES=("$ONLY_INDEX")
 fi
 
@@ -212,14 +236,16 @@ if [[ $DO_FLASH -eq 0 ]]; then
     exit 0
 fi
 
-# 6. Back up current VBIOS image before flashing.
+# 6. Back up current VBIOS image for every target adapter before flashing.
 if [[ $DO_BACKUP -eq 1 ]]; then
     mkdir -p "$BACKUP_DIR"
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
-    backup_file="$BACKUP_DIR/vbios-backup-idx${ADAPTER_INDICES[0]}-$ts.rom"
-    echo ""
-    echo "=== Backing up adapter ${ADAPTER_INDICES[0]} VBIOS to $backup_file ==="
-    "$NVFLASH" --index="${ADAPTER_INDICES[0]}" -A --save "$backup_file"
+    for idx in "${ADAPTER_INDICES[@]}"; do
+        backup_file="$BACKUP_DIR/vbios-backup-idx${idx}-$ts.rom"
+        echo ""
+        echo "=== Backing up adapter $idx VBIOS to $backup_file ==="
+        "$NVFLASH" --index="$idx" -A --save "$backup_file"
+    done
 fi
 
 # 7. Flash each selected adapter sequentially without any override flags.

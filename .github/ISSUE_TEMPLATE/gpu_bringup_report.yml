@@ -1,0 +1,51 @@
+name: Real-Silicon GPU Bring-up Report
+description: Report first-open, NVML, or CUDA bring-up results on physical NVIDIA hardware (VFIO VM or bare metal).
+labels: ["bring-up"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing `nvdriver` on physical silicon! Where possible, prefer disposable VFIO QEMU/KVM VMs (`tools/vm/run_vfio_guest.py`) so kernel hangs do not require a host power cycle.
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, PCI ID, VBIOS & VRAM
+      placeholder: "e.g. GTX 1080 Ti (GP102, 10de:1b06), 11 GiB, VBIOS 86.02.39.00.01"
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Test environment
+      options:
+        - Disposable VFIO QEMU/KVM VM (recommended)
+        - Bare metal (single GPU / iGPU display)
+        - Bare metal (multi-GPU server)
+    validations:
+      required: true
+  - type: input
+    id: software
+    attributes:
+      label: Distro, kernel, rustc, stock userspace & nvdriver commit
+      placeholder: "e.g. Arch 7.3.6, rustc 1.100.0, userspace 580.178.04, commit f817744"
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Milestones reached
+      options:
+        - label: Offline gate passes (`cargo test --workspace`, `make modules`, `check_kernel_module.py`)
+        - label: Module loads and binds GPU (`pci_target=...`)
+        - label: First-open bring-up completes (`bringup notes` logged, no oops/hang)
+        - label: "`nvidia-smi` reports GPU & live telemetry"
+        - label: "`cuInit(0)` / CUDA smoke test passes"
+        - label: Clean `rmmod nvidia_rs` (and stock recovery verified if tested)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Bring-up notes, dmesg, and failing RM/UVM controls
+      description: Include `bringup note ...` lines and any non-zero `RM_ALLOC`/`RM_CONTROL`/`UVM` status codes.
+      render: text
+    validations:
+      required: true

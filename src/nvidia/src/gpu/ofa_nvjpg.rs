@@ -48,13 +48,19 @@ impl MediaAccelState {
         }
     }
 
-    /// Probes hardware LS authentication & idle status for `OFA0` and `NVJPG0`.
+    /// Probes hardware LS authentication & idle status for `OFA0`.
     pub fn probe_hw(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
-        if self.ofa_enabled {
-            let sctl = io.read32(NV_POFA_FALCON_BASE + FALCON_SCTL_OFF)?;
-            let idle = io.read32(NV_POFA_FALCON_BASE + FALCON_IDLESTATE_OFF)?;
-            self.ofa_ls_ready = (sctl & FALCON_SCTL_LSMODE) != 0 && idle == 0;
+        if !self.ofa_enabled {
+            self.ofa_ls_ready = false;
+            return Ok(());
         }
+        let sctl = io.read32(NV_POFA_FALCON_BASE + FALCON_SCTL_OFF)?;
+        let idle = io.read32(NV_POFA_FALCON_BASE + FALCON_IDLESTATE_OFF)?;
+        if sctl == u32::MAX || idle == u32::MAX {
+            self.ofa_ls_ready = false;
+            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+        }
+        self.ofa_ls_ready = (sctl & FALCON_SCTL_LSMODE) != 0 && idle == 0;
         Ok(())
     }
 
@@ -79,6 +85,11 @@ impl MediaAccelState {
         }
         self.nvjpg_active_contexts = self.nvjpg_active_contexts.saturating_add(1);
         NvStatus::OK
+    }
+
+    /// Releases an `NVJPG` engine context.
+    pub fn destruct_nvjpg_context(&mut self) {
+        self.nvjpg_active_contexts = self.nvjpg_active_contexts.saturating_sub(1);
     }
 }
 
@@ -113,6 +124,14 @@ mod tests {
         assert_eq!(state.ofa_active_contexts, 0);
 
         assert_eq!(state.construct_nvjpg_context(0), NvStatus::OK);
+        assert_eq!(state.nvjpg_active_contexts, 1);
+        state.destruct_nvjpg_context();
+        assert_eq!(state.nvjpg_active_contexts, 0);
         assert_eq!(state.construct_nvjpg_context(3), NvStatus(0x56));
+
+        // Disabling OFA clears stale readiness on subsequent probe_hw.
+        state.ofa_enabled = false;
+        state.probe_hw(&mut regs).unwrap();
+        assert!(!state.ofa_ls_ready);
     }
 }

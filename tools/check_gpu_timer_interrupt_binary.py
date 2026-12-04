@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Execute four original timer interrupt leaves with scripted MMIO only."""
 import argparse
+from _binary_path import resolve_580_binary
 import hashlib
 import itertools
 import json
@@ -17,7 +18,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--check', action='store_true')
 options = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
-artifact = Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary')
+artifact = resolve_580_binary()
 sha = '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b'
 assert hashlib.sha256(artifact.read_bytes()).hexdigest() == sha
 TEXT, DATA, STACK, STOP = 0x10000000, 0x30000000, 0x40000000, 0x50000000

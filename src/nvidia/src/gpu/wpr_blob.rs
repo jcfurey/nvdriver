@@ -406,6 +406,7 @@ fn signature<'a>(pack: &Pack<'a>, descriptor: u32, falcon_id: u32) -> Result<Sig
 }
 
 /// A descriptor record decoded to the start of the scratch buffer.
+#[inline(never)]
 fn small<'s>(
     pack: &Pack<'_>,
     descriptor: u32,
@@ -457,6 +458,7 @@ pub fn compose_gv100(
 
 /// `compose_gv100` with the description written through `composed` (see
 /// `compose_into`).
+#[inline(never)]
 pub fn compose_gv100_into(
     pack: &Pack<'_>,
     inputs: &Gv100Inputs,
@@ -487,40 +489,18 @@ pub fn compose_gv100_into(
     decode(&netlist_record, netlist_bytes, workspace)?;
     decode(&fecs_record, fecs_bootloader, workspace)?;
     decode(&gpccs_record, gpccs_bootloader, workspace)?;
-    let netlist = Netlist::parse(
+    let mut fecs = None;
+    let mut gpccs = None;
+    gv100_fecs_gpccs_into(
+        pack,
         netlist_bytes,
-        gr_netlist::Limits {
-            max_bytes: netlist_bytes.len(),
-            max_regions: 4096,
-        },
-    )
-    .map_err(Error::Netlist)?;
-    let images = Images::from_selected(&netlist, gv100::NETLIST_SLOT, Architecture::Falcon)
-        .map_err(Error::Images)?;
-    let fecs = Plan::selected_gv100(
-        &images,
-        Kind::Fecs,
-        Assets {
-            bootloader: fecs_bootloader,
-            metadata: stored(pack, gv100::FECS_METADATA, 24)?,
-            signature: stored(pack, gv100::FECS_SIGNATURE, 192)?,
-        },
-        1,
-        false,
-    )
-    .map_err(Error::Image)?;
-    let gpccs = Plan::selected_gv100(
-        &images,
-        Kind::Gpccs,
-        Assets {
-            bootloader: gpccs_bootloader,
-            metadata: stored(pack, gv100::GPCCS_METADATA, 24)?,
-            signature: stored(pack, gv100::GPCCS_SIGNATURE, 192)?,
-        },
-        1,
-        false,
-    )
-    .map_err(Error::Image)?;
+        fecs_bootloader,
+        gpccs_bootloader,
+        &mut fecs,
+        &mut gpccs,
+    )?;
+    let fecs = fecs.ok_or(Error::Clients)?;
+    let gpccs = gpccs.ok_or(Error::Clients)?;
 
     gv100_clients(
         pack,
@@ -536,6 +516,56 @@ pub fn compose_gv100_into(
         output,
         composed,
     )
+}
+
+#[inline(never)]
+fn gv100_fecs_gpccs_into<'a>(
+    pack: &'a Pack<'a>,
+    netlist_bytes: &'a [u8],
+    fecs_bootloader: &'a [u8],
+    gpccs_bootloader: &'a [u8],
+    fecs_out: &mut Option<Plan<'a>>,
+    gpccs_out: &mut Option<Plan<'a>>,
+) -> Result<(), Error> {
+    let netlist = Netlist::parse(
+        netlist_bytes,
+        gr_netlist::Limits {
+            max_bytes: netlist_bytes.len(),
+            max_regions: 4096,
+        },
+    )
+    .map_err(Error::Netlist)?;
+    let images = Images::from_selected(&netlist, gv100::NETLIST_SLOT, Architecture::Falcon)
+        .map_err(Error::Images)?;
+    *fecs_out = Some(
+        Plan::selected_gv100(
+            &images,
+            Kind::Fecs,
+            Assets {
+                bootloader: fecs_bootloader,
+                metadata: stored(pack, gv100::FECS_METADATA, 24)?,
+                signature: stored(pack, gv100::FECS_SIGNATURE, 192)?,
+            },
+            1,
+            false,
+        )
+        .map_err(Error::Image)?,
+    );
+    *gpccs_out = Some(
+        Plan::selected_gv100(
+            &images,
+            Kind::Gpccs,
+            Assets {
+                bootloader: gpccs_bootloader,
+                metadata: stored(pack, gv100::GPCCS_METADATA, 24)?,
+                signature: stored(pack, gv100::GPCCS_SIGNATURE, 192)?,
+            },
+            1,
+            false,
+        )
+        .map_err(Error::Image)?,
+    );
+    Ok(())
 }
 
 /// What the client stage of `compose_gv100_into` takes from the stage

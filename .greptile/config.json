@@ -1,0 +1,7 @@
+{
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax"],
+  "autoReview": [],
+  "triggerOnDrafts": false,
+  "ignorePatterns": "reports/**\ncaptures/**\nanalysis/**\nlicenses/**\nHANDOFF.md"
+}

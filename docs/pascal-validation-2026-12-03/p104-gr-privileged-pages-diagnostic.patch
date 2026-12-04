@@ -1,0 +1,133 @@
+diff --git a/src/nvidia/kernel/gp107_firmware.rs b/src/nvidia/kernel/gp107_firmware.rs
+index 1832c76c..f062f598 100644
+--- a/src/nvidia/kernel/gp107_firmware.rs
++++ b/src/nvidia/kernel/gp107_firmware.rs
+@@ -663,14 +663,24 @@ fn stage_falcon_bootloader(
+ fn instance_image(
+     instance: u64, data: u64, virtual_base: u64, bytes: usize, engine_pointer: u64,
+     image: &mut [u8],
++) -> Result<(), i32> {
++    instance_image_with_privilege(instance, data, virtual_base, bytes, engine_pointer, None, image)
++}
++
++fn instance_image_with_privilege(
++    instance: u64, data: u64, virtual_base: u64, bytes: usize, engine_pointer: u64,
++    privileged_from: Option<usize>, image: &mut [u8],
+ ) -> Result<(), i32> {
+     const REGION: u64 = SMALL_PAGE_LEAF_BYTES;
++    // Nouveau v6.8 vmmgp100.c encodes the mapping's .priv flag in bit 5.
++    const GP100_PTE_PRIV: u64 = 1 << 5;
+     let offset = virtual_base % REGION;
+     let leaves = (offset + bytes as u64).div_ceil(REGION);
+     if (instance | data | virtual_base) & (PAGE - 1) != 0
+         || virtual_base >= 0x20000000 || bytes == 0 || leaves > GRAPHICS_LEAVES
+         || virtual_base / REGION + leaves > 256
+         || image.len() != (5 + leaves as usize) * PAGE as usize
++        || privileged_from.is_some_and(|start| start >= bytes || start % PAGE as usize != 0)
+     {
+         return Err(-22);
+     }
+@@ -690,10 +700,12 @@ fn instance_image(
+         let next = instance + (5 + leaf) * PAGE;
+         store(image, (4 * PAGE + entry) as usize, (next >> 4) | 2);
+     }
++    let first_privileged = privileged_from.map_or(usize::MAX, |start| start / PAGE as usize);
+     for page in 0..bytes.div_ceil(PAGE as usize) {
+         let address = data + page as u64 * PAGE;
+         let index = (offset / PAGE) as usize + page;
+-        store(image, (5 * PAGE) as usize + index * 8, (address >> 4) | 1);
++        let flags = 1 | if page >= first_privileged { GP100_PTE_PRIV } else { 0 };
++        store(image, (5 * PAGE) as usize + index * 8, (address >> 4) | flags);
+     }
+     Ok(())
+ }
+@@ -1047,13 +1059,17 @@ impl ScratchChannel {
+     }
+
+     #[inline(never)]
+-    fn stage(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
++    fn stage(&self, aperture: &mut Aperture<'_>, privileged_globals: bool) -> Result<(), i32> {
+         let mut memory = ImageBuffer::allocate(SCRATCH_MAPPED_BYTES + PAGE as usize)?;
+         let mut tables = ImageBuffer::allocate(GRAPHICS_INSTANCE_BYTES)?;
+         let context_pointer = (GRAPHICS_VA + CONTEXT_PREFIX as u64) | 4;
+-        instance_image(
++        // Nouveau gf100_gr_chan_new maps the GR bundle, pagepool and attribute
++        // buffers with .priv = 1 on GP104. The dedicated global reservation is
++        // page-aligned and follows the context, pushbuffer and GPFIFO pages.
++        let privileged_from = privileged_globals.then_some(GOLDEN_BUFFER_OFFSET);
++        instance_image_with_privilege(
+             self.instance, self.data, GRAPHICS_VA, SCRATCH_MAPPED_BYTES, context_pointer,
+-            tables.bytes_mut(),
++            privileged_from, tables.bytes_mut(),
+         )?;
+
+         // The GPFIFO precedes the graphics buffers. The runlist and the
+@@ -1086,6 +1102,20 @@ impl ScratchChannel {
+         write_image(aperture, self.data, memory.bytes())?;
+         write_image(aperture, self.instance, tables.bytes())?;
+         check_image(aperture, self.instance, tables.bytes())?;
++        if privileged_globals {
++            unsafe {
++                nv_rs_bringup_note(
++                    aperture.guard.pci_token(), 0x4c47_0300, (GOLDEN_BUFFER_BYTES / PAGE as usize) as u32,
++                );
++            }
++            // PRAMIN reads physical VRAM through BAR0, independently of the
++            // graphics PDB. Verify the entire owned global buffer image here.
++            let globals = &memory.bytes()[GOLDEN_BUFFER_OFFSET..SCRATCH_MAPPED_BYTES];
++            check_image(aperture, self.data + GOLDEN_BUFFER_OFFSET as u64, globals)?;
++            unsafe {
++                nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_0301, globals.len() as u32);
++            }
++        }
+         check_image(aperture, self.runlist_address, &memory.bytes()[SCRATCH_MAPPED_BYTES..][..16])?;
+
+         drop(tables);
+@@ -1200,14 +1230,15 @@ impl ScratchChannel {
+     }
+
+     #[inline(never)]
+-    fn bind_userd_bar(&self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+-        // Prove that the hub can walk the actual graphics PDB and read the
+-        // context page before asking FECS to access the same mapping.
++    fn bind_userd_bar(&self, aperture: &mut Aperture<'_>, privileged_globals: bool) -> Result<(), i32> {
++        // Borrow BAR1 to test the graphics PDB's nonprivileged mappings
++        // before asking FECS to access the same address space.
+         Self::activate_bar1(aperture, self.instance)?;
+         let context_va = GRAPHICS_VA + CONTEXT_PREFIX as u64;
+         let context = self.data + CONTEXT_PREFIX as u64;
+         Self::verify_bar1_word(aperture, context_va, 0, context, 0x4c47_00b6)?;
+-        let last_page = SCRATCH_MAPPED_BYTES as u64 - PAGE;
++        let bar1_end = if privileged_globals { GOLDEN_BUFFER_OFFSET } else { SCRATCH_MAPPED_BYTES };
++        let last_page = bar1_end as u64 - PAGE;
+         Self::verify_bar1_word(aperture, GRAPHICS_VA + last_page, 0, self.data + last_page, 0x4c47_00ba)?;
+
+         Self::activate_bar1(aperture, self.runlist_address + PAGE)?;
+@@ -2033,11 +2064,12 @@ fn start_graphics(
+         // On GP107, NVIDIA's _nv043609rm enables the MC engines after the
+         // FIFO/GR reset, before publishing graphics runlists.
+         state.enable_controller_engines(aperture.guard)?;
+-        prepared.stage(aperture)?;
++        let privileged_globals = crate::gp107_gr::p104_snapshot_target(aperture.guard);
++        prepared.stage(aperture, privileged_globals)?;
+         state.channel = Some(prepared);
+         let prepared = state.channel.as_ref().ok_or(-5)?;
+         prepared.configure_mmu(aperture.guard)?;
+-        prepared.bind_userd_bar(aperture)?;
++        prepared.bind_userd_bar(aperture, privileged_globals)?;
+         prepared.publish(aperture.guard)?;
+     }
+     let floorsweeping = non_context.initialize(aperture.guard)?;
+diff --git a/src/nvidia/kernel/gp107_gr.rs b/src/nvidia/kernel/gp107_gr.rs
+index f50789fc..d93c7037 100644
+--- a/src/nvidia/kernel/gp107_gr.rs
++++ b/src/nvidia/kernel/gp107_gr.rs
+@@ -147,7 +147,7 @@ pub(crate) const GOLDEN_BUFFER_BYTES: usize = 0x5f0000;
+ const IDLE_TIMEOUT: u32 = 0x404154;
+
+ /// Match the retained owner, independently of the global firmware directory.
+-fn p104_snapshot_target(guard: &LockedGpuRegisters) -> bool {
++pub(super) fn p104_snapshot_target(guard: &LockedGpuRegisters) -> bool {
+     use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_pmc_boot};
+     guard.probe_inputs().is_ok_and(|(pci, boot)| {
+         (pci.domain, pci.bus, pci.slot, pci.function) == (0, 3, 0, 0)

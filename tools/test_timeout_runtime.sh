@@ -4,7 +4,15 @@ TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$TASK_ROOT"
 TASK_OUT="$TASK_ROOT/target/timeout-runtime"
 mkdir -p "$TASK_OUT"
-RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
+if [ -z "${RUSTC:-}" ]; then
+    if RUSTC=$(command -v rustc 2>/dev/null); then
+        :
+    elif [ -n "${CARGO_HOME:-}" ] && [ -x "$CARGO_HOME/bin/rustc" ]; then
+        RUSTC="$CARGO_HOME/bin/rustc"
+    else
+        RUSTC="$HOME/.cargo/bin/rustc"
+    fi
+fi
 cc -std=c11 -Wall -Wextra -Werror -c tests/timeout-runtime/ffi.c -o "$TASK_OUT/cpu.o"
 cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -c tests/pf-software/registry.c -o "$TASK_OUT/registry.o"
 cc -std=c11 -pthread -Wall -Wextra -Werror -c tests/thread-state/ffi.c -o "$TASK_OUT/thread.o"

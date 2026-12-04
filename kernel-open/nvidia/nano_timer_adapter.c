@@ -86,9 +86,10 @@ int nv_rs_nano_start(struct nv_rs_nano_timer *owner,u64 ns)
         spin_unlock_irqrestore(&owner->state_lock,flags);return -EBUSY;
     }
     /* Closed580 selects jiffies: truncate quotient to u32 BEFORE converting.
-     * The separate hrtimer primitive retains its own original ktime semantics. */
+     * The separate hrtimer primitive clamps u64 ns to KTIME_MAX so values
+     * with bit 63 set cannot wrap into a negative ktime_t. */
     if(owner->jiffy)mod_timer(&owner->jiffy_timer,jiffies+usecs_to_jiffies((u32)(ns/1000)));
-    else hrtimer_start(&owner->timer,ktime_set(0,ns),HRTIMER_MODE_REL);
+    else hrtimer_start(&owner->timer,ns_to_ktime(min_t(u64,ns,(u64)KTIME_MAX)),HRTIMER_MODE_REL);
     spin_unlock_irqrestore(&owner->state_lock,flags);return 0;
 }
 int nv_rs_nano_cancel(struct nv_rs_nano_timer *owner,u32 *was_active)

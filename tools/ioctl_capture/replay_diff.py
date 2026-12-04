@@ -14,19 +14,25 @@ Opaque handles, addresses and pids are never compared.
 import argparse
 import difflib
 import json
+import re
 import struct
 import sys
 
 NODE = {
     "nvidiactl": "ctl", "nvidia-rs-rmapi-ctl": "ctl",
-    "nvidia0": "gpu", "nvidia-rs-rmapi-gpu0": "gpu",
     "nvidia-uvm": "uvm", "nvidia-rs-uvm": "uvm",
     "nvidia-uvm-tools": "uvmtools",
 }
+GPU_NODE_RE = re.compile(r"^(?:nvidia|nvidia-rs-rmapi-gpu)\d+$")
 
 
 def node_kind(dev):
-    return NODE.get(dev.rsplit("/", 1)[-1], dev.rsplit("/", 1)[-1])
+    base = dev.rsplit("/", 1)[-1]
+    if base in NODE:
+        return NODE[base]
+    if GPU_NODE_RE.match(base):
+        return "gpu"
+    return base
 
 
 def u32(b, off):
@@ -68,7 +74,8 @@ def cmd_golden(a):
     for p in a.raw:
         name = p.rsplit("/", 1)[-1].removesuffix(".jsonl")
         workloads[name] = load_raw(p)
-    json.dump({"driver": a.driver, "workloads": workloads}, open(a.output, "w"), indent=0)
+    with open(a.output, "w") as fh:
+        json.dump({"driver": a.driver, "workloads": workloads}, fh, indent=0)
     print(a.output, {k: len(v) for k, v in workloads.items()})
 
 
@@ -96,11 +103,22 @@ def diff_workload(name, gold, cand):
 
 
 def cmd_diff(a):
-    golden = json.load(open(a.golden))["workloads"]
+    if a.update_baseline and not a.baseline:
+        print("error: --update-baseline requires --baseline", file=sys.stderr)
+        return 2
+    with open(a.golden) as fh:
+        golden = json.load(fh)["workloads"]
     name = a.workload
+    if name not in golden:
+        print(f"error: workload {name!r} not found in golden (available: {sorted(golden)})", file=sys.stderr)
+        return 1
     cand = load_raw(a.candidate)
     issues = diff_workload(name, golden[name], cand)
-    baseline = set(json.load(open(a.baseline))) if a.baseline and not a.update_baseline else set()
+    if a.baseline and not a.update_baseline:
+        with open(a.baseline) as fh:
+            baseline = set(json.load(fh))
+    else:
+        baseline = set()
     new = [i for i in issues if i not in baseline]
     fixed = baseline - set(issues)
     print(f"{name}: stock {len(golden[name])} steps, ours {len(cand)}, divergences {len(issues)} "
@@ -108,13 +126,14 @@ def cmd_diff(a):
     for i in new[: a.limit]:
         print("  NEW", i)
     if a.update_baseline:
-        json.dump(sorted(issues), open(a.baseline, "w"), indent=0)
+        with open(a.baseline, "w") as fh:
+            json.dump(sorted(issues), fh, indent=0)
         print("baseline written", a.baseline)
         return 0
     return 1 if new else 0
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("golden")
@@ -130,8 +149,9 @@ def main():
     d.add_argument("--update-baseline", action="store_true")
     d.add_argument("--limit", type=int, default=40)
     d.set_defaults(fn=cmd_diff)
-    a = ap.parse_args()
-    sys.exit(a.fn(a) or 0)
+    a = ap.parse_args(argv)
+    return a.fn(a) or 0
 
 
-main()
+if __name__ == "__main__":
+    sys.exit(main())

@@ -14,6 +14,7 @@ nv-rs-core={path="$repo/src/nvidia"}
 name="owner"
 path="$repo/tests/firmware-unpack/owner.rs"
 EOF
-export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --manifest-path "$work/Cargo.toml"
-cargo clippy --manifest-path "$work/Cargo.toml" --all-targets -- -D warnings
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.cargo/bin:$PATH"
+CARGO=${CARGO:-cargo}
+"$CARGO" test --manifest-path "$work/Cargo.toml"
+"$CARGO" clippy --manifest-path "$work/Cargo.toml" --all-targets -- -D warnings

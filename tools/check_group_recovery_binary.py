@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Original instance/GFID channel search with deterministic descriptor/iterator services."""
 import hashlib,json,struct,warnings
+from _binary_path import resolve_580_binary
 from pathlib import Path
 warnings.filterwarnings('ignore',category=UserWarning,module='unicorn')
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE
 from unicorn.x86_const import *
-ROOT=Path(__file__).resolve().parents[1];ARTIFACT=Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary')
+ROOT=Path(__file__).resolve().parents[1];ARTIFACT=resolve_580_binary(verify=True)
 TEXT=0x10000000;DATA=0x30000000;STACK=0x40000000;STUB=0x50000000;STOP=0x60000000
 GPU=DATA;FIFO=DATA+0x10000;KF=DATA+0x14000;RC=DATA+0x16000;ENGINE=DATA+0x18000;DEVICE=DATA+0x1a000;GROUPS=DATA+0x20000;KERNELS=DATA+0x30000;USERS=DATA+0x40000;TABLE=DATA+0x50000;REFS=DATA+0x52000;DESCS=DATA+0x60000
 names=['_nv028131rm','_nv028060rm','_nv028132rm','_nv027719rm','_nv028125rm','_nv039864rm','_nv040361rm','_nv021457rm','_nv021443rm','_nv021390rm','_nv012953rm','_nv013344rm','_nv040815rm'];hooks={}

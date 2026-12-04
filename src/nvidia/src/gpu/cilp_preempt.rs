@@ -67,26 +67,30 @@ impl PreemptController {
         compute: ComputePreemptMode,
         gfx: GfxPreemptMode,
     ) -> NvStatus {
-        if compute == ComputePreemptMode::Cilp && !self.cilp_supported {
-            return if self.fail_on_no_cilp {
-                NvStatus(0x56) // NV_ERR_NOT_SUPPORTED
-            } else {
-                self.compute_mode = ComputePreemptMode::Cta;
-                NvStatus::OK
-            };
-        }
+        let effective_compute = if compute == ComputePreemptMode::Cilp && !self.cilp_supported {
+            if self.fail_on_no_cilp {
+                return NvStatus(0x56); // NV_ERR_NOT_SUPPORTED
+            }
+            ComputePreemptMode::Cta
+        } else {
+            compute
+        };
         if gfx == GfxPreemptMode::Gfxp && !self.gfxp_supported {
             return NvStatus(0x56);
         }
-        let user_state = ((gfx as u32) << 4) | (compute as u32);
-        let _ = io.write32(NV_PGRAPH_PRI_FE_CTXSW_USER_STATE0, user_state);
-        let sm_ctl = if compute == ComputePreemptMode::Cilp {
+        let user_state = ((gfx as u32) << 4) | (effective_compute as u32);
+        if let Err(status) = io.write32(NV_PGRAPH_PRI_FE_CTXSW_USER_STATE0, user_state) {
+            return status;
+        }
+        let sm_ctl = if effective_compute == ComputePreemptMode::Cilp {
             1u32
         } else {
             0u32
         };
-        let _ = io.write32(NV_PGRAPH_PRI_GPCS_TPCS_SM_PREEMPT_CTL, sm_ctl);
-        self.compute_mode = compute;
+        if let Err(status) = io.write32(NV_PGRAPH_PRI_GPCS_TPCS_SM_PREEMPT_CTL, sm_ctl) {
+            return status;
+        }
+        self.compute_mode = effective_compute;
         self.gfx_mode = gfx;
         NvStatus::OK
     }
@@ -149,5 +153,58 @@ mod tests {
             ctrl.set_modes(&mut regs, ComputePreemptMode::Cilp, GfxPreemptMode::Wfi),
             NvStatus(0x56)
         );
+    }
+
+    #[test]
+    fn cilp_fallback_programs_hardware_and_validates_gfxp() {
+        let mut regs = MockPreemptRegs {
+            user_state: 0x12,
+            sm_ctl: 1,
+        };
+        let mut ctrl = PreemptController::gv100();
+        ctrl.cilp_supported = false;
+        ctrl.fail_on_no_cilp = false;
+
+        // Fallback to CTA must still validate GFXP support before touching hardware.
+        ctrl.gfxp_supported = false;
+        assert_eq!(
+            ctrl.set_modes(&mut regs, ComputePreemptMode::Cilp, GfxPreemptMode::Gfxp),
+            NvStatus(0x56)
+        );
+        assert_eq!(regs.sm_ctl, 1);
+
+        // Fallback to CTA with supported GFX mode must clear SM_PREEMPT_CTL and write user_state.
+        ctrl.gfxp_supported = true;
+        assert_eq!(
+            ctrl.set_modes(&mut regs, ComputePreemptMode::Cilp, GfxPreemptMode::Gfxp),
+            NvStatus::OK
+        );
+        assert_eq!(ctrl.compute_mode, ComputePreemptMode::Cta);
+        assert_eq!(ctrl.gfx_mode, GfxPreemptMode::Gfxp);
+        assert_eq!(regs.sm_ctl, 0);
+        assert_eq!(regs.user_state, 0x11);
+    }
+
+    #[test]
+    fn set_modes_propagates_register_write_errors() {
+        struct FailingRegs;
+        impl RegisterIo for FailingRegs {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                Ok(0)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Err(NvStatus(0x65))
+            }
+        }
+
+        let mut regs = FailingRegs;
+        let mut ctrl = PreemptController::gv100();
+        assert_eq!(
+            ctrl.set_modes(&mut regs, ComputePreemptMode::Cilp, GfxPreemptMode::Gfxp),
+            NvStatus(0x65)
+        );
+        // Software state remains unchanged on hardware write failure.
+        assert_eq!(ctrl.compute_mode, ComputePreemptMode::Cta);
+        assert_eq!(ctrl.gfx_mode, GfxPreemptMode::Wfi);
     }
 }

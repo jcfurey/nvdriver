@@ -57,6 +57,24 @@ static void *must_sym(void *lib, const char *name) {
     return sym;
 }
 
+static void *must_malloc(size_t bytes) {
+    void *p = malloc(bytes ? bytes : 1);
+    if (!p) {
+        fprintf(stderr, "malloc(%zu) failed\n", bytes);
+        exit(2);
+    }
+    return p;
+}
+
+static void *must_calloc(size_t nmemb, size_t size) {
+    void *p = calloc(nmemb ? nmemb : 1, size ? size : 1);
+    if (!p) {
+        fprintf(stderr, "calloc(%zu, %zu) failed\n", nmemb, size);
+        exit(2);
+    }
+    return p;
+}
+
 #define CHECK_CU(expr)                                                     \
     do {                                                                   \
         CUresult _r = (expr);                                              \
@@ -784,16 +802,18 @@ int main(void) {
     if (compile_rc != 0) {
         size_t log_sz = 0;
         nvrtcGetProgramLogSize(prog, &log_sz);
-        char *log = calloc(log_sz + 1, 1);
+        char *log = must_calloc(log_sz + 1, 1);
         nvrtcGetProgramLog(prog, log);
         fprintf(stderr, "NVRTC compile failed (%d):\n%s\n", compile_rc, log);
         free(log);
+        nvrtcDestroyProgram(&prog);
         return 1;
     }
     size_t ptx_sz = 0;
     CHECK_LIB(nvrtcGetPTXSize(prog, &ptx_sz));
-    char *ptx = malloc(ptx_sz);
+    char *ptx = must_malloc(ptx_sz + 1);
     CHECK_LIB(nvrtcGetPTX(prog, ptx));
+    ptx[ptx_sz] = '\0';
     CHECK_LIB(nvrtcDestroyProgram(&prog));
 
     GpuWorker workers[MAX_GPUS];
@@ -987,8 +1007,8 @@ int main(void) {
     int finite_ok = 1;
     int weight_mismatches = 0;
     size_t max_elems = D * F;
-    float *hbuf0 = malloc(max_elems * sizeof(float));
-    float *hbufg = malloc(max_elems * sizeof(float));
+    float *hbuf0 = must_malloc(max_elems * sizeof(float));
+    float *hbufg = must_malloc(max_elems * sizeof(float));
 
     for (int p = 0; p < NUM_PARAMS; p++) {
         size_t cnt = PARAM_COUNTS[p];

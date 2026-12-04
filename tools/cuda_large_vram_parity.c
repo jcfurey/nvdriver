@@ -180,7 +180,11 @@ static const char PTX_KERNELS[] =
     "    ret;\n"
     "}\n";
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s\n", argv[0]);
+        return 2;
+    }
     void *libcuda = dlopen("libcuda.so.1", RTLD_NOW);
     if (!libcuda) {
         fprintf(stderr, "dlopen(libcuda.so.1) failed: %s\n", dlerror());
@@ -252,7 +256,7 @@ int main(void) {
 
     size_t free_after = 0, total_vram2 = 0;
     CHECK_CU(cuMemGetInfo(&free_after, &total_vram2));
-    int vram_drop_ok = (free_before >= free_after + 3ULL * BUF_BYTES);
+    int vram_drop_ok = (free_before >= free_after) && ((free_before - free_after) >= 3ULL * BUF_BYTES);
 
     for (uint32_t i = 0; i < 3; i++) {
         CUdeviceptr dst = bufs[i];
@@ -356,6 +360,9 @@ int main(void) {
     float *hGC = calloc(G_ELEMS, sizeof(float));
     if (!hGA || !hGB || !hGC) {
         fprintf(stderr, "malloc for GEMM failed\n");
+        free(hGA);
+        free(hGB);
+        free(hGC);
         return 2;
     }
     for (size_t i = 0; i < G_ELEMS; i++) {
@@ -442,6 +449,9 @@ int main(void) {
     float *h3_inv = calloc(N3 * 2, sizeof(float));
     if (!h3_in || !h3_fwd || !h3_inv) {
         fprintf(stderr, "malloc for cuFFT 3D failed\n");
+        free(h3_in);
+        free(h3_fwd);
+        free(h3_inv);
         return 2;
     }
     for (size_t i = 0; i < N3; i++) {
@@ -497,6 +507,8 @@ int main(void) {
     uint32_t *h_g_out = calloc(G_WORDS, sizeof(uint32_t));
     if (!h_g0 || !h_g_out) {
         fprintf(stderr, "malloc for Graph512 failed\n");
+        free(h_g0);
+        free(h_g_out);
         return 2;
     }
     for (uint32_t i = 0; i < G_WORDS; i++) {

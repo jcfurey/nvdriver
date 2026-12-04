@@ -18,14 +18,19 @@ Exports `run_checks()` returning a list of:
 
 from __future__ import annotations
 
+import argparse
+import json
 import struct
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "tools"))
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
 
-from rmapi_binary_emulator import Emulator  # noqa: E402
+if TYPE_CHECKING:
+    from rmapi_binary_emulator import Emulator
 
 # ---------------------------------------------------------------------------
 # Constants matching nv-kernel.o_binary (580.178.04) & gsp_rpc.rs / gsp_bringup.rs
@@ -652,14 +657,9 @@ def check_e2e_mig_and_pmu_loops() -> dict:
     return {"name": "e2e_mig_routing_and_dynamic_pmu_loops", "passed": not diffs, "diffs": diffs}
 
 
-def run_checks() -> list[dict]:
-    emu = Emulator()
-    results = [
-        check_unicorn_gsp_rpc_header_and_checksum(emu),
-        check_unicorn_maxwell_pascal_hal(emu),
-        check_unicorn_mig_kmigmgr(emu),
-        check_unicorn_pmu_controls(emu),
-    ]
+def run_offline_checks() -> list[dict]:
+    """Run all 10 pure-Python Boot-to-CUDA E2E mock-hardware checks without Unicorn."""
+    results: list[dict] = []
     for chip_name, boot0, boot42, expected_fw in GSP_CHIPS:
         results.append(check_gsp_chip_boot_to_cuda(chip_name, boot0, boot42, expected_fw))
     results.extend(
@@ -672,15 +672,54 @@ def run_checks() -> list[dict]:
     return results
 
 
-def main() -> int:
-    results = run_checks()
+def run_checks() -> list[dict]:
+    from rmapi_binary_emulator import Emulator
+
+    emu = Emulator()
+    results = [
+        check_unicorn_gsp_rpc_header_and_checksum(emu),
+        check_unicorn_maxwell_pascal_hal(emu),
+        check_unicorn_mig_kmigmgr(emu),
+        check_unicorn_pmu_controls(emu),
+    ]
+    results.extend(run_offline_checks())
+    return results
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Live runtime wiring & Boot-to-CUDA oracle.")
+    ap.add_argument(
+        "--check-offline",
+        action="store_true",
+        help="Run the 10 pure-Python GSP/Maxwell/Pascal/MIG/PMU E2E checks without Unicorn",
+    )
+    ap.add_argument("--json", action="store_true", help="Print structured JSON output")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    results = run_offline_checks() if args.check_offline else run_checks()
     passed = sum(1 for r in results if r["passed"])
-    for r in results:
-        status = "PASS" if r["passed"] else "FAIL"
-        print(f"[{status}] {r['name']}")
-        for d in r["diffs"]:
-            print(f"       DIFF: {d}")
-    print(f"\nSummary: {passed}/{len(results)} checks passed, {sum(len(r['diffs']) for r in results)} diffs.")
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "passed": passed == len(results),
+                    "passed_count": passed,
+                    "total": len(results),
+                    "results": results,
+                },
+                indent=2,
+            )
+        )
+    else:
+        for r in results:
+            status = "PASS" if r["passed"] else "FAIL"
+            print(f"[{status}] {r['name']}")
+            for d in r["diffs"]:
+                print(f"       DIFF: {d}")
+        print(f"\nSummary: {passed}/{len(results)} checks passed, {sum(len(r['diffs']) for r in results)} diffs.")
     return 0 if passed == len(results) else 1
 
 

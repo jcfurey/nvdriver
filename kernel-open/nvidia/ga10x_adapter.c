@@ -21,8 +21,6 @@
 #endif
 #include "pci_adapter.h"
 
-void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
-
 static bool ga10x_gsp = true;
 module_param(ga10x_gsp, bool, 0444);
 MODULE_PARM_DESC(ga10x_gsp, "GA10x: boot GSP-RM and run the kernel-side RM in ga10x*.rs; 0 = gsp_bringup's own path (default: 1)");
@@ -80,8 +78,11 @@ void nv_rs_ga10x_text(struct nv_rs_pci *pci, const char *what, u32 a, u32 b, u32
 {
     struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
 
+    if (!text)
+        len = 0;
     if (dev)
-        dev_err(dev, "ga10x: %s %u %u %u: %.*s\n", what, a, b, c, (int)min_t(u32, len, 256), text);
+        dev_err(dev, "ga10x: %s %u %u %u: %.*s\n", what ? what : "", a, b, c,
+                (int)min_t(u32, len, 256), text ? (const char *)text : "");
 }
 
 /* process context only */
@@ -201,7 +202,8 @@ void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *pci, u8 *sysinfo, u32 len)
             ast = acpi_evaluate_object(handle, "_DOD", NULL, &dod_out);
             if (ACPI_SUCCESS(ast) && dod_out.pointer) {
                 union acpi_object *dod = dod_out.pointer;
-                if (dod->type == ACPI_TYPE_PACKAGE && dod->package.count <= 16) {
+                if (dod->type == ACPI_TYPE_PACKAGE && dod->package.count <= 16 &&
+                    (!dod->package.count || dod->package.elements)) {
                     u32 i;
                     bool ok = true;
                     for (i = 0; i < dod->package.count; i++) {
@@ -234,7 +236,8 @@ void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *pci, u8 *sysinfo, u32 len)
             argv4.buffer.pointer = (u8 *)&in_buf;
             obj = acpi_evaluate_dsm(handle, &jt_guid, 0x103u, 0x1u, &argv4);
             if (obj) {
-                if (obj->type == ACPI_TYPE_BUFFER && obj->buffer.length == 4) {
+                if (obj->type == ACPI_TYPE_BUFFER && obj->buffer.length == 4 &&
+                    obj->buffer.pointer) {
                     u16 rev;
                     jt_status = 0;
                     memcpy(&jt_caps, obj->buffer.pointer, sizeof(jt_caps));
@@ -255,7 +258,8 @@ void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *pci, u8 *sysinfo, u32 len)
                 argv4.buffer.pointer = (u8 *)&in_buf;
                 obj = acpi_evaluate_dsm(handle, &nvop_guid, 0x100u, 0x1au, &argv4);
                 if (obj) {
-                    if (obj->type == ACPI_TYPE_BUFFER && obj->buffer.length == 4) {
+                    if (obj->type == ACPI_TYPE_BUFFER && obj->buffer.length == 4 &&
+                        obj->buffer.pointer) {
                         opt_status = 0;
                         memcpy(&opt_caps, obj->buffer.pointer, sizeof(opt_caps));
                         memcpy(sysinfo + 0x340, &opt_caps, sizeof(opt_caps));
@@ -315,6 +319,22 @@ int nv_rs_ga10x_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 co
 int nv_rs_ga10x_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count)
 {
     return nv_rs_pci_bar0_fill32(pci, offset, value, count);
+}
+
+int nv_rs_ga10x_bar0_write_vram_ptes(struct nv_rs_pci *pci, u64 offset, u64 phys_start,
+                                     u64 step_bytes, u64 flags, u32 count);
+int nv_rs_ga10x_bar0_write_vram_ptes(struct nv_rs_pci *pci, u64 offset, u64 phys_start,
+                                     u64 step_bytes, u64 flags, u32 count)
+{
+    return nv_rs_pci_bar0_write_vram_ptes(pci, offset, phys_start, step_bytes, flags, count);
+}
+
+int nv_rs_ga10x_bar0_write_sysmem_ptes(struct nv_rs_pci *pci, u64 offset, const u64 *dmas,
+                                       u64 flags, u32 count);
+int nv_rs_ga10x_bar0_write_sysmem_ptes(struct nv_rs_pci *pci, u64 offset, const u64 *dmas,
+                                       u64 flags, u32 count)
+{
+    return nv_rs_pci_bar0_write_sysmem_ptes(pci, offset, dmas, flags, count);
 }
 
 bool nv_rs_os_capable_admin(void);

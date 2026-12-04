@@ -8,6 +8,7 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/pci.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -256,13 +257,16 @@ static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
 		schedule_delayed_work(&g_pbdma_work, 1);
 }
 
+/* Dedicated scratch list for the single non-reentrant delayed_work poller so
+ * bridge_pbdma_poll_fn stays well within the 1024-byte kernel stack budget. */
+static struct {
+	NvProcessorUuid uuid;
+	u64 bar0;
+	int idx;
+} g_pbdma_poll_active_gpus[MAX_BRIDGE_GPUS];
+
 static void bridge_pbdma_poll_fn(struct work_struct *w)
 {
-	struct {
-		NvProcessorUuid uuid;
-		u64 bar0;
-		int idx;
-	} active[MAX_BRIDGE_GPUS];
 	int count = 0;
 	int k;
 
@@ -273,35 +277,41 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 	mutex_lock(&g_bridge_lock);
 	for (k = 0; k < MAX_BRIDGE_GPUS; k++) {
 		if (g_bridge_gpus[k].registered && g_bridge_gpus[k].bar0_vaddr != 0) {
-			active[count].uuid = g_bridge_gpus[k].uuid;
-			active[count].bar0 = g_bridge_gpus[k].bar0_vaddr;
-			active[count].idx = k;
+			g_pbdma_poll_active_gpus[count].uuid = g_bridge_gpus[k].uuid;
+			g_pbdma_poll_active_gpus[count].bar0 = g_bridge_gpus[k].bar0_vaddr;
+			g_pbdma_poll_active_gpus[count].idx = k;
 			count++;
 		}
 	}
 	mutex_unlock(&g_bridge_lock);
 
 	for (k = 0; k < count; k++) {
-		void __iomem *b = (void __iomem *)(uintptr_t)active[k].bar0;
+		void __iomem *b = (void __iomem *)(uintptr_t)g_pbdma_poll_active_gpus[k].bar0;
 		u32 pbdma_id = readl(b + 0x25a0);
 		u32 i;
 
+		if (pbdma_id == U32_MAX)
+			continue;
 		if (pbdma_id) {
 			for (i = 0; i < 16; i++) {
 				if (pbdma_id & (1u << i)) {
 					u32 pi0 = readl(b + 0x40108 + i * 0x2000);
+					if (pi0 == U32_MAX)
+						continue;
 					if (pi0 & 0x00800000u) {
 						/* Acknowledge PBDMA SW_METHOD (e.g. GP100_UVM_SW 0xc076
 						 * SET_OBJECT on subchannel 5) by clearing METHOD0.VALID
 						 * and W1Cing NV_PPBDMA_INTR_0_DEVICE (bit 23). */
 						u32 pm0 = readl(b + 0x400c0 + i * 0x2000);
-						writel(pm0 & ~0x80000000u, b + 0x400c0 + i * 0x2000);
-						writel(0x00800000u, b + 0x40108 + i * 0x2000);
+						if (pm0 != U32_MAX) {
+							writel(pm0 & ~0x80000000u, b + 0x400c0 + i * 0x2000);
+							writel(0x00800000u, b + 0x40108 + i * 0x2000);
+						}
 					} else if (pi0 && debug_trace) {
-						if (pi0 != g_bridge_gpus[active[k].idx].last_pi0[i]) {
-							g_bridge_gpus[active[k].idx].last_pi0[i] = pi0;
+						if (pi0 != READ_ONCE(g_bridge_gpus[g_pbdma_poll_active_gpus[k].idx].last_pi0[i])) {
+							WRITE_ONCE(g_bridge_gpus[g_pbdma_poll_active_gpus[k].idx].last_pi0[i], pi0);
 							pr_info("uvm_bridge: GPU[%d] PBDMA[%u] intr0=0x%x fifo_intr=0x%x m0=0x%x d0=0x%x\n",
-								active[k].idx, i, pi0, readl(b + 0x2100),
+								g_pbdma_poll_active_gpus[k].idx, i, pi0, readl(b + 0x2100),
 								readl(b + 0x400c0 + i * 0x2000),
 								readl(b + 0x400c4 + i * 0x2000));
 						}
@@ -312,12 +322,16 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 		/* Dispatch GV100 replayable MMU page fault notifications to stock nvidia-uvm.ko's
 		 * registered isrTopHalf callback whenever fault buffer GET != PUT or the replayable
 		 * fault interrupt bit (0x08000000 in 0x100a20) is asserted. */
-		if (atomic_read(&g_uvm_ops_valid) && g_uvm_ops.isrTopHalf) {
-			u32 fget = readl(b + 0x100e40);
-			u32 fput = readl(b + 0x100e44);
-			u32 pmc_mmu = readl(b + 0x100a20);
-			if (fget != fput || (pmc_mmu & 0x08000000u)) {
-				g_uvm_ops.isrTopHalf(&active[k].uuid);
+		if (atomic_read(&g_uvm_ops_valid)) {
+			smp_rmb();
+			if (g_uvm_ops.isrTopHalf) {
+				u32 fget = readl(b + 0x100e40);
+				u32 fput = readl(b + 0x100e44);
+				u32 pmc_mmu = readl(b + 0x100a20);
+				if (fget != U32_MAX && fput != U32_MAX && pmc_mmu != U32_MAX &&
+				    (fget != fput || (pmc_mmu & 0x08000000u))) {
+					g_uvm_ops.isrTopHalf(&g_pbdma_poll_active_gpus[k].uuid);
+				}
 			}
 		}
 	}
@@ -445,11 +459,16 @@ static void bridge_chan_free(u64 handle)
 static inline u64 h2u(const void *p) { return (u64)(uintptr_t)p; }
 static inline void *u2h(u64 v) { return (void *)(uintptr_t)v; }
 
+#include "uvm_bridge_exports.h"
+
 NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvmOps)
 {
-	NV_STATUS st = nv_rs_uvm_iface_register_uvm_callbacks((size_t)(uintptr_t)importedUvmOps);
+	NV_STATUS st;
 
-	if (st == NV_OK && importedUvmOps) {
+	if (!importedUvmOps)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_register_uvm_callbacks((size_t)(uintptr_t)importedUvmOps);
+	if (st == NV_OK) {
 		g_uvm_ops = *importedUvmOps;
 		smp_wmb();
 		atomic_set(&g_uvm_ops_valid, 1);
@@ -483,7 +502,8 @@ NV_STATUS nvUvmInterfaceRegisterGpu(const NvProcessorUuid *gpuUuid, UvmGpuPlatfo
 		mutex_lock(&g_bridge_lock);
 		idx = bridge_gpu_find_locked(gpuUuid);
 		if (idx >= 0) {
-			g_bridge_gpus[idx].refcount++;
+			if (g_bridge_gpus[idx].refcount < U32_MAX)
+				g_bridge_gpus[idx].refcount++;
 		} else {
 			for (i = 0; i < MAX_BRIDGE_GPUS; i++) {
 				if (!g_bridge_gpus[i].registered) {
@@ -702,7 +722,11 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 	u64 i;
 
 	if (length > 0) {
+		if ((u64)length > (u64)(SIZE_MAX - PAGE_SIZE + 1))
+			return NV_ERR_INVALID_ARGUMENT;
 		alloc_sz = PAGE_ALIGN((size_t)length);
+		if (alloc_sz == 0)
+			return NV_ERR_INVALID_ARGUMENT;
 		num_pages = (u64)(alloc_sz >> PAGE_SHIFT);
 		cpu_ptr = kvzalloc(alloc_sz, GFP_KERNEL);
 		if (!cpu_ptr)
@@ -896,14 +920,19 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 	NV_STATUS st;
 	void *userd_cpu = NULL, *gpfifo_cpu = NULL;
 	size_t userd_sz = PAGE_SIZE;
-	size_t gpfifo_sz;
+	size_t gpfifo_raw, gpfifo_sz, entries;
 	u64 userd_phys, gpfifo_phys;
 	struct nv_rs_bridge_chan *bc;
 
 	if (!allocParams || !channel || !channelInfo)
 		return NV_ERR_INVALID_ARGUMENT;
-	gpfifo_sz = PAGE_ALIGN((size_t)(allocParams->numGpFifoEntries ? allocParams->numGpFifoEntries : 1) *
-			       sizeof(UvmGpuPointer));
+	entries = allocParams->numGpFifoEntries ? (size_t)allocParams->numGpFifoEntries : 1;
+	if (check_mul_overflow(entries, sizeof(UvmGpuPointer), &gpfifo_raw) ||
+	    gpfifo_raw > SIZE_MAX - PAGE_SIZE + 1)
+		return NV_ERR_INVALID_ARGUMENT;
+	gpfifo_sz = PAGE_ALIGN(gpfifo_raw);
+	if (gpfifo_sz == 0)
+		return NV_ERR_INVALID_ARGUMENT;
 	userd_cpu = alloc_pages_exact(userd_sz, GFP_KERNEL | __GFP_ZERO);
 	gpfifo_cpu = alloc_pages_exact(gpfifo_sz, GFP_KERNEL | __GFP_ZERO);
 	if (!userd_cpu || !gpfifo_cpu) {
@@ -1058,7 +1087,8 @@ NV_STATUS nvUvmInterfaceDupMemory(uvmGpuDeviceHandle device,
 		memcpy(pGpuMemoryInfo->uuid.uuid, uuid, 16);
 	}
 	UVM_TRACE("DupMemory(dev=0x%llx, cli=0x%x, mem=0x%x) -> st=0x%x dup=0x%x sys=%u sz=0x%llx phys=0x%llx",
-		  h2u(device), hClient, hPhysMemory, st, *hDupMemory, (unsigned)sysmem, size, phys_addr);
+		  h2u(device), hClient, hPhysMemory, st, st == NV_OK ? *hDupMemory : 0U,
+		  (unsigned)sysmem, size, phys_addr);
 	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceDupMemory);

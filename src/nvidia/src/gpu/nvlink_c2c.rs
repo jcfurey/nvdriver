@@ -100,17 +100,37 @@ impl NvlinkC2cController {
         let link = &mut self.links[idx];
         link.crc_errors = crc_errors;
         link.replay_count = replay_count;
-        let err = if crc_errors >= self.crc_threshold {
+        if link.power_state == C2cPowerState::Faulted {
+            // Preserve the latched fault reason until explicit fault recovery.
+            return Ok(link.last_error);
+        }
+        let err = if self.crc_threshold > 0 && crc_errors >= self.crc_threshold {
             link.power_state = C2cPowerState::Faulted;
+            link.last_error = C2cErrorKind::CrcFailureThresholdReached;
             C2cErrorKind::CrcFailureThresholdReached
-        } else if replay_count >= self.replay_threshold {
+        } else if self.replay_threshold > 0 && replay_count >= self.replay_threshold {
             link.power_state = C2cPowerState::Faulted;
+            link.last_error = C2cErrorKind::ReplayCountThresholdReached;
             C2cErrorKind::ReplayCountThresholdReached
         } else {
+            link.last_error = C2cErrorKind::None;
             C2cErrorKind::None
         };
-        link.last_error = err;
         Ok(err)
+    }
+
+    /// Clears a latched C2C link fault after hardware recovery, returning the link to `ActiveCl0`.
+    pub fn clear_link_fault(&mut self, link_idx: u8) -> NvStatus {
+        let idx = link_idx as usize;
+        if idx >= self.links.len() {
+            return NvStatus(0x1f);
+        }
+        let link = &mut self.links[idx];
+        link.power_state = C2cPowerState::ActiveCl0;
+        link.last_error = C2cErrorKind::None;
+        link.crc_errors = 0;
+        link.replay_count = 0;
+        NvStatus::OK
     }
 
     /// Evaluates CL3/CL4 low-power entry for an idle C2C link.
@@ -159,5 +179,24 @@ mod tests {
             C2cErrorKind::CrcFailureThresholdReached
         );
         assert_eq!(c2c.links[0].power_state, C2cPowerState::Faulted);
+
+        // Latched fault reason persists until explicit clear_link_fault, even if another
+        // threshold is crossed while faulted.
+        assert_eq!(
+            c2c.update_link_errors(0, 0, 0).unwrap(),
+            C2cErrorKind::CrcFailureThresholdReached
+        );
+        assert_eq!(
+            c2c.update_link_errors(0, 0, 64).unwrap(),
+            C2cErrorKind::CrcFailureThresholdReached
+        );
+        assert_eq!(c2c.clear_link_fault(0), NvStatus::OK);
+        assert_eq!(c2c.links[0].power_state, C2cPowerState::ActiveCl0);
+        assert_eq!(c2c.links[0].last_error, C2cErrorKind::None);
+
+        // Zero threshold disables faulting on zero errors.
+        c2c.crc_threshold = 0;
+        c2c.replay_threshold = 0;
+        assert_eq!(c2c.update_link_errors(0, 0, 0).unwrap(), C2cErrorKind::None);
     }
 }

@@ -60,12 +60,21 @@ from pathlib import Path
 import struct
 import sys
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_acr_falcon_oracle_check import (  # noqa: E402
+    require,
+    write_or_check_bytes,
+    write_or_check_json,
+    write_or_check_text,
+)
+
 HERE = Path(__file__).resolve()
 SOURCE = HERE.with_name("check_gpu_wpr_blob_binary.py")
 MARKER = "# ------------------------------------------------- the traced V100 case"
 source = SOURCE.read_text()
-assert MARKER in source
-exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec"), globals())  # noqa: S102
+require(MARKER in source)
+exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
 from unicorn import UC_HOOK_MEM_WRITE as MEM_WRITE  # noqa: E402
 from unicorn.x86_const import UC_X86_REG_RSP as RSP  # noqa: E402
@@ -78,7 +87,7 @@ cpu.mem_map(DESCRIPTORS, DESCRIPTOR_BYTES)
 # Objects this harness adds, in the spare part of the image harness's MEMORY block.
 (MC, MEMSYS, LPWR, LPWR_CHILD, OBJ_1E70, OBJ_22C0, OBJ_23C8, FIFO, KBUS, KGMMU, DMA, VASPACE,
  VASPACE_VTABLE, MEMMGR2) = (MEMORY + 0x8000 + 0x1800 * index for index in range(14))
-assert MEMMGR2 + 0x1800 <= MEMORY + 0x20000
+require(MEMMGR2 + 0x1800 <= MEMORY + 0x20000)
 trace = []
 descriptors = {}
 state = {"reads": {}, "checks": [], "addresses": [], "fail": {}, "counts": {}, "fb": 0}
@@ -109,9 +118,9 @@ def stack_argument(index):
 
 @hook("_nv053907rm")
 def register_read(a, low):
-    assert (a[0], low[1], low[2]) == (GPU + 0x4120, 0, 0), a
+    require((a[0], low[1], low[2]) == (GPU + 0x4120, 0, 0), a)
     values = state["reads"].get(low[3])
-    assert values, f"unexpected read {low[3]:#x}"
+    require(values, f"unexpected read {low[3]:#x}")
     value = values.pop(0) if len(values) > 1 else values[0]
     emit(f"r:{low[3]:x}:{value:x}")
     return value
@@ -119,7 +128,7 @@ def register_read(a, low):
 
 @hook("_nv053912rm")
 def register_write(a, low):
-    assert (a[0], low[1], low[2]) == (GPU + 0x4120, 0, 0), a
+    require((a[0], low[1], low[2]) == (GPU + 0x4120, 0, 0), a)
     emit(f"w:{low[3]:x}:{low[4]:x}")
     return 0
 
@@ -132,14 +141,14 @@ def delay(a, low):
 
 @hook("_nv059509rm")
 def timeout_start(a, low):
-    assert a[0] == GPU + 0x1e08
+    require(a[0] == GPU + 0x1e08)
     emit(f"ts:{low[2]:x}:{low[3]:x}")
     return 0
 
 
 @hook("_nv059505rm")
 def timeout_check(a, low):
-    assert a[0] == GPU + 0x1e08
+    require(a[0] == GPU + 0x1e08)
     status = state["checks"].pop(0) if state["checks"] else 0
     # A wait whose register never changes and whose time checks are used up
     # would run forever: the case is wrong, not the original.
@@ -158,7 +167,7 @@ def timeout_reset(a, low):
 
 @hook("_nv031478rm")
 def gpu_section(a, low):
-    assert (a[0], low[1], low[2]) == (GPU, 0, 0), a
+    require((a[0], low[1], low[2]) == (GPU, 0, 0), a)
     emit(f"gs:{low[3]:x}")
     return 0
 
@@ -187,7 +196,7 @@ def registry(a, low):
 
 def new_descriptor(size, alignment, contiguous, space, cache, flags, parent=None, offset=0):
     handle = DESCRIPTORS + 0x200 * (len(descriptors) + 1)
-    assert handle + 0x200 <= DESCRIPTORS + DESCRIPTOR_BYTES
+    require(handle + 0x200 <= DESCRIPTORS + DESCRIPTOR_BYTES)
     cpu.mem_write(handle, bytes(0x200))
     q(handle + 0x30, size)
     descriptors[handle] = dict(size=size, alignment=alignment, contiguous=contiguous, space=space,
@@ -200,7 +209,7 @@ def address_of_descriptor(handle):
     entry = descriptors[handle]
     if entry["parent"] is not None:
         return address_of_descriptor(entry["parent"]) + entry["offset"]
-    assert entry["address"] is not None, "descriptor used before allocation"
+    require(entry["address"] is not None, "descriptor used before allocation")
     return entry["address"]
 
 
@@ -213,7 +222,7 @@ def backing_of(handle):
 
 @hook("_nv043694rm")
 def descriptor_create(a, low):
-    assert a[1] == GPU
+    require(a[1] == GPU)
     cache, flags = stack_argument(0) & 0xffffffff, stack_argument(1)
     status = failing("create")
     emit(f"dc:{low[2]:x}:{low[3]:x}:{low[4]:x}:{low[5]:x}:{cache:x}:{flags:x}:{status:x}")
@@ -265,13 +274,13 @@ def descriptor_destroy(a, low):
 
 @hook("_nv043721rm")
 def descriptor_address(a, low):
-    assert low[1] == 1, a
+    require(low[1] == 1, a)
     return address_of_descriptor(a[0]) + a[2]
 
 
 @hook("_nv043696rm")
 def sub_descriptor(a, low):
-    assert a[2] == GPU, a
+    require(a[2] == GPU, a)
     q(a[0], new_descriptor(a[4], 0, 1, 2, 0, 0, parent=a[1], offset=a[3]))
     return 0
 
@@ -294,13 +303,13 @@ def mapping(kind, handle, flags):
 
 @hook("_nv043739rm")
 def map_descriptor(a, low):
-    assert a[0] == GPU
+    require(a[0] == GPU)
     return mapping("m", a[1], low[2])
 
 
 @hook("_nv043773rm")
 def unmap_descriptor(a, low):
-    assert a[0] == GPU
+    require(a[0] == GPU)
     emit(f"u:{address_of_descriptor(a[1]):x}:{low[2]:x}")
     return 0
 
@@ -350,7 +359,7 @@ hooks[address_of(by_name["os_mem_copy"])] = ("os_mem_copy", copy)
 
 def framebuffer_store(emu, access, address, size, value, unused):
     target = framebuffer(address)
-    assert target is not None, hex(address)
+    require(target is not None, hex(address))
     if trace and trace[-1].startswith("s:"):
         start, length = (int(part, 16) for part in trace[-1][2:].split("+"))
         if start + length == target:
@@ -373,14 +382,14 @@ def address_space_create(a, low):
 
 @hook("_nv060602rm")
 def address_space_destroy(a, low):
-    assert a[1] == VASPACE
+    require(a[1] == VASPACE)
     emit("vd")
     return 0
 
 
 @hook("_nv040832rm")
 def instance_block_init(a, low):
-    assert (a[0], a[2]) == (KGMMU, VASPACE), a
+    require((a[0], a[2]) == (KGMMU, VASPACE), a)
     status = failing("instance")
     emit(f"vi:{address_of_descriptor(a[1]):x}:{low[3]:x}:{status:x}")
     return status
@@ -388,7 +397,7 @@ def instance_block_init(a, low):
 
 @hook("_nv026096rm")
 def address_space_map(a, low):
-    assert (a[0], a[1], a[2]) == (GPU, DMA, VASPACE), a
+    require((a[0], a[1], a[2]) == (GPU, DMA, VASPACE), a)
     status = failing("vmap")
     emit(f"vm:{address_of_descriptor(a[3]):x}:{descriptors[a[3]]['size']:x}:{a[5]:x}:"
          f"{stack_argument(0):x}:{stack_argument(1):x}:{stack_argument(2):x}:{status:x}")
@@ -399,27 +408,27 @@ def address_space_map(a, low):
 
 @hook("_nv026107rm")
 def address_space_unmap(a, low):
-    assert (a[0], a[1], a[2]) == (GPU, DMA, VASPACE), a
+    require((a[0], a[1], a[2]) == (GPU, DMA, VASPACE), a)
     emit(f"vu:{a[3]:x}:{address_of_descriptor(a[4]):x}:{a[5]:x}")
     return 0
 
 
 @hook("_nv028817rm")
 def falcon_on_gpu(a, low):
-    assert a[0] == GPU and a[1] == SEC2 + 0xe8, a
+    require(a[0] == GPU and a[1] == SEC2 + 0xe8, a)
     return F_SEC2
 
 
 @hook("_nv031156rm")
 def gpu_check(a, low):
-    assert (a[0], low[1], low[2]) == (GPU, 0, 0), a
+    require((a[0], low[1], low[2]) == (GPU, 0, 0), a)
     emit(f"g6:{state['g6']:x}")
     return state["g6"]
 
 
 @service("address space +e0")
 def address_space_pin(a, low):
-    assert (a[0], a[1]) == (VASPACE, GPU)
+    require((a[0], a[1]) == (VASPACE, GPU))
     status = failing("pin")
     emit(f"vp:{status:x}")
     return status
@@ -427,14 +436,14 @@ def address_space_pin(a, low):
 
 @service("address space +e8")
 def address_space_unpin(a, low):
-    assert (a[0], a[1]) == (VASPACE, GPU)
+    require((a[0], a[1]) == (VASPACE, GPU))
     emit("vq")
     return 0
 
 
 @service("MemoryManager+358")
 def memory_page_size(a, low):
-    assert (a[0], a[1]) == (GPU, MEMMGR), a
+    require((a[0], a[1]) == (GPU, MEMMGR), a)
     status = failing("pagesize")
     emit(f"ps:{address_of_descriptor(a[2]):x}:{a[3]:x}:{low[4]:x}:{status:x}")
     return status
@@ -442,16 +451,16 @@ def memory_page_size(a, low):
 
 @service("KernelBus+4c8")
 def bus_flush(a, low):
-    assert a[0] == GPU
+    require(a[0] == GPU)
     emit("bf")
     return 0
 
 
 @service("FIFO+1b8")
 def fifo_lookup(a, low):
-    assert (a[0], a[1]) == (GPU, FIFO)
+    require((a[0], a[1]) == (GPU, FIFO))
     status, value = (state["fifo"][0] if (low[2], low[4]) == (0, 8) else state["fifo"][1])
-    assert (low[2], low[4]) in ((0, 8), (8, 6)), low
+    require((low[2], low[4]) in ((0, 8), (8, 6)), low)
     if status == 0:
         d(a[5], value)
     emit(f"fi:{low[2]:x}:{low[3]:x}:{low[4]:x}:{status:x}:{value if not status else 0:x}")
@@ -460,21 +469,21 @@ def fifo_lookup(a, low):
 
 @service("GPU+1e70 object +100")
 def object_1e70_100(a, low):
-    assert (a[0], a[1], low[2], low[3]) == (GPU, OBJ_1E70, 0, 0), a
+    require((a[0], a[1], low[2], low[3]) == (GPU, OBJ_1E70, 0, 0), a)
     emit(f"k1:{state['k1']:x}")
     return state["k1"]
 
 
 @service("GPU+22c8 child +178")
 def lpwr_child_178(a, low):
-    assert a[0] == GPU
+    require(a[0] == GPU)
     emit("lp")
     return 0
 
 
 @service("GPU+20c8 object +238")
 def vbios_238(a, low):
-    assert (a[0], a[1], low[2]) == (GPU, VBIOS, 6), a
+    require((a[0], a[1], low[2]) == (GPU, VBIOS, 6), a)
     emit(f"v8:{state['v238']:x}")
     return state["v238"]
 
@@ -548,17 +557,17 @@ BOUND = {
 bound = {}
 for label, (base, slots) in BOUND.items():
     for offset, function in slots.items():
-        assert slot(base, offset) == function, (label, hex(offset), slot(base, offset))
+        require(slot(base, offset) == function, (label, hex(offset), slot(base, offset)))
         bound[f"{label}+{offset:#x}"] = function
 SEC2_INTERFACE = pointer(F_SEC2 + 0x5d8)
-assert SEC2_INTERFACE == SEC2 + 0xe8 and pointer(SEC2 + 0x1b8) == SEC2_INTERFACE
+require(SEC2_INTERFACE == SEC2 + 0xe8 and pointer(SEC2 + 0x1b8) == SEC2_INTERFACE)
 INTERFACE = {f"+{offset:#x}": slot(pointer(SEC2_INTERFACE), offset)
              for offset in (0x58, 0x68, 0xc8, 0xd0)}
 # What the OBJACR constructor _nv016731rm leaves for a GV100 without registry
 # values: the region count of +148 at +394 and a zeroed array of count + 1
 # records of 0x38 bytes at +3a0; +3a8 (requests) and +3b0 empty.
 REGION_COUNT = call("_nv016916rm", GPU, ACR)
-assert REGION_COUNT == 2
+require(REGION_COUNT == 2)
 d(ACR + 0x394, REGION_COUNT)
 REGION_RECORDS = MEMMGR2
 cpu.mem_write(REGION_RECORDS, bytes(0x38 * (REGION_COUNT + 1)))
@@ -692,13 +701,13 @@ def init_case(registered=None, addresses=(V100["primary"], V100["shadow"], 0x7fd
     fresh()
     if registered is None:
         begin(TRACED_READS, addresses, (), settings)
-        assert call("_nv043236rm", GPU, LSFM) == 0
+        require(call("_nv043236rm", GPU, LSFM) == 0)
         label = "lsfm"
     else:
         begin(TRACED_READS, addresses, (), settings)
         for index, request in enumerate(registered):
             cpu.mem_write(SCRATCH + 0x100, struct.pack("<6I", *request))
-            assert call("_nv016949rm", GPU, ACR, SCRATCH + 0x100, 0) == 0
+            require(call("_nv016949rm", GPU, ACR, SCRATCH + 0x100, 0) == 0)
         label = ";".join(":".join(f"{value:x}" for value in request) for request in registered)
     del trace[:]
     state["counts"] = {}
@@ -755,10 +764,10 @@ def finish(kind, settings, reads, checks, status, extra=""):
 
 # InitLocked of the traced configuration, then the manager's Load: the state
 # every Load case starts from.
-assert init_case() == 0
-assert word(ACR + 0x398) == 1
+require(init_case() == 0)
+require(word(ACR + 0x398) == 1)
 PRIMARY, SHADOW = (pointer(REGION_RECORDS + 0x38 + offset) for offset in (0x18, 0x20))
-assert call("_nv043238rm", GPU, LSFM) == 0
+require(call("_nv043238rm", GPU, LSFM) == 0)
 LOADED = loaded_state()
 HS_ADDRESSES = [V100["image"], V100["instance"]]
 RUN_READS = {0x10ac08: [0], 0x80: [0x8f], 0x20c: [0x21ecdedc], 0x200: [0x1fecdff1],
@@ -855,17 +864,17 @@ begin(traced, HS_ADDRESSES, (), settings)
 status = call("_nv016956rm", GPU, ACR, 0)
 physical = finish("L", settings, traced, [], status,
                   f" p={content(V100['primary'], 0xe0000)} q={content(V100['shadow'], 0xe0000)}")
-assert status == 0
+require(status == 0)
 registers = [token for token in physical if token[:2] in ("r:", "w:")]
 split = registers.index("r:80:8f")
 write_expected = transcript_tokens(140591, 140620)
-assert registers[:split] == write_expected, (registers[:split], write_expected)
+require(registers[:split] == write_expected, (registers[:split], write_expected))
 run_expected = transcript_tokens(141024, 147277)
 # Words 1 to 3 of the boot descriptor are stack bytes the original never sets.
 stale = [index for index, token in enumerate(run_expected) if token.startswith("w:871c4:")][1:4]
 mismatch = [(index, a, e) for index, (a, e) in enumerate(itertools.zip_longest(
     registers[split:], run_expected)) if a != e and index not in stale]
-assert not mismatch, mismatch[:5]
+require(not mismatch, mismatch[:5])
 PHYSICAL = {"write_lines": [140591, 140620], "run_lines": [141024, 147277],
             "register_accesses": len(registers),
             "service_lines_not_compared": len(TRANSCRIPT_LINES[141023:147277]) - len(run_expected),
@@ -876,8 +885,16 @@ PHYSICAL_EXECUTED = sorted(executed - set(SETUP))
 # The image the original uploaded for the traced values, as it left the copy.
 HS_IMAGE = next(bytes(cpu.mem_read(backing, 0x4700)) for backing, size, base in state["ranges"]
                 if base == V100["image"])
-(ROOT / "target/gpu-stage").mkdir(parents=True, exist_ok=True)
-(ROOT / "target/gpu-stage/original-acr-hs-image-gv100.bin").write_bytes(HS_IMAGE)
+if (
+    not globals().get("_PMU_ORIGINAL_ENV")
+    and sys.argv
+    and Path(sys.argv[0]).name == "check_gpu_acr_load_binary.py"
+):
+    write_or_check_bytes(
+        ROOT / "target/gpu-stage/original-acr-hs-image-gv100.bin",
+        HS_IMAGE,
+        check="--check" in sys.argv,
+    )
 if "--traced" in sys.argv:
     print("traced case only; image sha256", hashlib.sha256(HS_IMAGE).hexdigest())
     sys.exit(0)
@@ -1009,7 +1026,7 @@ PMU_CLASS_VTABLE = pointer(PMU)
 
 @service("PMU class vtable +508")
 def pmu_capture(a, low):
-    assert (a[0], a[1], low[2]) == (GPU, PMU, 1), a
+    require((a[0], a[1], low[2]) == (GPU, PMU, 1), a)
     emit("pd")
     return 0
 
@@ -1026,11 +1043,11 @@ def pmu_step_setup():
     q(PMU, PMU_VTABLE_COPY)
     q(VBIOS + 0x238, text("_nv060173rm"))
     q(VBIOS + 0x240, text("_nv060210rm"))
-    assert pointer(GPU + 0x2120) == PMU and pointer(GPU + 0x20c8) == VBIOS
-    assert pointer(pointer(PMU + 0x200) + 0x18) == F_PMU
+    require(pointer(GPU + 0x2120) == PMU and pointer(GPU + 0x20c8) == VBIOS)
+    require(pointer(pointer(PMU + 0x200) + 0x18) == F_PMU)
     for base, offset, function in ((PMU, 0x2f0, "_nv052403rm"), (PMU, 0x2f8, "_nv052412rm"),
                                    (PMU_A00, 0xd0, "_nv052260rm")):
-        assert slot(base, offset) == function, (hex(offset), slot(base, offset))
+        require(slot(base, offset) == function, (hex(offset), slot(base, offset)))
 
 
 def pmu_step_restore():
@@ -1077,11 +1094,11 @@ RUNNING = 0x22081045  # the traced state_word 0x22082045 with field 15:12 = 1
 for state_word in (0, 0x22082045, RUNNING, 0x1000, 0x2000, 0xf000, 0xffffffff, 0xffff0fff, 0x11000):
     for cpuctl_reads in (0x10, 0x50, 0xffffffff):
         status, events = pmu_case({SCRATCH6: [state_word], PMU_CPUCTL: [cpuctl_reads]})
-        assert status == 0 and len(events) == 2, events
+        require(status == 0 and len(events) == 2, events)
 for state_word in (0, 0x22082045, 0x2000, 0x3000, 0xf000, 0xffff0fff, 0x10000, 0x100):
     for cpuctl_reads in (0, 0x20, 0x40, 0xffffffef):
         status, events = pmu_case({SCRATCH6: [state_word], PMU_CPUCTL: [cpuctl_reads]})
-        assert status == 0 and len(events) == 2, events
+        require(status == 0 and len(events) == 2, events)
 # Not halted with field 1: the request and the wait.
 for state_word in (RUNNING, 0x1000, 0xffff1fff):
     for request_word in (0, 0x200, 0xfffffdff, 0xffffffff, 0x8045):
@@ -1089,46 +1106,46 @@ for state_word in (RUNNING, 0x1000, 0xffff1fff):
                        [0x60] * 9 + [0x70]):
             status, events = pmu_case({SCRATCH6: [state_word], SCRATCH1: [request_word],
                                        PMU_CPUCTL: cpuctl_reads})
-            assert status == 0 and f"w:1584:{request_word | 0x200:x}" in events, events
-            assert "ts:2710:0" in events and "pd" not in events
+            require(status == 0 and f"w:1584:{request_word | 0x200:x}" in events, events)
+            require("ts:2710:0" in events and "pd" not in events)
 # The wait ends by time: the capture, status 0x65.
 for cpuctl_reads in ([0x20], [0], [0xffffffef]):
     for check_list in ((0x65,), (0, 0x65), (0, 0, 0, 0x65)):
         status, events = pmu_case({SCRATCH6: [RUNNING], SCRATCH1: [0], PMU_CPUCTL: cpuctl_reads},
                                   check_list)
-        assert status == 0x65 and events[-1] == "pd", (status, events)
+        require(status == 0x65 and events[-1] == "pd", (status, events))
 # Halted at the reading after the time check that reports the timeout: no capture.
 status, events = pmu_case({SCRATCH6: [RUNNING], SCRATCH1: [0], PMU_CPUCTL: [0x20, 0x20, 0x10]},
                           (0x65,))
-assert status == 0x65 and "pd" not in events
+require(status == 0x65 and "pd" not in events)
 # A time check with another status does not end the wait.
 for other_status in (0x1f, 0x40, 0xffff):
     status, events = pmu_case({SCRATCH6: [RUNNING], SCRATCH1: [0],
                                PMU_CPUCTL: [0x20, 0x20, 0x20, 0x10]}, (other_status, 0))
-    assert status == 0 and "pd" not in events
+    require(status == 0 and "pd" not in events)
     status, events = pmu_case({SCRATCH6: [RUNNING], SCRATCH1: [0],
                                PMU_CPUCTL: [0x20, 0x20, 0x10]}, (other_status,))
-    assert status == other_status and "pd" not in events
+    require(status == other_status and "pd" not in events)
     status, events = pmu_case({SCRATCH6: [RUNNING], SCRATCH1: [0], PMU_CPUCTL: [0x20]},
                               (other_status, 0x65))
-    assert status == 0x65 and events[-1] == "pd"
+    require(status == 0x65 and events[-1] == "pd")
 # Load goes on whatever the step returned: the state of a GPU the original
 # driver released (CPUCTL 0x20, field 1), halting after the request; never
 # halting; and the traced state through the same real functions.
 REFERENCE = load_case()[1]
 status, events = load_with_pmu_step({SCRATCH6: [RUNNING], SCRATCH1: [0x8045],
                                      PMU_CPUCTL: [0x20, 0x20, 0x10]})
-assert status == 0 and events[-len(REFERENCE) + 2:] == REFERENCE[2:], status
+require(status == 0 and events[-len(REFERENCE) + 2:] == REFERENCE[2:], status)
 status, events = load_with_pmu_step({SCRATCH6: [RUNNING], SCRATCH1: [0], PMU_CPUCTL: [0x20]},
                                     (0, 0x65))
-assert status == 0 and "pd" in events and events[-len(REFERENCE) + 2:] == REFERENCE[2:]
+require(status == 0 and "pd" in events and events[-len(REFERENCE) + 2:] == REFERENCE[2:])
 status, events = load_with_pmu_step({SCRATCH6: [0x22082045], PMU_CPUCTL: [0x10]})
-assert status == 0 and events[2:] == REFERENCE[2:] and events[0] == "r:1598:22082045"
+require(status == 0 and events[2:] == REFERENCE[2:] and events[0] == "r:1598:22082045")
 
+CHECK_MODE = "--check" in sys.argv
 out = ROOT / "target/gpu-stage"
-out.mkdir(parents=True, exist_ok=True)
 oracle = "\n".join(rows) + "\n"
-(out / "original-acr-load.txt").write_text(oracle)
+write_or_check_text(out / "original-acr-load.txt", oracle, check=CHECK_MODE)
 report = {
     "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,
     "environment": "setup part of tools/check_gpu_wpr_blob_binary.py, executed unchanged",
@@ -1158,7 +1175,7 @@ report = {
     "scope": "Original GV100 OBJACR InitLocked and Load with creator- and binder-selected "
              "function tables. Register values, time, memory and address-space services and "
              "the other listed services are fixture-supplied; no hardware executed."}
-(ROOT / "reports/gpu-acr-load-original.json").write_text(json.dumps(report, indent=2) + "\n")
+write_or_check_json(ROOT / "reports/gpu-acr-load-original.json", report, check=CHECK_MODE)
 print(f"{len(rows)} original ACR load cases " + str(counts) + f"; traced case: "
       f"{len(registers)} register accesses equal transcript lines 140591-140620 and "
       f"141024-147277; oracle sha256 {report['oracle_sha256']}")

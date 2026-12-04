@@ -71,7 +71,13 @@ impl HdcpController {
     /// Authenticates `head` (`0..4`) with `version` and sink `bksv` (must have 20 set bits for HDCP 1.x).
     pub fn authenticate_head(&mut self, head: u8, version: HdcpVersion, bksv: [u8; 5]) -> NvStatus {
         let idx = head as usize;
-        if idx >= self.heads.len() || !self.keys_decrypted {
+        if idx >= self.heads.len() {
+            return NvStatus(0x40);
+        }
+        if version == HdcpVersion::None {
+            return NvStatus(0x1f); // NV_ERR_INVALID_ARGUMENT
+        }
+        if !self.keys_decrypted {
             return NvStatus(0x40);
         }
         if version == HdcpVersion::Hdcp22 && self.skip_hdcp22_init {
@@ -116,6 +122,14 @@ mod tests {
             hdcp.authenticate_head(0, HdcpVersion::Hdcp22, [0; 5]),
             NvStatus(0x40)
         );
+        assert_eq!(
+            hdcp.authenticate_head(0, HdcpVersion::None, [0; 5]),
+            NvStatus(0x1f)
+        );
+        assert_eq!(
+            hdcp.authenticate_head(4, HdcpVersion::None, [0; 5]),
+            NvStatus(0x40)
+        );
         assert_eq!(hdcp.load_decrypted_keys(true), NvStatus::OK);
 
         // Valid HDCP 1.x KSV has exactly 20 set bits: [0x0f, 0x0f, 0x0f, 0x0f, 0x0f]
@@ -128,5 +142,10 @@ mod tests {
             hdcp.authenticate_head(1, HdcpVersion::Hdcp1x, [0xff; 5]),
             NvStatus(0x25)
         );
+        assert_eq!(
+            hdcp.authenticate_head(1, HdcpVersion::None, [0; 5]),
+            NvStatus(0x1f)
+        );
+        assert!(!hdcp.heads[1].authenticated);
     }
 }

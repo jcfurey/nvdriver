@@ -21,15 +21,8 @@ INVENTORY = ((0x000000, 2), (0x000a00, 1), (0x000100, 2), (0x000140, 2), (0x0002
              (0x009400, 1), (0x009410, 1), (0x088000, 4), (0x002004, 1), (0x002390, 16),
              (0x022700, 64), (0x100ce0, 1), (0x10a100, 1), (0x10a240, 1), (0x087100, 1),
              (0x087240, 1), (0x409100, 1), (0x409240, 1), (0x41a100, 1), (0x41a240, 1))
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--pci", required=True)
-parser.add_argument("--out", type=Path)
-arguments = parser.parse_args()
-if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", arguments.pci):
-    parser.error("a lowercase domain:bus:device.function is required")
-device = Path("/sys/bus/pci/devices") / arguments.pci
-driver = (device / "driver").resolve().name if (device / "driver").exists() else None
-resource = device / "resource0"
+MIN_BAR0_SIZE = max(first + 4 * count for first, count in INVENTORY)
+MAX_BAR0_MAP = 0x1000000
 LOCKDOWN = Path("/sys/kernel/security/lockdown")
 
 
@@ -41,7 +34,7 @@ def lockdown_level():
         return None
 
 
-def refusal(error):
+def refusal(resource, error):
     """Why a read of BAR0 was refused, and what to use instead."""
     if os.geteuid() != 0 and getattr(error, "errno", None) in (errno.EPERM, errno.EACCES):
         return SystemExit(f"{resource}: permission denied; run this with sudo")
@@ -62,31 +55,70 @@ def refusal(error):
         "\nDo not disable Secure Boot or relax lockdown for this baseline.")
 
 
-try:
-    descriptor = os.open(resource, os.O_RDONLY | os.O_SYNC)
-except FileNotFoundError:
-    raise SystemExit(f"{resource} does not exist: check --pci and that BAR0 is present")
-except OSError as error:
-    raise refusal(error)
-try:
-    bar = mmap.mmap(descriptor, 0x1000000, mmap.MAP_SHARED, mmap.PROT_READ)
-except (OSError, ValueError) as error:
-    os.close(descriptor)
-    raise refusal(error)
-values = {}
-try:
-    for first, count in INVENTORY:
-        for index in range(count):
-            offset = first + 4 * index
-            values[f"{offset:06x}"] = f"{struct.unpack_from('<I', bar, offset)[0]:08x}"
-finally:
-    bar.close()
-    os.close(descriptor)
-report = {"pci": arguments.pci, "driver": driver, "kernel": os.uname().release,
-          "power_state": (device / "power_state").read_text().strip(),
-          "scope": "Read-only BAR0 snapshot through sysfs under the recorded driver.",
-          "inventory": values}
-text = json.dumps(report, indent=1) + "\n"
-if arguments.out:
-    arguments.out.write_text(text)
-print(text, end="")
+def read_driver(device):
+    try:
+        return (device / "driver").resolve(strict=True).name
+    except OSError:
+        return None
+
+
+def read_power_state(device):
+    try:
+        return (device / "power_state").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pci", required=True)
+    parser.add_argument("--out", type=Path)
+    arguments = parser.parse_args(argv)
+    if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", arguments.pci):
+        parser.error("a lowercase domain:bus:device.function is required")
+    device = Path("/sys/bus/pci/devices") / arguments.pci
+    driver = read_driver(device)
+    resource = device / "resource0"
+    try:
+        descriptor = os.open(resource, os.O_RDONLY | os.O_SYNC)
+    except FileNotFoundError:
+        raise SystemExit(f"{resource} does not exist: check --pci and that BAR0 is present")
+    except OSError as error:
+        raise refusal(resource, error)
+    try:
+        bar_size = os.fstat(descriptor).st_size
+        if bar_size < MIN_BAR0_SIZE:
+            raise SystemExit(
+                f"{resource} size {bar_size:#x} is smaller than required {MIN_BAR0_SIZE:#x}"
+            )
+        map_size = min(bar_size, MAX_BAR0_MAP)
+        try:
+            bar = mmap.mmap(descriptor, map_size, mmap.MAP_SHARED, mmap.PROT_READ)
+        except (OSError, ValueError) as error:
+            raise refusal(resource, error)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    values = {}
+    try:
+        for first, count in INVENTORY:
+            for index in range(count):
+                offset = first + 4 * index
+                values[f"{offset:06x}"] = f"{struct.unpack_from('<I', bar, offset)[0]:08x}"
+    finally:
+        bar.close()
+        os.close(descriptor)
+    report = {"pci": arguments.pci, "driver": driver, "kernel": os.uname().release,
+              "power_state": read_power_state(device),
+              "scope": "Read-only BAR0 snapshot through sysfs under the recorded driver.",
+              "inventory": values}
+    text = json.dumps(report, indent=1) + "\n"
+    if arguments.out:
+        arguments.out.parent.mkdir(parents=True, exist_ok=True)
+        arguments.out.write_text(text)
+    print(text, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

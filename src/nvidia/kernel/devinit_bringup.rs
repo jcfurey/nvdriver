@@ -362,6 +362,12 @@ pub(crate) fn cold_post_if_needed(
             return;
         }
     };
+    let code_size = packed.code_buf_size as usize;
+    let data_size = packed.data_buf_size as usize;
+    if code_size == 0 || code_size > DMA_BUF_BYTES || data_size == 0 || data_size > DMA_BUF_BYTES {
+        unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0009) };
+        return;
+    }
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 2) };
 
     let Ok(mut dma) = (unsafe { LinuxDma::from_owned_pci(pci, 32) }) else {
@@ -395,30 +401,52 @@ pub(crate) fn cold_post_if_needed(
         return;
     };
 
-    let _ = unsafe {
-        dma.write_backing(
-            &code_backing,
-            0,
-            &code_stage.as_slice()[..packed.code_buf_size as usize],
-        )
-    };
-    let _ = dma.sync_for_device(&code_backing, &code_map, 0, packed.code_buf_size as u64);
-    let _ = unsafe {
-        dma.write_backing(
-            &data_backing,
-            0,
-            &data_stage.as_slice()[..packed.data_buf_size as usize],
-        )
-    };
-    let _ = dma.sync_for_device(&data_backing, &data_map, 0, packed.data_buf_size as u64);
+    let dma_ready = unsafe {
+        dma.write_backing(&code_backing, 0, &code_stage.as_slice()[..code_size])
+            .is_ok()
+    } && dma
+        .sync_for_device(&code_backing, &code_map, 0, packed.code_buf_size as u64)
+        .is_ok()
+        && unsafe {
+            dma.write_backing(&data_backing, 0, &data_stage.as_slice()[..data_size])
+                .is_ok()
+        }
+        && dma
+            .sync_for_device(&data_backing, &data_map, 0, packed.data_buf_size as u64)
+            .is_ok();
+    if !dma_ready {
+        let _ = dma.unmap(&data_backing, &data_map);
+        let _ = dma.release(&data_backing);
+        let _ = dma.unmap(&code_backing, &code_map);
+        let _ = dma.release(&code_backing);
+        let _ = dma.close();
+        unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000f) };
+        return;
+    }
 
     let desc = vbios_devinit::build_pmu_bl_desc(&packed, code_map.address, data_map.address);
 
     // Stock nv_pci_probe enables PCI bus mastering before any Falcon DMA.
     // On a cold-reset VFIO device, PCI_COMMAND_MASTER is still 0 here.
-    let master_was_on = guard.read(PCI_COMMAND).unwrap_or(0) & 4 != 0;
-    if !master_was_on {
-        let _ = unsafe { nv_rs_pci_bus_master(pci, true) };
+    let pci_cmd = guard.read(PCI_COMMAND).unwrap_or(u32::MAX);
+    if pci_cmd == u32::MAX {
+        let _ = dma.unmap(&data_backing, &data_map);
+        let _ = dma.release(&data_backing);
+        let _ = dma.unmap(&code_backing, &code_map);
+        let _ = dma.release(&code_backing);
+        let _ = dma.close();
+        unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0010) };
+        return;
+    }
+    let master_was_on = pci_cmd & 4 != 0;
+    if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
+        let _ = dma.unmap(&data_backing, &data_map);
+        let _ = dma.release(&data_backing);
+        let _ = dma.unmap(&code_backing, &code_map);
+        let _ = dma.release(&code_backing);
+        let _ = dma.close();
+        unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0011) };
+        return;
     }
     // _nv031068rm (GPU+0x780, called in _nv000283rm right before _nv000286rm).
     let _ = guard.write(0x1100, 0xe);
@@ -429,14 +457,18 @@ pub(crate) fn cold_post_if_needed(
     // bit 9 (0x200) is set and PMU halts (CPUCTL 0x10a100 bit 4).
     let s5 = (guard.read(0x1594).unwrap_or(0) >> 12) & 0xf;
     let s6 = (guard.read(0x1598).unwrap_or(0) >> 12) & 0xf;
-    if (s5 == 5 || s5 == 8) && s6 == 1 && (guard.read(0x10_a100).unwrap_or(0) & 0x10) == 0 {
-        let s1 = guard.read(0x1584).unwrap_or(0);
-        let _ = guard.write(0x1584, s1 | 0x200);
-        for _ in 0..50_000u32 {
-            if guard.read(0x10_a100).unwrap_or(0) & 0x10 != 0 {
-                break;
+    let pmu_cpuctl = guard.read(0x10_a100).unwrap_or(u32::MAX);
+    if (s5 == 5 || s5 == 8) && s6 == 1 && pmu_cpuctl != u32::MAX && (pmu_cpuctl & 0x10) == 0 {
+        let s1 = guard.read(0x1584).unwrap_or(u32::MAX);
+        if s1 != u32::MAX {
+            let _ = guard.write(0x1584, s1 | 0x200);
+            for _ in 0..50_000u32 {
+                let ctl = guard.read(0x10_a100).unwrap_or(u32::MAX);
+                if ctl == u32::MAX || (ctl & 0x10) != 0 {
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(1) };
             }
-            unsafe { nv_rs_os_busy_us(1) };
         }
     }
 

@@ -1,0 +1,430 @@
+diff --git a/kernel-open/nvidia/gpu_bridge.h b/kernel-open/nvidia/gpu_bridge.h
+index 0ae61999..ca080677 100644
+--- a/kernel-open/nvidia/gpu_bridge.h
++++ b/kernel-open/nvidia/gpu_bridge.h
+@@ -13,6 +13,7 @@ struct nv_rs_gpu_key { u32 index,reserved; u64 generation; };
+ int nv_rs_gpu_registry_publish(void *storage,struct nv_rs_pci *,struct nv_rs_gpu_key *);
+ int nv_rs_gpu_registry_retire(void *storage,const struct nv_rs_gpu_key *);
+ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *, bool runtime_worker);
++int nv_rs_gpu_direct_teardown_error(const void *storage);
+ bool nv_rs_hardware_inventory(void);
+ u32 nv_rs_bringup_level(void);
+ bool nv_rs_bringup_bar1(void);
+diff --git a/kernel-open/nvidia/gpu_owner.c b/kernel-open/nvidia/gpu_owner.c
+index bbca94b8..c6ad39b0 100644
+--- a/kernel-open/nvidia/gpu_owner.c
++++ b/kernel-open/nvidia/gpu_owner.c
+@@ -527,6 +527,9 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
+     int err, slot = -1, i;
+     if (!owner || !runtime_engines)
+         return 0;
++    err = nv_rs_gpu_direct_teardown_error(owner->gpu);
++    if (err)
++        return err;
+     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
+      * concurrent runtime suspend finishes first and no new runtime suspend can
+      * start while startup waits on runtime_ready (breaks the AB-BA deadlock
+@@ -541,8 +544,10 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
+         return err;
+     }
+     mutex_lock(&owner->runtime_lock);
+-    if (READ_ONCE(owner->runtime_started)) {
+-        err = owner->runtime_error;
++    err = nv_rs_gpu_direct_teardown_error(owner->gpu);
++    if (err || READ_ONCE(owner->runtime_started)) {
++        if (!err)
++            err = owner->runtime_error;
+         mutex_unlock(&owner->runtime_lock);
+         nv_rs_pci_power_put(pci);
+         nv_rs_pci_put(pci);
+@@ -825,7 +830,10 @@ static int open_gpu(struct inode *inode, struct file *file)
+ {
+     struct miscdevice *device = file->private_data;
+     struct nv_rs_gpu_owner *owner = container_of(device, struct nv_rs_gpu_owner, open_device);
++    int err = nv_rs_gpu_direct_teardown_error(owner->gpu);
+
++    if (err)
++        return err;
+     /* If the background runtime worker already owns a live, ready session,
+      * reuse it instead of re-entering first-open under misc_mtx (#57).
+      * While bring-up, teardown, or AER recovery is in flight, return -EBUSY
+diff --git a/src/nvidia/Makefile b/src/nvidia/Makefile
+index a8343048..92d317a3 100644
+--- a/src/nvidia/Makefile
++++ b/src/nvidia/Makefile
+@@ -19,7 +19,7 @@ $(OUT)/libnv_rs_kernel.a: kernel/lib.rs $(KERNEL_SRC) $(OUT)/libnv_rs_core.rlib
+ $(OUT)/libnv_rs_kernel.kernel.a: $(OUT)/libnv_rs_kernel.a $(ROOT)/tools/prepare_kernel_archive.py Makefile
+ 	python3 $(ROOT)/tools/prepare_kernel_archive.py $< $@ --ar "$(AR)" --nm "$(NM)"
+ $(OUT)/nv-rust.o_binary: $(OUT)/libnv_rs_kernel.kernel.a
+-	$(LD) -r --gc-sections --whole-archive $< --no-whole-archive $(foreach name,protocol_version rmapi_state_size rmapi_state_align rmapi_init rmapi_gpu_add rmapi_gpu_remove rmapi_gpu_minor rmapi_gpu_open rmapi_attach_register_count rmapi_attach_register rmapi_gpu_needs_registers rmapi_gpu_attach_registers rmapi_set_host_bridge rmapi_set_force_p2p rmapi_set_gsp_abi rmapi_set_driver_version rmapi_gpu_release rmapi_register_fd rmapi_prepare rmapi_nested_plan rmapi_execute rmapi_copy_fault rmapi_close rmapi_rc_recover_fault alloc_reg_can_admit alloc_reg_insert alloc_reg_find alloc_reg_retain alloc_reg_mark_freed_and_put alloc_reg_put_ptr alloc_reg_for_each alloc_reg_total_pages alloc_reg_pop_any alloc_reg_release_storage dma_reg_find dma_reg_insert dma_reg_pop_for_alloc dma_reg_pop_for_dev file_map_insert_alloc file_map_insert_io file_map_get file_map_remove gpu_slot_activate gpu_slot_deactivate gpu_slot_is_live_gen gpu_slot_set_numa gpu_slot_validate_bar0 gpu_slot_validate_bar1 uvm_file_size uvm_file_align uvm_file_init uvm_route_size uvm_route_status_offset uvm_file_ioctl uvm_file_mmap uvm_file_vma_closed uvm_file_release uvm_service_replayable_faults uvm_node_cleanup uvm_iface_register_uvm_callbacks uvm_iface_deregister_uvm_ops uvm_iface_register_gpu uvm_iface_unregister_gpu uvm_iface_session_create uvm_iface_session_destroy uvm_iface_device_create uvm_iface_device_destroy uvm_iface_get_gpu_info uvm_iface_get_fb_info uvm_iface_get_ecc_info uvm_iface_get_nvlink_info uvm_iface_query_caps uvm_iface_query_copy_engines_caps uvm_iface_memory_alloc_fb uvm_iface_memory_alloc_sys uvm_iface_memory_free uvm_iface_service_device_interrupts_rm uvm_iface_own_page_fault_intr uvm_iface_address_space_create uvm_iface_address_space_destroy uvm_iface_set_page_directory uvm_iface_unset_page_directory uvm_iface_p2p_object_create uvm_iface_p2p_object_destroy uvm_iface_tsg_allocate uvm_iface_tsg_destroy uvm_iface_channel_allocate uvm_iface_channel_destroy uvm_iface_paging_channel_allocate uvm_iface_paging_channel_destroy uvm_iface_toggle_prefetch_faults uvm_iface_report_fatal_error uvm_iface_init_access_cntr_info uvm_iface_destroy_access_cntr_info uvm_iface_enable_access_cntr uvm_iface_disable_access_cntr uvm_iface_flush_replayable_fault_buffer uvm_iface_has_pending_non_replayable_faults uvm_iface_dup_address_space uvm_iface_dup_allocation uvm_iface_dup_memory uvm_iface_free_duped_handle uvm_iface_memory_cpu_map uvm_iface_memory_cpu_unmap uvm_iface_retain_channel uvm_iface_bind_channel_resources uvm_iface_stop_channel uvm_iface_release_channel uvm_iface_paging_channels_map uvm_iface_paging_channels_unmap uvm_iface_paging_channel_push_stream uvm_iface_report_non_replayable_fault uvm_iface_get_non_replayable_faults uvm_iface_get_pma_object uvm_iface_pma_register_eviction_callbacks uvm_iface_pma_unregister_eviction_callbacks uvm_iface_init_fault_info uvm_iface_destroy_fault_info uvm_iface_get_external_alloc_ptes uvm_iface_get_external_alloc_phys_addrs uvm_iface_get_channel_resource_ptes uvm_iface_pma_alloc_pages uvm_iface_pma_pin_pages uvm_iface_pma_free_pages uvm_iface_csl_init_context uvm_iface_deinit_csl_context uvm_iface_csl_rotate_key uvm_iface_csl_rotate_iv uvm_iface_csl_increment_iv uvm_iface_csl_query_message_pool uvm_iface_csl_log_encryption uvm_iface_csl_encrypt uvm_iface_csl_decrypt uvm_iface_get_p2p_caps uvm_iface_csl_sign uvm_iface_access_bits_buf_alloc uvm_iface_access_bits_buf_free uvm_iface_access_bits_buf_dump uvm_iface_register_uvm_events uvm_iface_deregister_uvm_events modeset_get_rm_ops modeset_alloc_stack modeset_free_stack modeset_enumerate_gpus modeset_open_gpu modeset_close_gpu modeset_op modeset_set_callbacks modeset_register_gpu modeset_unregister_gpu modeset_notify_suspend modeset_notify_resume gpu_capabilities device_size file_size state_align device_init file_open file_close ioctl nested_plan nested_copy_error rm_preflight rm_ioctl event_selftest pci_admitted gpu_state_size gpu_state_align gpu_prepare gpu_prepare_owned gpu_software_prepare gpu_first_open gpu_pm_suspend_begin gpu_pm_suspend_rollback gpu_pm_resume_begin gpu_pm_resume_finish gpu_pm_runtime_suspend gpu_pm_runtime_resume gpu_pm_is_suspended gpu_pm_verify_alive software_manager_init software_manager_shutdown gpu_set_probe_identity gpu_registry_publish gpu_registry_retire gpu_close gpu_set_cleanup gpu_mark_removed gpu_release_driver gpu_retry_cleanup sysmem_state_size sysmem_state_align sysmem_pin_size sysmem_pin_align sysmem_prepare sysmem_allocate sysmem_info sysmem_pin sysmem_unpin sysmem_sync sysmem_close gpu_events gpu_events_retry ga10x_hwmon_poll,-u nv_rs_$(name)) -o $@
++	$(LD) -r --gc-sections --whole-archive $< --no-whole-archive $(foreach name,protocol_version rmapi_state_size rmapi_state_align rmapi_init rmapi_gpu_add rmapi_gpu_remove rmapi_gpu_minor rmapi_gpu_open rmapi_attach_register_count rmapi_attach_register rmapi_gpu_needs_registers rmapi_gpu_attach_registers rmapi_set_host_bridge rmapi_set_force_p2p rmapi_set_gsp_abi rmapi_set_driver_version rmapi_gpu_release rmapi_register_fd rmapi_prepare rmapi_nested_plan rmapi_execute rmapi_copy_fault rmapi_close rmapi_rc_recover_fault alloc_reg_can_admit alloc_reg_insert alloc_reg_find alloc_reg_retain alloc_reg_mark_freed_and_put alloc_reg_put_ptr alloc_reg_for_each alloc_reg_total_pages alloc_reg_pop_any alloc_reg_release_storage dma_reg_find dma_reg_insert dma_reg_pop_for_alloc dma_reg_pop_for_dev file_map_insert_alloc file_map_insert_io file_map_get file_map_remove gpu_slot_activate gpu_slot_deactivate gpu_slot_is_live_gen gpu_slot_set_numa gpu_slot_validate_bar0 gpu_slot_validate_bar1 uvm_file_size uvm_file_align uvm_file_init uvm_route_size uvm_route_status_offset uvm_file_ioctl uvm_file_mmap uvm_file_vma_closed uvm_file_release uvm_service_replayable_faults uvm_node_cleanup uvm_iface_register_uvm_callbacks uvm_iface_deregister_uvm_ops uvm_iface_register_gpu uvm_iface_unregister_gpu uvm_iface_session_create uvm_iface_session_destroy uvm_iface_device_create uvm_iface_device_destroy uvm_iface_get_gpu_info uvm_iface_get_fb_info uvm_iface_get_ecc_info uvm_iface_get_nvlink_info uvm_iface_query_caps uvm_iface_query_copy_engines_caps uvm_iface_memory_alloc_fb uvm_iface_memory_alloc_sys uvm_iface_memory_free uvm_iface_service_device_interrupts_rm uvm_iface_own_page_fault_intr uvm_iface_address_space_create uvm_iface_address_space_destroy uvm_iface_set_page_directory uvm_iface_unset_page_directory uvm_iface_p2p_object_create uvm_iface_p2p_object_destroy uvm_iface_tsg_allocate uvm_iface_tsg_destroy uvm_iface_channel_allocate uvm_iface_channel_destroy uvm_iface_paging_channel_allocate uvm_iface_paging_channel_destroy uvm_iface_toggle_prefetch_faults uvm_iface_report_fatal_error uvm_iface_init_access_cntr_info uvm_iface_destroy_access_cntr_info uvm_iface_enable_access_cntr uvm_iface_disable_access_cntr uvm_iface_flush_replayable_fault_buffer uvm_iface_has_pending_non_replayable_faults uvm_iface_dup_address_space uvm_iface_dup_allocation uvm_iface_dup_memory uvm_iface_free_duped_handle uvm_iface_memory_cpu_map uvm_iface_memory_cpu_unmap uvm_iface_retain_channel uvm_iface_bind_channel_resources uvm_iface_stop_channel uvm_iface_release_channel uvm_iface_paging_channels_map uvm_iface_paging_channels_unmap uvm_iface_paging_channel_push_stream uvm_iface_report_non_replayable_fault uvm_iface_get_non_replayable_faults uvm_iface_get_pma_object uvm_iface_pma_register_eviction_callbacks uvm_iface_pma_unregister_eviction_callbacks uvm_iface_init_fault_info uvm_iface_destroy_fault_info uvm_iface_get_external_alloc_ptes uvm_iface_get_external_alloc_phys_addrs uvm_iface_get_channel_resource_ptes uvm_iface_pma_alloc_pages uvm_iface_pma_pin_pages uvm_iface_pma_free_pages uvm_iface_csl_init_context uvm_iface_deinit_csl_context uvm_iface_csl_rotate_key uvm_iface_csl_rotate_iv uvm_iface_csl_increment_iv uvm_iface_csl_query_message_pool uvm_iface_csl_log_encryption uvm_iface_csl_encrypt uvm_iface_csl_decrypt uvm_iface_get_p2p_caps uvm_iface_csl_sign uvm_iface_access_bits_buf_alloc uvm_iface_access_bits_buf_free uvm_iface_access_bits_buf_dump uvm_iface_register_uvm_events uvm_iface_deregister_uvm_events modeset_get_rm_ops modeset_alloc_stack modeset_free_stack modeset_enumerate_gpus modeset_open_gpu modeset_close_gpu modeset_op modeset_set_callbacks modeset_register_gpu modeset_unregister_gpu modeset_notify_suspend modeset_notify_resume gpu_capabilities device_size file_size state_align device_init file_open file_close ioctl nested_plan nested_copy_error rm_preflight rm_ioctl event_selftest pci_admitted gpu_state_size gpu_state_align gpu_prepare gpu_prepare_owned gpu_software_prepare gpu_first_open gpu_direct_teardown_error gpu_pm_suspend_begin gpu_pm_suspend_rollback gpu_pm_resume_begin gpu_pm_resume_finish gpu_pm_runtime_suspend gpu_pm_runtime_resume gpu_pm_is_suspended gpu_pm_verify_alive software_manager_init software_manager_shutdown gpu_set_probe_identity gpu_registry_publish gpu_registry_retire gpu_close gpu_set_cleanup gpu_mark_removed gpu_release_driver gpu_retry_cleanup sysmem_state_size sysmem_state_align sysmem_pin_size sysmem_pin_align sysmem_prepare sysmem_allocate sysmem_info sysmem_pin sysmem_unpin sysmem_sync sysmem_close gpu_events gpu_events_retry ga10x_hwmon_poll,-u nv_rs_$(name)) -o $@
+ 	$(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $@
+ clean:
+ 	$(RM) $(OUT)/libnv_rs_kernel.kernel.a $(OUT)/libnv_rs_kernel.a $(OUT)/nv-rust.o_binary $(OUT)/libnv_rs_abi.rlib $(OUT)/libnv_rs_core.rlib
+diff --git a/src/nvidia/kernel/adapter_start.rs b/src/nvidia/kernel/adapter_start.rs
+index d015a5b8..9a60753d 100644
+--- a/src/nvidia/kernel/adapter_start.rs
++++ b/src/nvidia/kernel/adapter_start.rs
+@@ -2081,6 +2081,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(
+         }
+         let result: Result<(), i32> = (|| {
+             let lease = gpu_registry::acquire(key.read())?;
++            lease.check_direct_teardown()?;
+             lease.with_open_power(|| {
+                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
+                 // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
+diff --git a/src/nvidia/kernel/gp107_firmware.rs b/src/nvidia/kernel/gp107_firmware.rs
+index c1fac1fd..3c84d92e 100644
+--- a/src/nvidia/kernel/gp107_firmware.rs
++++ b/src/nvidia/kernel/gp107_firmware.rs
+@@ -1377,14 +1377,8 @@ impl ScratchChannel {
+
+     #[inline(never)]
+     fn stop(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+-        let unpublished = self.unpublished_direct();
+-        let pfifo = if unpublished {
+-            Ok(())
+-        } else {
+-            let stopped = self.preempt_and_detach(guard);
+-            let runlist = masked_write(guard, 0x2630, 1 << self.runlist, self.previous_runlist_block);
+-            stopped.and(runlist)
+-        };
++        let stopped = self.preempt_and_detach(guard);
++        let runlist = masked_write(guard, 0x2630, 1 << self.runlist, self.previous_runlist_block);
+         let userd = guard.write(FIFO_USERD_BAR, self.previous_userd_bar);
+         let bar = guard.write(BAR1_BLOCK, self.previous_bar1)
+             .and_then(|()| wait_register(guard, BAR_BIND_STATUS, |value| value & 3 == 0))
+@@ -1397,11 +1391,7 @@ impl ScratchChannel {
+                 unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_006a, 1) };
+                 Ok(())
+             });
+-        let result = pfifo.and(userd).and(bar);
+-        if unpublished && result.is_ok() {
+-            unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0316, self.chid) };
+-        }
+-        result
++        stopped.and(runlist).and(userd).and(bar)
+     }
+
+     fn preempt_and_detach(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+@@ -1748,6 +1738,7 @@ impl PreparedFirmware {
+         operation: impl FnOnce(&mut ActiveAcrCycle<'_>, Option<RuntimeClockControl<'_, '_>>) -> Result<(), i32>,
+     ) -> Result<(), i32> {
+         let mut guard = unsafe { lease.lock_register_io()? };
++        lease.check_direct_teardown()?;
+         let region = self.shadow.size as u64;
+         let protected = shadow.checked_add(region).ok_or(-22)?;
+         let code = protected.checked_add(region).ok_or(-22)?;
+@@ -1809,8 +1800,7 @@ impl PreparedFirmware {
+         };
+         let started = self.load_acr(&mut aperture, &mut cycle);
+         if let Err(error) = started {
+-            let restore = cycle.restore(&mut aperture);
+-            return aperture.close().and(restore).and(Err(error));
++            return cycle.restore_and_close(aperture).and(Err(error));
+         }
+         if let Some(board) = board {
+             let framebuffer = Framebuffer::place(firmware_end, pmu_end).map_err(|_| -22)?;
+@@ -1823,8 +1813,7 @@ impl PreparedFirmware {
+         }
+         let started = start_graphics(&mut aperture, graphics, scratch, &mut cycle.state, None);
+         if let Err(error) = started {
+-            let restore = cycle.restore(&mut aperture);
+-            return aperture.close().and(restore).and(Err(error));
++            return cycle.restore_and_close(aperture).and(Err(error));
+         }
+         if let Err(error) = aperture.close() {
+             return cycle.stop(&mut guard).and(Err(error));
+@@ -1881,8 +1870,7 @@ impl ActiveAcrCycle<'_> {
+         match started {
+             Ok(()) => {}
+             Err(pmu::ProbeError::Init(error)) => {
+-                let restored = self.restore(&mut aperture);
+-                aperture.close().and(restored)?;
++                self.restore_and_close(aperture)?;
+                 unsafe { nv_rs_bringup_note(pci, 0x4c47_00ca, 1) };
+                 return Err(error);
+             }
+@@ -1911,19 +1899,102 @@ impl ActiveAcrCycle<'_> {
+             unsafe { nv_rs_bringup_note(pci, 0x4c47_00c8, error as u32) };
+             return aperture.close().and(Err(error));
+         }
+-        let restored = self.restore(&mut aperture);
+-        aperture.close().and(restored)?;
++        self.restore_and_close(aperture)?;
+         unsafe { nv_rs_bringup_note(pci, 0x4c47_00ca, 1) };
+         clock_restored.and(result)
+     }
+
+     #[inline(never)]
+     fn stop(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+-        let mut aperture = Aperture::open(guard)?;
++        self.restore_and_close(Aperture::open(guard)?)
++    }
++
++    #[inline(never)]
++    fn restore_and_close(&mut self, mut aperture: Aperture<'_>) -> Result<(), i32> {
++        if self.state.channel.as_ref().is_some_and(ScratchChannel::unpublished_direct) {
++            // This branch verifies the PRAMIN selector before enabling GR.
++            return self.restore_unpublished(&mut aperture);
++        }
+         let restored = self.restore(&mut aperture);
+         aperture.close().and(restored)
+     }
+
++    /// The P104 direct context never had a PFIFO channel. Reset GR first,
++    /// but leave idle FIFO running while restoring its USERD aperture.
++    #[inline(never)]
++    fn restore_unpublished(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
++        let pci = aperture.guard.pci_token();
++        let channel = self.state.channel.as_ref().ok_or(-5)?;
++        let gr_mask = self.state.graphics_state.map(|(mask, _)| mask & !PMC_ENABLE_FIFO)
++            .filter(|&mask| mask != 0).ok_or(-5);
++        let result = (|| {
++            let gr_mask = direct_teardown_step(pci, 1, gr_mask)?;
++            direct_teardown_step(pci, 1, stop_direct_gr(aperture.guard, gr_mask))?;
++            direct_teardown_step(pci, 2, require_direct_fifo_idle(aperture.guard, channel))?;
++            direct_teardown_step(pci, 3, restore_direct_register(
++                aperture.guard, FIFO_USERD_BAR, channel.previous_userd_bar,
++            ))?;
++            direct_teardown_step(pci, 4, (|| {
++                aperture.guard.write(BAR1_BLOCK, channel.previous_bar1)?;
++                wait_register(aperture.guard, BAR_BIND_STATUS, |value| {
++                    crate::gp107_gr::valid_trace_word(value) && value & 3 == 0
++                })?;
++                check_direct_register(aperture.guard, BAR1_BLOCK, channel.previous_bar1)
++            })())?;
++            unsafe { nv_rs_bringup_note(pci, 0x4c47_006a, 1) };
++            direct_teardown_step(pci, 5, channel.restore_mmu(aperture.guard))?;
++            if self.state.touched_sec2 {
++                if self.sec2_mask & gr_mask != 0 {
++                    return direct_teardown_step(pci, 6, Err(-5));
++                }
++                direct_teardown_step(pci, 6, reset_falcon(aperture.guard, SEC2))?;
++                direct_teardown_step(pci, 6, masked_write(aperture.guard, PMC_ENABLE, self.sec2_mask, self.sec2_pmc))?;
++            }
++            if self.state.started {
++                direct_teardown_step(pci, 7, unload_protection(
++                    aperture, self.code, self.instance, self.unload, self.unload_image.bytes(),
++                ))?;
++            }
++            direct_teardown_step(pci, 8, wpr_bounds(aperture.guard).and_then(|bounds| {
++                if bounds == self.before { Ok(()) } else { Err(-5) }
++            }))?;
++            direct_teardown_step(pci, 9, read_direct_gr_off(aperture.guard, gr_mask))?;
++            direct_teardown_step(pci, 9, write_image(aperture, self.shadow, self.original.bytes()))?;
++            direct_teardown_step(pci, 10, check_image(aperture, self.shadow, self.original.bytes()))?;
++            unsafe { nv_rs_bringup_note(pci, 0x4c47_006b, 1) };
++            let flush = self.flush.take().map_or(Ok(()), |page| page.restore(aperture.guard));
++            direct_teardown_step(pci, 11, flush)
++        })();
++
++        // Restore the CPU selector even on failure. GR stays in reset unless
++        // every restore and readback, including the selector, has passed.
++        let window = direct_teardown_step(pci, 12, restore_direct_register(
++            aperture.guard, PRAMIN_WINDOW, aperture.original,
++        ));
++        let result = result.and(window).and_then(|()| {
++            // Match normal cleanup: the full saved PMC word belongs to this
++            // cycle only after enable_controller_engines took ownership.
++            let restored = if self.state.enabled_controller_engines {
++                restore_direct_register(aperture.guard, PMC_ENABLE, self.sec2_pmc)
++            } else {
++                Err(-5)
++            };
++            direct_teardown_step(pci, 13, restored)
++        });
++        if let Err(error) = result {
++            aperture.guard.latch_direct_teardown(error);
++            if let Ok(mask) = gr_mask {
++                let held = direct_teardown_step(pci, 14, stop_direct_gr(aperture.guard, mask));
++                if held.is_ok() {
++                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0325, 1) };
++                }
++            }
++            return Err(error);
++        }
++        unsafe { nv_rs_bringup_note(pci, 0x4c47_0316, channel.chid) };
++        Ok(())
++    }
++
+     #[inline(never)]
+     fn restore(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+         let restored = restore_acr_transaction(
+@@ -1936,6 +2007,60 @@ impl ActiveAcrCycle<'_> {
+     }
+ }
+
++fn direct_teardown_step<T>(pci: *mut c_void, phase: u32, result: Result<T, i32>) -> Result<T, i32> {
++    if let Err(error) = result {
++        unsafe {
++            nv_rs_bringup_note(pci, 0x4c47_0320, phase);
++            nv_rs_bringup_note(pci, 0x4c47_0321, error as u32);
++        }
++    }
++    result
++}
++
++fn check_direct_register(guard: &mut LockedGpuRegisters, register: u32, expected: u32) -> Result<(), i32> {
++    let actual = guard.read(register)?;
++    if !crate::gp107_gr::valid_trace_word(actual) || actual != expected {
++        let pci = guard.pci_token();
++        unsafe {
++            nv_rs_bringup_note(pci, 0x4c47_0322, register);
++            nv_rs_bringup_note(pci, 0x4c47_0323, expected);
++            nv_rs_bringup_note(pci, 0x4c47_0324, actual);
++        }
++        return Err(-5);
++    }
++    Ok(())
++}
++
++fn restore_direct_register(guard: &mut LockedGpuRegisters, register: u32, expected: u32) -> Result<(), i32> {
++    guard.write(register, expected)?;
++    check_direct_register(guard, register, expected)
++}
++
++fn stop_direct_gr(guard: &mut LockedGpuRegisters, mask: u32) -> Result<(), i32> {
++    let enabled = guard.read(PMC_ENABLE)?;
++    if !crate::gp107_gr::valid_trace_word(enabled) {
++        return Err(-5);
++    }
++    guard.write(PMC_ENABLE, enabled & !mask)?;
++    read_direct_gr_off(guard, mask)
++}
++
++fn read_direct_gr_off(guard: &mut LockedGpuRegisters, mask: u32) -> Result<(), i32> {
++    let observed = guard.read(PMC_ENABLE)?;
++    if !crate::gp107_gr::valid_trace_word(observed) || observed & mask != 0 {
++        return Err(-5);
++    }
++    Ok(())
++}
++
++fn require_direct_fifo_idle(guard: &mut LockedGpuRegisters, channel: &ScratchChannel) -> Result<(), i32> {
++    let enabled = guard.read(PMC_ENABLE)?;
++    if !crate::gp107_gr::valid_trace_word(enabled) || enabled & PMC_ENABLE_FIFO == 0 {
++        return Err(-5);
++    }
++    channel.check_direct_fifo_idle(guard)
++}
++
+ #[derive(Default)]
+ struct AcrState {
+     started: bool,
+@@ -2129,6 +2254,7 @@ fn start_graphics(
+     state: &mut AcrState, pmu: Option<&mut pmu::Session>,
+ ) -> Result<(), i32> {
+     let pci = aperture.guard.pci_token();
++    aperture.guard.check_direct_teardown()?;
+     let channel = scratch.map(|instance| ScratchChannel::locate(aperture.guard, instance))
+         .transpose()?;
+     let graphics_mask = engine_pmc_mask(aperture.guard, 0)?;
+@@ -2216,28 +2342,14 @@ fn restore_acr_transaction(
+     } else {
+         Ok(())
+     };
+-    let unpublished = state.channel.as_ref().filter(|channel| channel.unpublished_direct());
+-    let stop_published = state.channel.as_ref().filter(|channel| !channel.unpublished_direct())
+-        .map_or(Ok(()), |channel| channel.stop(aperture.guard));
++    let stop_channel = state.channel.as_ref().map_or(Ok(()), |channel| channel.stop(aperture.guard));
+     let stop_graphics = if let Some((mask, _)) = state.graphics_state {
+         let stop = masked_write(aperture.guard, PMC_ENABLE, mask, 0);
+-        let flush = aperture.guard.read(PMC_ENABLE).and_then(|enabled| {
+-            if unpublished.is_some() && (!crate::gp107_gr::valid_trace_word(enabled) || enabled & mask != 0) {
+-                return Err(-5);
+-            }
+-            Ok(())
+-        });
++        let flush = aperture.guard.read(PMC_ENABLE).map(|_| ());
+         stop.and(flush)
+     } else {
+         Ok(())
+     };
+-    // A direct FECS context may still be current without a PFIFO channel.
+-    // Confirm GR is in reset before returning its apertures to the prior owner.
+-    let stop_channel = if let Some(channel) = unpublished {
+-        stop_graphics.and_then(|()| channel.stop(aperture.guard))
+-    } else {
+-        stop_published
+-    };
+     let restore_mmu = stop_graphics.and_then(|()| {
+         if let Some(prepared) = state.channel.as_ref() {
+             prepared.restore_mmu(aperture.guard)?;
+diff --git a/src/nvidia/kernel/gpu.rs b/src/nvidia/kernel/gpu.rs
+index 68637839..0817b858 100644
+--- a/src/nvidia/kernel/gpu.rs
++++ b/src/nvidia/kernel/gpu.rs
+@@ -5,7 +5,7 @@ use core::{
+     ffi::c_void,
+     mem,
+     ptr::{self, NonNull},
+-    sync::atomic::{AtomicU32, Ordering},
++    sync::atomic::{AtomicI16, AtomicU32, Ordering},
+ };
+ use nv_rs_core::hardware::{self, BootRegisters};
+ unsafe extern "C" {
+@@ -58,6 +58,7 @@ impl PciIdentity {
+ pub struct KernelGpu {
+     // One base reference belongs to the PCI driver until removal's last action.
+     lifetime: AtomicU32,
++    direct_teardown_error: AtomicI16,
+     pm: PmState,
+     cleanup: Option<Cleanup>,
+     pci: NonNull<c_void>,
+@@ -476,6 +477,11 @@ impl GpuLease {
+     pub(crate) fn matches_storage(&self, storage: *mut KernelGpu) -> bool {
+         self.raw.as_ptr() == storage
+     }
++    pub(crate) fn check_direct_teardown(&self) -> Result<(), i32> {
++        let error = unsafe { (*self.raw.as_ptr()).direct_teardown_error.load(Ordering::Acquire) as i32 };
++        if error == 0 { Ok(()) } else { Err(error) }
++    }
++
+     /// Acquire adapter power before entering the RM thread and API phases.
+     /// # Safety
+     /// The caller holds the device-open gate. Removal joins that gate before
+@@ -606,6 +612,17 @@ impl LockedGpuRegisters {
+     pub(crate) fn pci_token(&self) -> *mut c_void {
+         self.registers.gpu.pci_token()
+     }
++    pub(crate) fn check_direct_teardown(&self) -> Result<(), i32> {
++        self.registers.gpu.check_direct_teardown()
++    }
++    pub(crate) fn latch_direct_teardown(&self, error: i32) {
++        // Keep this PCI owner failed closed until externally recovered.
++        let gpu = self.registers.gpu.raw.as_ptr();
++        let error = i16::try_from(error).unwrap_or(-5);
++        let _ = unsafe {
++            (*gpu).direct_teardown_error.compare_exchange(0, error, Ordering::AcqRel, Ordering::Acquire)
++        };
++    }
+     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
+         Ok((
+             self.registers.gpu.pci_identity()?,
+@@ -761,6 +778,7 @@ impl KernelGpu {
+             let dma = LinuxDma::from_owned_pci(pci, 32).map_err(|e| e.0)?;
+             Ok(Self {
+                 lifetime: AtomicU32::new(1),
++                direct_teardown_error: AtomicI16::new(0),
+                 pm: PmState::new(),
+                 cleanup: None,
+                 pci: NonNull::new_unchecked(pci),
+@@ -1211,6 +1229,17 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
+     }
+ }
+
++/// Returns the retained direct-teardown error before a cached open can succeed.
++/// # Safety
++/// The caller owns a live PCI GPU storage reference.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nv_rs_gpu_direct_teardown_error(storage: *const KernelGpu) -> i32 {
++    if !valid(storage) {
++        return -22;
++    }
++    unsafe { (*storage).direct_teardown_error.load(Ordering::Acquire) as i32 }
++}
++
+ /// Query whether the GPU is currently in system S3/S4 suspend.
+ /// # Safety
+ /// `storage` is a live `KernelGpu` or null.

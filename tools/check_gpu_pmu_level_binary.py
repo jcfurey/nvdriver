@@ -45,6 +45,10 @@ import json
 from pathlib import Path
 import sys
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_pmu_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
 SELF = HERE = Path(__file__).resolve()
 
 
@@ -52,15 +56,19 @@ def memory_mode():
     """M rows: the MemorySystem function of the PMU unload, on the LTC register objects
     the original _nv044445rm builds in the Graphics harness environment."""
     sys.path.insert(0, str(HERE.parent))
+    saved_argv = list(sys.argv)
     sys.argv = sys.argv[:1]
-    import check_gpu_graphics_zbc_binary as z
+    try:
+        import check_gpu_graphics_zbc_binary as z
+    finally:
+        sys.argv = saved_argv
     h = z.h
     prepared = h.default_load()
     z.prepare(prepared)
     h.state["case"] = prepared
     memory = z.M
     slots = {offset: h.function_at(h.q(memory + offset)) for offset in (0xb10, 0xb28)}
-    assert slots == {0xb10: "_nv044754rm", 0xb28: "_nv044978rm"}, slots
+    require(slots == {0xb10: "_nv044754rm", 0xb28: "_nv044978rm"}, slots)
     objects, count = h.q(memory + 0x8d00), h.d(memory + 0x8d08)
     bases = [h.d(objects + 0x88 * index + 0x7c) for index in range(count)]
     lines = ["MB|%x|%s" % (count, ",".join(f"{base:x}" for base in bases))]
@@ -68,7 +76,7 @@ def memory_mode():
     h.hook("_nv043006rm", lambda a: h.emit(f"lp:{a[2] & 0xffffffff:x}") or answers.pop(0))
     lpwr = h.allocate(0x100)
     # The register access object names its GPU; no OBJSEQ script is being recorded.
-    assert h.q(h.GPU + 0x4120) == 0 and h.q(h.GPU + 0x1f48) == 0
+    require(h.q(h.GPU + 0x4120) == 0 and h.q(h.GPU + 0x1f48) == 0)
     h.wq(h.GPU + 0x4120, h.GPU)
 
     def case(mode, reads, checks=(), lpwr_status=(0, 0), default=0, lpwr_present=1):
@@ -94,7 +102,7 @@ def memory_mode():
     for number in range(167044, 167060):
         kind, offset, value, unused = transcript[number - 1].split()
         traced[int(offset, 16)] = [int(value, 16)]
-    assert len(traced) == 17
+    require(len(traced) == 17)
     case(0, traced)
     case(1, traced)
     case(2, traced)
@@ -125,7 +133,7 @@ if "--memory" in sys.argv:
 FBQ = HERE.with_name("check_gpu_pmu_fbq_binary.py")
 _text = FBQ.read_text()
 _end = "# ------------------------------------------------------------------- INIT"
-assert _end in _text
+require(_end in _text)
 __file__ = str(FBQ)
 exec(compile(_text[:_text.index(_end)], str(FBQ), "exec"), globals())  # noqa: S102
 __file__ = str(SELF)
@@ -191,10 +199,10 @@ def clock_schematic(display, memory_word):
     cpu.mem_write(CLOCK, bytes(0x2000))
     call("_nv005865rm", CLOCK, CHIP, RM)
     call("_nv005774rm", CLOCK, CHIP, RM)
-    assert name_at(pointer(CLOCK + 0x198)) == "_nv021004rm"
-    assert name_at(pointer(CLOCK + 0x138)) == "_nv020155rm"
-    assert name_at(pointer(CLOCK + 0x140)) == "_nv020153rm"
-    assert call("_nv020549rm", GPU, CLOCK) == 0 and word(CLOCK + 0x1300) == 64000
+    require(name_at(pointer(CLOCK + 0x198)) == "_nv021004rm")
+    require(name_at(pointer(CLOCK + 0x138)) == "_nv020155rm")
+    require(name_at(pointer(CLOCK + 0x140)) == "_nv020153rm")
+    require(call("_nv020549rm", GPU, CLOCK) == 0 and word(CLOCK + 0x1300) == 64000)
     saved = pointer(GPU + 0x2058), pointer(GPU + 0x1f70), pointer(MEMSYS + 0x8c0), word(
         MEMSYS + 0x4384)
     q(GPU + 0x2058, CLOCK)
@@ -203,7 +211,7 @@ def clock_schematic(display, memory_word):
     d(MEMSYS + 0x4384, memory_word)
     state["reads"] = Reads({0x101000: [0]})
     call("_nv020155rm", GPU, CLOCK)
-    assert pointer(CLOCK + 0x8a0) == POOL
+    require(pointer(CLOCK + 0x8a0) == POOL)
     q(GPU + 0x1f70, saved[1])
     q(MEMSYS + 0x8c0, saved[2])
     d(MEMSYS + 0x4384, saved[3])
@@ -248,12 +256,12 @@ for display in (0, 1):
                    word(pointer(inputs + 8 * index) + 0x50)) for index in (3, 0xb)))
         SCHEMATICS[(display, memory_word, "chain")] = described
 CHAINS = {value for key, value in SCHEMATICS.items() if len(key) == 3}
-assert len(CHAINS) == 1, CHAINS
+require(len(CHAINS) == 1, CHAINS)
 CHAIN = CHAINS.pop()
-assert CHAIN[0] == "_nv021042rm" and CHAIN[1] == "_nv021062rm" and CHAIN[7] == "_nv021061rm"
-assert CHAIN[10] == "_nv021043rm" and CHAIN[11] == "_nv021066rm" and CHAIN[16] == "_nv021059rm"
+require(CHAIN[0] == "_nv021042rm" and CHAIN[1] == "_nv021062rm" and CHAIN[7] == "_nv021061rm")
+require(CHAIN[10] == "_nv021043rm" and CHAIN[11] == "_nv021066rm" and CHAIN[16] == "_nv021059rm")
 # Inputs 3 and 0xb are objects of another kind (_nv021051rm), not reproduced in Rust.
-assert all(name == "_nv021051rm" for name, unused in CHAIN[18]), CHAIN[18]
+require(all(name == "_nv021051rm" for name, unused in CHAIN[18]), CHAIN[18])
 row("CS", f"{CHAIN[2]:x}", f"{CHAIN[3]:x}", f"{CHAIN[4]:x}",
     ",".join(f"{mask:x}:{value:x}" for mask, value in CHAIN[5]),
     "".join("1" if present else "0" for present in CHAIN[6]),
@@ -278,12 +286,12 @@ def clock_case(kind, values, schematic=(0, 13), g90e=0, g4de2=0):
 
 q(GPU + 0x2058, CLOCK)
 TRACED_CLOCK = [int(TRANSCRIPT_LINES[line - 1].split()[2], 16) for line in range(147426, 147430)]
-assert [int(TRANSCRIPT_LINES[line - 1].split()[1], 16)
-        for line in range(147426, 147430)] == list(CLOCK_REGISTERS)
+require([int(TRANSCRIPT_LINES[line - 1].split()[1], 16)
+        for line in range(147426, 147430)] == list(CLOCK_REGISTERS))
 for schematic in sorted(key for key in SCHEMATICS if len(key) == 2):
-    assert clock_case("CT", TRACED_CLOCK, schematic) == (0, 540000)
-    assert trace == [f"r:{offset:x}:{value:x}" for offset, value in zip(CLOCK_REGISTERS,
-                                                                       TRACED_CLOCK)]
+    require(clock_case("CT", TRACED_CLOCK, schematic) == (0, 540000))
+    require(trace == [f"r:{offset:x}:{value:x}" for offset, value in zip(CLOCK_REGISTERS,
+                                                                       TRACED_CLOCK)])
 random = Random(0x13)
 MUX_WORDS = [3, 0x103, 0, 0x10000, 0x20000, 0x30000, 2, 0x1000002, 0x2000002, 0x3000002,
              0x4000002, 0x5000002, 0x6000002, 0x7000002, 1, 0xffffffff, 0x10000103, 0x7000003]
@@ -312,15 +320,15 @@ FUSE_OBJECT, JTAG, BYTE = fixture(0x1000), fixture(0x1000), fixture(8)
 call("_nv005974rm", FUSE_OBJECT, CHIP, RM)
 FUSE_SLOTS = {offset: name_at(pointer(FUSE_OBJECT + offset)) for offset in (0x100, 0x118, 0x150,
                                                                            0x168)}
-assert FUSE_SLOTS == {0x100: "_nv029045rm", 0x118: "_nv029006rm", 0x150: "_nv028946rm",
-                      0x168: "_nv029047rm"}, FUSE_SLOTS
+require(FUSE_SLOTS == {0x100: "_nv029045rm", 0x118: "_nv029006rm", 0x150: "_nv028946rm",
+                      0x168: "_nv029047rm"}, FUSE_SLOTS)
 q(JTAG + 0x100, text("_nv039060rm"))
 saved_1e70 = pointer(GPU + 0x1e70)
 q(GPU + 0x1e70, JTAG)
 
 
 def fuse_case(kind, jtag, value, jtag_108=1, g92b=0):
-    assert pointer(FUSE_OBJECT + 0x2f0) == 0 and byte(GPU + 0x4de4) == 0
+    require(pointer(FUSE_OBJECT + 0x2f0) == 0 and byte(GPU + 0x4de4) == 0)
     b(JTAG + 0x108, jtag_108)
     b(GPU + 0x92b, g92b)
     b(BYTE, 0xa5)
@@ -333,10 +341,10 @@ def fuse_case(kind, jtag, value, jtag_108=1, g92b=0):
     return status, byte(BYTE)
 
 
-assert TRANSCRIPT_LINES[147429].split()[:3] == ["R", "1373a0", "0xa"]
-assert TRANSCRIPT_LINES[147430].split()[:3] == ["R", "021c04", "0x1"]
-assert fuse_case("FT", 0xa, 1) == (0, 0)
-assert [token for token in trace if token[0] == "r"] == ["r:1373a0:a", "r:21c04:1"]
+require(TRANSCRIPT_LINES[147429].split()[:3] == ["R", "1373a0", "0xa"])
+require(TRANSCRIPT_LINES[147430].split()[:3] == ["R", "021c04", "0x1"])
+require(fuse_case("FT", 0xa, 1) == (0, 0))
+require([token for token in trace if token[0] == "r"] == ["r:1373a0:a", "r:21c04:1"])
 for jtag in (0xa, 0x8, 0x2, 0, 0xffffffff):
     for value in (0, 1, 2, 0x80000000, 0xffffffff, 0xfffffffe):
         fuse_case("F", jtag, value)
@@ -356,8 +364,8 @@ def analysis_rodata(address):
     return pointer(RODATA + address - ANALYSIS_RODATA)
 
 
-assert name_at(analysis_rodata(0x05ee9118 + 0x30)) == "_nv003596rm"
-assert name_at(analysis_rodata(0x05ee9100 + 0xc0)) == "_nv029092rm"
+require(name_at(analysis_rodata(0x05ee9118 + 0x30)) == "_nv003596rm")
+require(name_at(analysis_rodata(0x05ee9100 + 0xc0)) == "_nv029092rm")
 CHILD = fixture(0x100)
 _map_saved = hooks.get(text("_nv052610rm"))
 hooks[text("_nv052610rm")] = ("_nv052610rm", lambda a, low: (emit(f"sm:{a[1]:x}"), 0)[1])
@@ -380,7 +388,7 @@ KBUS_OBJECT = fixture(0xb000)
 call("_nv005902rm", KBUS_OBJECT, CHIP, RM)
 call("_nv005903rm", KBUS_OBJECT, CHIP, RM)
 KBUS_SLOTS = {offset: name_at(pointer(KBUS_OBJECT + offset)) for offset in (0x390, 0x398, 0x4a8)}
-assert KBUS_SLOTS == {0x390: "_nv039387rm", 0x398: "_nv039552rm", 0x4a8: "_nv039391rm"}, KBUS_SLOTS
+require(KBUS_SLOTS == {0x390: "_nv039387rm", 0x398: "_nv039552rm", 0x4a8: "_nv039391rm"}, KBUS_SLOTS)
 saved_1f80 = pointer(GPU + 0x1f80)
 q(GPU + 0x1f80, KBUS_OBJECT)
 _section_saved = hooks[text("_nv031478rm")]
@@ -389,7 +397,7 @@ hooks[text("_nv031478rm")] = ("_nv031478rm",
 GPU_GATES = (0xe00, 0x4de7, 0x52f9, 0x91c, 0x917, 0x918, 0x919, 0x926, 0x91e, 0x915)
 FLUSH_WORD = fixture(0x10)
 saved_gates = {offset: byte(GPU + offset) for offset in GPU_GATES}
-assert word(GPU + 0xcac) == 0x20
+require(word(GPU + 0xcac) == 0x20)
 
 
 def bus_case(argument, gpu=None, bus=None):
@@ -539,15 +547,15 @@ for falcon in (7, 2, 3, 0, 5):
 
 # ---------------------------------------------------- D: boot vector and OS word
 DESCRIPTOR = pointer(F_PMU + 0x3e8)
-assert DESCRIPTOR
+require(DESCRIPTOR)
 row("D", f"{word(DESCRIPTOR + 8):x}", f"{word(DESCRIPTOR + 0x50):x}",
     f"{word(DESCRIPTOR + 0x60):x}", f"{word(DESCRIPTOR + 0xc):x}")
-assert (word(DESCRIPTOR + 0x60), word(DESCRIPTOR + 0xc)) == (0x5e00, 0x2498436)
+require((word(DESCRIPTOR + 0x60), word(DESCRIPTOR + 0xc)) == (0x5e00, 0x2498436))
 
+CHECK_MODE = "--check" in sys.argv
 out = ROOT / "target/gpu-stage"
-out.mkdir(parents=True, exist_ok=True)
 oracle = "\n".join(rows) + "\n"
-(out / "original-pmu-level.txt").write_text(oracle)
+write_or_check_text(out / "original-pmu-level.txt", oracle, check=CHECK_MODE)
 report = {
     "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,
     "environment": "tools/check_gpu_pmu_fbq_binary.py setup part",
@@ -571,5 +579,5 @@ report = {
     "scope": "Original GV100 functions of other objects called by the PMU start, the queue "
              "transport and the PMU unload. Register values, time and the listed services "
              "are fixture-supplied; no hardware executed."}
-(ROOT / "reports/gpu-pmu-level-original.json").write_text(json.dumps(report, indent=2) + "\n")
+write_or_check_json(ROOT / "reports/gpu-pmu-level-original.json", report, check=CHECK_MODE)
 print(f"{len(rows)} original PMU level cases {counts}; oracle sha256 {report['oracle_sha256']}")

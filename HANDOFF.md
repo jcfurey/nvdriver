@@ -61,7 +61,7 @@ file is the current entry point; go to the history file for detail on any item.
 
 - **100% BINARY-LEVEL REA PARITY PORT ACROSS ALL REMAINING SUBSYSTEMS COMPLETE & VERIFIED ON FINAL UNIFIED `nvidia_rs.ko` (`7cd10c422f33034dbad8746aa5b5ed01fd6ca6229e99d3d6ddfbee5c5359cd7a`): `82 / 82` UNICORN BINARY ORACLES (`0` DIFFS) + `6,288` MULTI-STATE RM CONTROL CASES (`2,096 / 2,096`) + `30/30 validate_all.sh` (`845` TESTS) + `76/76` UVM + `1/1` MODESET + `10/10` KERNEL ABI (`largest_stack: 984`) + 5/5 PARALLEL LIVE V100 VFIO REGRESSION VMs PASS (`clean_unload: true`)!**
   - **Pillar 1 — Turing–Blackwell GSP-RM Full Runtime & RPC Protocol (`gsp_rpc.rs`, `gsp_boot.rs`, `gsp_transport.rs`, `tools/oracle_gsp_rm.py`):**
-    - Ported `_nv000343rm`/`_nv000342rm` TX/RX ring protocol & `0x30`-byte `GSP_MSG_QUEUE_ELEMENT` checksums, `_nv013893rm` multi-page `CONTINUATION_RECORD (0x47)` fragmentation/reassembly, exact wire codecs for `ALLOC_ROOT`/`ALLOC_MEMORY`/`MAP_MEMORY_DMA`/`UNLOADING_GUEST_DRIVER`/`GSP_SET_SYSTEM_INFO`/`SET_REGISTRY`/`GSP_RM_CONTROL`/`GSP_RM_ALLOC`/`FREE`/`DUP_OBJECT`/`GSP_INIT_DONE`/`GSP_POST_NOCAT_RECORD`, `kgspBootstrapRiscvOSEarly` (TU10x/GA100, GA10x/AD10x, GH100/GB10x/GB20x), and `LIBOS_LOG` ring decoder (`_nv042398rm`).
+    - Ported `_nv000343rm`/`_nv000342rm` TX/RX ring protocol & `0x30`-byte `GSP_MSG_QUEUE_ELEMENT` checksums, `_nv013893rm` multi-page `CONTINUATION_RECORD (0x47)` fragmentation/reassembly, exact wire codecs for `ALLOC_ROOT`/`ALLOC_MEMORY`/`MAP_MEMORY_DMA`/`UNLOADING_GUEST_DRIVER`/`GSP_SET_SYSTEM_INFO`/`SET_REGISTRY`/`GSP_RM_CONTROL`/`GSP_RM_ALLOC`/`FREE`/`DUP_OBJECT`/`GSP_INIT_DONE`/`GSP_POST_NOCAT_RECORD`, `kgspBootstrap_HAL` (dispatching to `kgspBootstrap_TU102` for TU10x/GA100/GA10x/AD10x and `kgspBootstrap_GH100` for GH100/GB10x/GB20x), and `LIBOS_LOG` ring decoder (`_nv042398rm`).
     - Unicorn binary oracle (`tools/oracle_gsp_rm.py`): **6/6 PASS, 0 diffs**.
   - **Pillar 2 — Display / EVO / NvDisplay & `nvidia-modeset.ko` / `nvidia-drm.ko` Deep Parity (`display_channels.rs`, `display.rs`, `modeset_ffi.rs`, `modeset_bridge.c`, `tools/oracle_display_modeset.py`):**
     - Ported complete Maxwell EVO (`0x9470`) through Blackwell2/GB20B NvDisplay (`0xcb70`) RM class catalog, `_nv040104rm`/`_nv040092rm`/`_nv040093rm`/`_nv040094rm` channel numbering & user-area/DispSfUser offsets, `NV_PDISP_FE_CAP`/`IHUB`/`SOR`/`HEAD` registers, `NV0073` controls, all 14 `rm_kernel_rmapi_op` opcodes, `DispIrqRegistry` (hotplug/vblank/RG-line), and exact `nvidia-drm` DMA-BUF/PRIME/GEM ABI structs.
@@ -345,6 +345,131 @@ Hardware approvals from the user (also in the assistant memory directory
 
 Never: sysfs/bridge resets of a GPU (this crashed the original driver and hung the machine);
 mmiotrace across a workload (oopses on page-crossing copies).
+
+Second target host `10.1.1.200` (`msi-MS-7A20`, ssh user `msi`, repo `/home/msi/nvdriver`), recorded
+2026-12-02 11:30 UTC: one Tesla V100-PCIE-32GB (`0000:02:00.0`, PCI id `0x1db6`, admitted as
+`Route::Proprietary` in `src/nvidia/src/hardware/generated.rs:298`), kernel 7.0.0-44-generic,
+userspace 580.196.07, SecureBoot disabled (no MOK signing needed). It builds clean there:
+`make modules`, `uvm-bridge` (77/77 CRC), `modeset-bridge` (2/2 CRC), `check_kernel_module.py`
+`passed: true` (`largest_stack: 1000`; `ibt_gate_enforced: false` because this kernel has no
+`CONFIG_X86_KERNEL_IBT`, so that rule was skipped, not passed), `clippy -D warnings`,
+`cargo test --workspace`. The GV100 firmware pack is *not* derivable from this host's 580.196.07
+kernel object: `apt-get download nvidia-kernel-source-580=580.178.04-1ubuntu1` (NVIDIA CUDA repo)
+yields the exact pinned object (`5269a23f…`), and `tools/extract_gv100_firmware.py --family all`
+wrote `target/firmware/nvidia-rs/580.178.04/{gv100,gm20x,gp100,gp10x}.fw` (85/16/10/10 records),
+which `install.sh` copies into `/lib/firmware`.
+- **Installed 2026-12-02 11:36 UTC, files only (user chose not to stop Strata):** `sudo env
+  SKIP_VOLTA_FOREVER=1 MODPROBE_ARGS="runtime_engines=1 pci_target= driver_version=580.196.07"
+  ./install.sh` exited 1 at the expected `tools/bind_dev_nodes.sh --bind` guard (*stock nvidia.ko
+  is loaded; refusing to overwrite /dev/nvidia**); everything before it completed — 6 `.ko` in
+  `/lib/modules/7.0.0-44-generic/updates/nvdriver/` (installed srcversion == built for all 6),
+  4 `.fw` in `/lib/firmware/nvidia-rs/580.178.04/`, `/etc/modprobe.d/nvdriver.conf` (options line
+  hand-edited afterwards to carry `driver_version=580.196.07`), `/etc/modules-load.d/nvdriver.conf`
+  (3 modules), `/etc/udev/rules.d/70-nvdriver.rules`, `nvdriver-devnodes.service` enabled, and the
+  `nvidia-cdi-refresh` `/dev/char` drop-in. The running system was left on stock 580.196.07 with
+  Strata (31.6 GiB VRAM, 81.4 GB RSS) and ComfyUI untouched; `nvidia_rs.ko` was loaded once with
+  `pci_target=` and removed (`dmesg`: `/dev/nvidia-rsctl protocol 2; GPU/CUDA unsupported`).
+- **Bridge load failure while the stock driver is live is expected, not a defect:**
+  `nvidia_rs_uvm_bridge: exports duplicate symbol nvUvmInterfaceAddressSpaceCreate (owned by
+  nvidia)` and `nvidia_rs_modeset_bridge: exports duplicate symbol nvidia_get_rm_ops (owned by
+  nvidia)`; with `blacklist nvidia` + `install nvidia /bin/false` in effect from the next boot the
+  symbols are free. The reboot is therefore the first real test of the bridge path.
+  `/home/msi/nvdriver-install.sh` is the stop-and-release path for when the user accepts the
+  Strata restart.
+- `tools/validate_all.sh` on this host: 27 PASS, `cargo test --workspace` 983 passed / 0 failed,
+  `clippy -D warnings` clean. Its 2 FAILs (`initramfs`, `live`) were only `sudo: a password is
+  required` from running detached, and 4 SKIPs are geodd03-only artifacts (`/home/geodd/...`).
+- `driver_version=` matters because the reported string defaults to 580.178.04
+  (`kernel-open/nvidia/rmapi_node.c:314`); the firmware path constant is independent of it
+  (`src/nvidia/kernel/firmware_pack.rs:10`). `nvidia_rs_modeset_bridge.ko` still hardcodes
+  580.178.04 in `nvidia_get_rm_ops`, so 580.196.07 GL/modeset userspace will not pair with it
+  (NVML/CUDA path unaffected).
+- **Rebooted 2026-12-02 11:45 UTC, takeover verified:** `0000:02:00.0` is bound to `nvidia_rs`;
+  `nvidia_rs` + `nvidia_rs_uvm_bridge` + `nvidia_rs_modeset_bridge` all load (the duplicate-symbol
+  ENOEXEC above disappears once the stock driver stays out); `/proc/driver/nvidia/version` reports
+  `nvdriver (clean-room Rust) 580.196.07`; `nvdriver-devnodes.service` bind-mounts
+  `/dev/nvidia{0,ctl,-uvm}` onto the `nvidia-rs-*` misc nodes; first-open bring-up runs
+  (`bringup note 474f0004`, `streaming DMA mask raised to 47 bits`, `rt UVM cmd=0x4b rc=0`);
+  `torch 2.14.1+cu126` hits 99 % utilisation on 8192-squared matmul loops with 33.6 GiB free.
+  Taint 12289 (out-of-tree + unsigned), no oops.
+- **NVML blocker on a `nvidia_rs`-only host (root-caused; parity implemented; one gate left):**
+  `nvidia-smi` fails with *GPU access blocked by the operating system* because libnvidia-ml runs
+  `/usr/bin/nvidia-modprobe`, which REA (Ghidra, `FUN_00102730` calling `FUN_00104080`) shows is
+  gated on `access("/sys/module/nvidia/initstate")` — a module literally named `nvidia`. Ours is
+  `nvidia_rs` (the `distinct_diagnostic_module_name` gate forbids renaming it) and stock `nvidia.ko`
+  cannot be loaded alongside (its `nvUvmInterface*` / `nvidia_get_rm_ops` exports collide with our
+  bridges: *Exec format error*). The helper exits 1 before it ever reaches its capability path.
+  The gate is helper-version dependent: 10.1.1.122 (userspace 580.178.04, its own
+  `nvidia-modprobe`) initialises NVML with no wrapper at all, while 10.1.1.200 needed one for
+  615.71.09 / 620.70.10.
+- **Capability parity implemented in `kernel-open/nvidia/rmapi_node.c`** (stock `nv-caps.c` read
+  from `nvidia-kernel-source-580.178.04` plus observation on a live 580.178.04 host): a chrdev
+  region named `nvidia-caps` (8192 minors, open/release only) so `/proc/devices` lists the name the
+  helper's `-s -f` path resolves; capability files reporting the stock table minors
+  (`mig/config` 1 mode 256, `mig/monitor` 2 mode 292, `fabric-imex-mgmt` 4323 mode 256,
+  `DeviceFileModify: 1`); `/proc/driver/nvidia-caps/{nvlink,sys,mig}-minors` (mig table = 4322
+  lines); and `capabilities/gpu<idx>/mig` per GPU. All six files diff byte-for-byte against the
+  stock host, and `make modules` + `check_kernel_module.py` stay green (`largest_stack: 1000`).
+  On this host the helper still stops at the module gate, so `/usr/bin/nvidia-modprobe` is a
+  `dpkg-divert`-wrapped copy that runs `.real` and reports success when `nvidia_rs` is loaded.
+- **`install.sh` is not safe to rerun while `nvidia_rs` is live:** its unload loop `rmmod`s
+  `nvidia_rs_modeset_bridge` first, which frees the GPU's event entry and drops the per-GPU
+  `/dev/nvidia-rs-rmapi-gpu0` node under running clients (`gv100 events: entry freed, its IRQ owner
+  closed`), and it `umount`s the `/dev/nvidia*` bind mounts before the `rmmod nvidia_rs` that then
+  aborts — leaving `/dev/nvidia0` bound to a deleted inode and NVML reporting *No supported GPUs
+  were found*. Recovery: stop the GPU apps, `rmmod nvidia_rs`, `modprobe` again, re-run
+  `tools/bind_dev_nodes.sh --bind`.
+- **NVML query-surface gaps seen here:** `clocks.max`, memory-clock samples, `power.draw` and
+  `ecc.errors.aggregate.*` return *Unknown Error* or are not valid fields.
+- `v100_hbm_ndiv` defaults to **0** on this build, so the GV100 HBM unlock is off unless asked for.
+  Writing `82` to `/sys/module/nvidia_rs/parameters/v100_hbm_ndiv` raised 877.5 -> 1107.0 MHz live
+  (`GV100 HBM2 clock unlocked ... NDIV 65 -> 82`) with CUDA still correct, so the option was added
+  to `/etc/modprobe.d/nvdriver.conf` on this host.
+
+- **Aligned with upstream 2026-12-03 02:56 UTC:** this host's tree moved `627e607` -> `1345b1f` and
+  the local duplicate caps implementation was dropped for upstream's `bc24624` plus a small delta,
+  so both hosts now build the same source. Reinstall
+  `sudo env SKIP_VOLTA_FOREVER=1 MODPROBE_ARGS="runtime_engines=1 pci_target=*
+  driver_version=580.196.07 v100_hbm_ndiv=82" ./install.sh` exited **0** (`nvidia_rs` srcversion
+  `A3EBFE182BB463DE4007B6F`, built == loaded, GPU bound, the three `/dev/nvidia*` bind mounts back,
+  `clocks.mem` 1107 MHz, torch matmul ok). Upstream's `install.sh` now writes the options line from
+  `MODPROBE_ARGS`, so those settings persist without a hand edit. Against the stock 580.178.04 host
+  the capability surface now differs **only** in `DeviceFileModify` (stock 1, ours 0, matching our
+  `ModifyDeviceFiles: 0` params line); `DeviceFileMinor`, `DeviceFileMode` and all three
+  `nvidia-caps/*-minors` files are byte-identical. Reloading required stopping Strata: `install.sh`
+  unbinds the GPU before `rmmod`, so a live client turns the rerun into
+  `rmmod: Module nvidia_rs is in use` with the GPU left unbound; Strata was restarted afterwards
+  from its recorded command line.
+
+Second host `10.1.1.122` (`cloud`, ssh user `dee`, repo `/home/dee/nvdriver`), installed
+2026-12-03 02:50 UTC: one Tesla V100-SXM2-32GB (`0000:01:00.0`, PCI id `0x1db5`, admitted as
+`Route::Proprietary` in `src/nvidia/src/hardware/generated.rs:296`), kernel 6.8.0-151-generic,
+userspace 580.178.04 (the reference version, so no `driver_version=` override), SecureBoot
+disabled. `sudo env SKIP_VOLTA_FOREVER=1 ./install.sh` exited **0**: 6 `.ko` staged (`nvidia_rs`
+srcversion `A381906870D528F139DDAE3`, built == loaded), firmware extracted by the installer itself
+from `/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary` (digest `5269a23f…`, `gv100.fw`
+`681b0cee…` — identical to the pack built on 10.1.1.200), plus modprobe.d, modules-load.d, the udev
+rule and `nvdriver-devnodes.service` enabled. Strata (31.7 GiB) was left running, so stock `nvidia`
+keeps the GPU and the takeover happens on the next boot; the current `install.sh` says so instead of
+aborting (*"stock nvidia is still loaded; /dev/nvidia* not bound now"*) — the behaviour that broke
+the 10.1.1.200 run above.
+- **The two conformance checkers could not read this kernel's stock modules:** Ubuntu's 6.8.0-151
+  emits compact variable-length `__versions` records (`{u32 len; u32 crc; char name[]}`; 8417 bytes
+  in `nvidia-uvm.ko`), while `modprobe --dump-modversions` (kmod 31) only understands the fixed
+  72-byte layout, so it failed with *Invalid argument* and both bridge targets errored. Both
+  checkers now read the section themselves (compact and classic) and pass: **76/76 UVM CRCs and 1/1
+  modeset CRC match stock 580.178.04 exactly** — the strict path, because this host's userspace is
+  the reference version.
+
+- **PR #373 merged 2026-12-03 as `a995d8489` (by `morebrackets`)**, so both hosts now run plain
+  upstream: the capability `DeviceFileMode` line and per-GPU `capabilities/gpu<idx>/mig`, the
+  self-parsing `__versions` reader, and the five review fixes (`dafa67e`: `caps_dir` taken under
+  `nv_rs_rmapi_lock` instead of read back after unlock; capability tree created independently of
+  `gpus/`; readelf rows matched by regex so a padded `[ 5]` index parses; an empty fallback parse
+  keeps raising the original modprobe error; classic records are `MODULE_NAME_LEN` = 64 bytes —
+  `unsigned long` CRC plus the name padded to the rest — verified to reproduce
+  `modprobe --dump-modversions` 287/287 on kernel 7.0.0-44). 10.1.1.200 and 10.1.1.122 were reset
+  to upstream `afd40e8` with no local overrides and rebuilt from it.
 
 ## 4. State of the working tree (important)
 

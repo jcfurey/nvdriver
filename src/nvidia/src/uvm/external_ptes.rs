@@ -193,7 +193,7 @@ pub fn build_ptes(
     if offset >= allocation {
         return Ok(Err(status::INVALID_BASE));
     }
-    if offset.wrapping_add(size) > allocation {
+    if offset.checked_add(size).is_none_or(|end| end > allocation) {
         return Ok(Err(status::INVALID_LIMIT));
     }
     if (size | offset) & (mapping_page_size - 1) != 0 {
@@ -250,7 +250,11 @@ pub fn build_ptes(
     if count == 0 {
         return Ok(Err(status::BUFFER_TOO_SMALL));
     }
-    if offset.wrapping_add(count.wrapping_mul(mapping_page_size)) > allocation {
+    if count
+        .checked_mul(mapping_page_size)
+        .and_then(|bytes| offset.checked_add(bytes))
+        .is_none_or(|end| end > allocation)
+    {
         return Err(Unavailable(
             "zero-size request at a non-zero offset: the original reads past the descriptor",
         ));
@@ -418,8 +422,8 @@ pub fn dup_memory(
     if result != status::OK {
         return Ok(Err(result));
     }
-    api.interface(Interface::GpuLockInternal)?;
     let mut body = || {
+        api.interface(Interface::GpuLockInternal)?;
         let gpu = match objects.gpu_of_device(client, device.handle)? {
             Ok(gpu) => gpu,
             Err(result) => return Ok(Err(result)),
@@ -498,8 +502,8 @@ pub fn free_duped_handle(
     if result != status::OK {
         return Ok(result);
     }
-    api.interface(Interface::GpuLockInternal)?;
     let mut body = || {
+        api.interface(Interface::GpuLockInternal)?;
         if let Err(result) = objects.gpu_of_device(client, device.handle)? {
             return Ok(result);
         }
@@ -517,4 +521,89 @@ pub fn free_duped_handle(
     locks.release()?;
     freed?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoopMemory;
+    impl Memory for NoopMemory {
+        fn memory(
+            &mut self,
+            _client: u32,
+            _handle: u32,
+        ) -> Result<Result<MemoryView, NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+        fn descriptor(&mut self, _descriptor: u64) -> Result<MemoryView, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+        fn release_descriptor(&mut self, _descriptor: u64) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn page_addresses(
+            &mut self,
+            _descriptor: u64,
+            _offset: u64,
+            _page_size: u64,
+            _out: &mut [u64],
+        ) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn map_iommu(&mut self, _descriptor: u64) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn unmap_iommu(&mut self, _descriptor: u64) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn gpu_uuid(
+            &mut self,
+            _descriptor: u64,
+        ) -> Result<Result<[u8; 16], NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+        fn evict_l2_system_memory(&mut self) -> Result<(), Unavailable> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn build_ptes_rejects_offset_plus_size_u64_wraparound() {
+        let mut mem = NoopMemory;
+        let view = MemoryView {
+            descriptor: 1,
+            space: MemorySpace::Video,
+            gpu_id: Some(0xb300),
+            parent: ResourceKind::Device,
+            page_size: 0x1000,
+            size: 0x4000,
+            actual_size: 0x4000,
+            contiguous: true,
+            pte_kind: 0,
+            mapping_kind: 0,
+            compressible: false,
+            gpu_uncached: false,
+            device_read_only: false,
+            encrypted: false,
+            privileged: false,
+            map_syscoh_over_bar1: false,
+            egm: false,
+            device_descendant: true,
+        };
+        let req = PteRequest::default();
+        let mut out = [0u8; 64];
+        // offset=0x1000, size=u64::MAX - 0xfff wraps wrapping_add to 0 <= 0x4000!
+        let res = build_ptes(
+            &mut mem,
+            &view,
+            true,
+            0x1000,
+            u64::MAX - 0xfff,
+            &req,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(res, Err(status::INVALID_LIMIT));
+    }
 }

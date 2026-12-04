@@ -1,7 +1,5 @@
 //! Safe copied-buffer control protocol. Never dereferences wire pointers.
-use nv_rs_abi::{
-    AllocOsEvent, FreeOsEvent, NvStatus, RmApiVersion, RmControl, Wire,
-};
+use nv_rs_abi::{AllocOsEvent, FreeOsEvent, NvStatus, RmControl, Wire};
 use nv_rs_core::events::{EventError, EventTable, FileHandle};
 pub const OUTER_MAX: usize = 16_384;
 pub const EINVAL: i32 = -22;
@@ -15,10 +13,14 @@ pub struct Device {
 pub struct File {
     pub(crate) handle: Option<FileHandle>,
     rm: nv_rs_core::rm::PerFileRm<64>,
+    negotiated_version: [u8; 64],
+    negotiated_version_len: u8,
 }
 pub static EMPTY_FILE: File = File {
     handle: None,
     rm: nv_rs_core::rm::PerFileRm::new(),
+    negotiated_version: [0; 64],
+    negotiated_version_len: 0,
 };
 impl Device {
     pub const fn new() -> Self {
@@ -37,6 +39,8 @@ impl Device {
         match self.events.close_file(h) {
             Ok(()) => {
                 file.handle = None;
+                file.negotiated_version[0] = 0;
+                file.negotiated_version_len = 0;
                 0
             }
             Err(_) => -16,
@@ -90,7 +94,7 @@ impl Device {
         }
         match command {
             200 => nv_rs_core::inventory::card_info(bytes, &nv_rs_core::inventory::EmptyInventory),
-            210 => version_check(bytes),
+            210 => version_check(file, bytes),
             206 => {
                 let Ok(mut request) = AllocOsEvent::decode(bytes) else {
                     return EINVAL;
@@ -134,60 +138,34 @@ impl Device {
         }
     }
 }
-pub fn version_check(bytes: &mut [u8]) -> i32 {
-    let Ok(mut request) = RmApiVersion::decode(bytes) else {
-        return EINVAL;
-    };
-    request.reply = 1;
-    let relaxed = request.cmd == u32::from(b'1');
-    let query = request.cmd == u32::from(b'2');
-    let mut ver_buf = [0u8; 64];
-    let ver_len = nv_rs_core::rmapi::client::copy_driver_version(&mut ver_buf);
-    let active_ver = &ver_buf[..ver_len];
-    let mut matched = false;
-    if !query {
-        for (i, &expected) in active_ver
-            .iter()
-            .chain(core::iter::once(&0))
-            .enumerate()
-        {
-            let actual = request.version_string[i];
-            if actual != expected {
-                break;
+pub fn version_check(file: &mut File, bytes: &mut [u8]) -> i32 {
+    let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+    let cur_len = usize::from(file.negotiated_version_len).min(63);
+    let mut cur_buf = [0u8; 64];
+    let mut i = 0usize;
+    while i < cur_len {
+        cur_buf[i] = core::hint::black_box(file.negotiated_version[i]);
+        i += 1;
+    }
+    let per_file = (cur_len > 0).then_some(&cur_buf[..cur_len]);
+    nv_rs_core::rmapi::client::global_version_store().perform_version_check(
+        bytes,
+        per_file,
+        |negotiated| {
+            let len = negotiated.len().min(63);
+            if len == 0 {
+                return false;
             }
-            if expected == 0 || (relaxed && expected == b'.') {
-                matched = true;
-                break;
+            let mut j = 0usize;
+            while j < len {
+                file.negotiated_version[j] = core::hint::black_box(negotiated[j]);
+                j += 1;
             }
-        }
-    }
-    if !query && !matched {
-        request.version_string[63] = 0;
-        for byte in &mut request.version_string {
-            if *byte == 0 {
-                break;
-            }
-            if *byte < 0x20 || *byte == 0x7f {
-                *byte = b'?';
-            }
-        }
-    }
-    if query || !matched {
-        let mut i = 0usize;
-        while i < ver_len {
-            request.version_string[i] = core::hint::black_box(active_ver[i]);
-            i += 1;
-        }
-        request.version_string[ver_len] = 0;
-    }
-    if request.encode(bytes).is_err() {
-        return EINVAL;
-    }
-    if query || matched {
-        0
-    } else {
-        EINVAL
-    }
+            file.negotiated_version[len] = 0;
+            file.negotiated_version_len = len as u8;
+            true
+        },
+    )
 }
 // Keep the status import checked against the core's explicit unsupported result.
 const _: u32 = NvStatus::NOT_SUPPORTED.0;

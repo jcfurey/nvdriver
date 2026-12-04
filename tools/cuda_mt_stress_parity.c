@@ -217,10 +217,32 @@ static uint64_t fnv1a_init(void) {
 #define MT_WORDS   (MT_BYTES / 4u)
 
 typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int arrived;
+    int target;
+    int aborted;
+} MtStartGate;
+
+static int mt_gate_wait(MtStartGate *g) {
+    pthread_mutex_lock(&g->mu);
+    g->arrived++;
+    if (g->arrived >= g->target) {
+        pthread_cond_broadcast(&g->cv);
+    }
+    while (g->arrived < g->target && !g->aborted) {
+        pthread_cond_wait(&g->cv, &g->mu);
+    }
+    int aborted = g->aborted;
+    pthread_mutex_unlock(&g->mu);
+    return aborted;
+}
+
+typedef struct {
     const CudaApi *api;
     CUcontext ctx;
     CUfunction fn_xform;
-    pthread_barrier_t *barrier;
+    MtStartGate *gate;
     int tid;
     int ok;
     int failed_iter;
@@ -242,7 +264,7 @@ static void *mt_worker(void *arg_v) {
     if (rc != 0) {
         a->failed_rc = rc;
         snprintf(a->fail_step, sizeof(a->fail_step), "cuCtxSetCurrent");
-        pthread_barrier_wait(a->barrier);
+        mt_gate_wait(a->gate);
         return NULL;
     }
 
@@ -252,7 +274,7 @@ static void *mt_worker(void *arg_v) {
     if (rc != 0) {
         a->failed_rc = rc;
         snprintf(a->fail_step, sizeof(a->fail_step), "cuStreamCreate");
-        pthread_barrier_wait(a->barrier);
+        mt_gate_wait(a->gate);
         return NULL;
     }
     rc = cu->cuEventCreate(&ev, 0);
@@ -260,12 +282,16 @@ static void *mt_worker(void *arg_v) {
         a->failed_rc = rc;
         snprintf(a->fail_step, sizeof(a->fail_step), "cuEventCreate");
         cu->cuStreamDestroy(stream);
-        pthread_barrier_wait(a->barrier);
+        mt_gate_wait(a->gate);
         return NULL;
     }
 
     /* Synchronize all 4 threads so they hit the driver concurrently */
-    pthread_barrier_wait(a->barrier);
+    if (mt_gate_wait(a->gate)) {
+        a->failed_rc = -1;
+        snprintf(a->fail_step, sizeof(a->fail_step), "gate_aborted");
+        goto cleanup;
+    }
 
     uint64_t h = fnv1a_init();
     for (int iter = 0; iter < MT_ITERS; iter++) {
@@ -648,22 +674,41 @@ int main(void) {
         if (rc == 0) {
             /* --- Test 1: 4-Thread Concurrent Primary Context Stress --- */
             pthread_t tids[MT_THREADS];
-            pthread_barrier_t barrier;
-            pthread_barrier_init(&barrier, NULL, MT_THREADS);
+            MtStartGate gate;
+            memset(&gate, 0, sizeof(gate));
+            pthread_mutex_init(&gate.mu, NULL);
+            pthread_cond_init(&gate.cv, NULL);
+            gate.target = MT_THREADS;
+            int spawned = 0;
+            int spawn_failed = 0;
             for (int t = 0; t < MT_THREADS; t++) {
                 mt_args[t].api = &cu;
                 mt_args[t].ctx = pctx;
                 mt_args[t].fn_xform = fn_xform;
-                mt_args[t].barrier = &barrier;
+                mt_args[t].gate = &gate;
                 mt_args[t].tid = t;
-                pthread_create(&tids[t], NULL, mt_worker, &mt_args[t]);
+                int perr = pthread_create(&tids[t], NULL, mt_worker, &mt_args[t]);
+                if (perr != 0) {
+                    mt_args[t].failed_rc = perr;
+                    snprintf(mt_args[t].fail_step, sizeof(mt_args[t].fail_step), "pthread_create");
+                    spawn_failed = 1;
+                    break;
+                }
+                spawned++;
             }
-            mt_ok = 1;
-            for (int t = 0; t < MT_THREADS; t++) {
+            if (spawn_failed) {
+                pthread_mutex_lock(&gate.mu);
+                gate.aborted = 1;
+                pthread_cond_broadcast(&gate.cv);
+                pthread_mutex_unlock(&gate.mu);
+            }
+            mt_ok = !spawn_failed;
+            for (int t = 0; t < spawned; t++) {
                 pthread_join(tids[t], NULL);
                 if (!mt_args[t].ok) mt_ok = 0;
             }
-            pthread_barrier_destroy(&barrier);
+            pthread_cond_destroy(&gate.cv);
+            pthread_mutex_destroy(&gate.mu);
 
             /* --- Test 2: Cross-Thread Producer/Consumer cuStreamWaitEvent --- */
             ProdConsShared pc;
@@ -686,19 +731,34 @@ int main(void) {
 
             if (prc == 0) {
                 pthread_t ta, tb;
-                pthread_create(&tb, NULL, consumer_thread, &pc);
-                pthread_create(&ta, NULL, producer_thread, &pc);
-                pthread_join(ta, NULL);
-                pthread_join(tb, NULL);
-                cu.cuStreamSynchronize(pc.stream_a);
-                if (pc.prod_ok && pc.cons_ok) {
-                    prod_cons_ok = 1;
-                    prod_cons_digest = pc.digest;
-                } else {
+                int err_b = pthread_create(&tb, NULL, consumer_thread, &pc);
+                if (err_b != 0) {
                     snprintf(prod_cons_err, sizeof(prod_cons_err),
-                             "prod_ok=%d(%s:%d) cons_ok=%d(%s:%d)",
-                             pc.prod_ok, pc.prod_step, pc.prod_rc,
-                             pc.cons_ok, pc.cons_step, pc.cons_rc);
+                             "pthread_create_consumer=%d", err_b);
+                } else {
+                    int err_a = pthread_create(&ta, NULL, producer_thread, &pc);
+                    if (err_a != 0) {
+                        pthread_mutex_lock(&pc.mu);
+                        pc.prod_failed = 1;
+                        pthread_cond_signal(&pc.cv);
+                        pthread_mutex_unlock(&pc.mu);
+                        pthread_join(tb, NULL);
+                        snprintf(prod_cons_err, sizeof(prod_cons_err),
+                                 "pthread_create_producer=%d", err_a);
+                    } else {
+                        pthread_join(ta, NULL);
+                        pthread_join(tb, NULL);
+                        cu.cuStreamSynchronize(pc.stream_a);
+                        if (pc.prod_ok && pc.cons_ok) {
+                            prod_cons_ok = 1;
+                            prod_cons_digest = pc.digest;
+                        } else {
+                            snprintf(prod_cons_err, sizeof(prod_cons_err),
+                                     "prod_ok=%d(%s:%d) cons_ok=%d(%s:%d)",
+                                     pc.prod_ok, pc.prod_step, pc.prod_rc,
+                                     pc.cons_ok, pc.cons_step, pc.cons_rc);
+                        }
+                    }
                 }
             } else {
                 snprintf(prod_cons_err, sizeof(prod_cons_err), "setup_rc=%d", prc);

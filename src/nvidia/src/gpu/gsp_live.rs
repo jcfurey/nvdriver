@@ -39,26 +39,33 @@ impl GspLiveQueue {
         if self.elem_count <= 1 {
             return 0;
         }
-        let used = (self
-            .write_ptr
-            .wrapping_add(self.elem_count)
-            .wrapping_sub(self.read_ptr))
-            % self.elem_count;
+        let w = self.write_ptr % self.elem_count;
+        let r = self.read_ptr % self.elem_count;
+        let used = if w >= r {
+            w - r
+        } else {
+            self.elem_count - r + w
+        };
         self.elem_count - 1 - used
     }
 
     /// Advances `write_ptr` by `elements` and rings the GSP hardware doorbell (`NV_PGSP_QUEUE_HEAD_0`).
+    ///
+    /// Rings the hardware doorbell before committing `write_ptr` / `tx_seq` so a BAR0
+    /// failure does not desynchronize software ring state from hardware.
     pub fn submit_and_ring(
         &mut self,
         io: &mut impl RegisterIo,
         elements: u32,
     ) -> Result<u32, NvStatus> {
         if elements == 0 || elements > self.free_slots() {
-            return Err(NvStatus(0x28)); // NV_ERR_INSUFFICIENT_RESOURCES
+            return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
         }
-        self.write_ptr = (self.write_ptr + elements) % self.elem_count;
+        let cur = self.write_ptr % self.elem_count;
+        let next_write = ((cur as u64 + elements as u64) % self.elem_count as u64) as u32;
+        io.write32(NV_PGSP_QUEUE_HEAD_0, next_write)?;
+        self.write_ptr = next_write;
         self.tx_seq = self.tx_seq.wrapping_add(1);
-        io.write32(NV_PGSP_QUEUE_HEAD_0, self.write_ptr)?;
         Ok(self.tx_seq)
     }
 
@@ -116,9 +123,16 @@ impl LibosLogCursor {
             return 0;
         }
         let mut copied = 0usize;
-        let mut cursor = self.last_put;
+        let data_words_u64 = data_words as u64;
+        // If firmware wrapped the ring past `self.last_put`, fast-forward to the
+        // oldest still-live entry rather than re-reading overwritten slots.
+        let mut cursor = if put - self.last_put > data_words_u64 {
+            put - data_words_u64
+        } else {
+            self.last_put
+        };
         while cursor < put && copied < out.len() {
-            let slot = (cursor as usize) % data_words;
+            let slot = (cursor % data_words_u64) as usize;
             let off = 8 + slot * 8;
             out[copied] = u64::from_le_bytes([
                 ring_bytes[off],
@@ -238,5 +252,38 @@ mod tests {
         assert_eq!(cc.complete_spdm_handshake(), NvStatus::OK);
         assert!(cc.spdm_session_ready);
         assert_eq!(cc.key_rotation_epoch, 1);
+    }
+
+    #[test]
+    fn gsp_live_queue_does_not_advance_on_bar0_error_and_log_fast_forwards_on_wrap() {
+        struct FailingRegs;
+        impl RegisterIo for FailingRegs {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                Err(NvStatus(0x0f))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Err(NvStatus(0x0f))
+            }
+        }
+
+        let mut q = GspLiveQueue::new(16);
+        let mut fail = FailingRegs;
+        assert_eq!(q.submit_and_ring(&mut fail, 3), Err(NvStatus(0x0f)));
+        assert_eq!(q.write_ptr, 0);
+        assert_eq!(q.tx_seq, 0);
+
+        // LIBOS log ring with 4 slots that wrapped to put=10 (live entries are 6..10).
+        let mut ring = [0u8; 40];
+        ring[0..8].copy_from_slice(&10u64.to_le_bytes());
+        // Slot 6%4=2 -> 0x66, 7%4=3 -> 0x77, 8%4=0 -> 0x88, 9%4=1 -> 0x99.
+        ring[8..16].copy_from_slice(&0x88u64.to_le_bytes());
+        ring[16..24].copy_from_slice(&0x99u64.to_le_bytes());
+        ring[24..32].copy_from_slice(&0x66u64.to_le_bytes());
+        ring[32..40].copy_from_slice(&0x77u64.to_le_bytes());
+        let mut cursor = LibosLogCursor::new();
+        let mut out = [0u64; 4];
+        assert_eq!(cursor.drain_words(&ring, &mut out), 4);
+        assert_eq!(out, [0x66, 0x77, 0x88, 0x99]);
+        assert_eq!(cursor.last_put, 10);
     }
 }

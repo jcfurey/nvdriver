@@ -34,6 +34,13 @@ unsafe extern "C" {
         offset: u64,
         value: u32,
     ) -> i32;
+    fn nv_rs_dma_cpu_ptr(
+        ctx: *mut c_void,
+        b: *const RawBacking,
+        m: *const RawMapping,
+        cpu_out: *mut *mut c_void,
+        bytes_out: *mut u64,
+    ) -> i32;
     fn nv_rs_dma_flush_sysmem(context: *mut c_void, backing: *const RawBacking) -> i32;
 
     fn nv_rs_dma_context_create(pci: *mut c_void, bits: u32, result: *mut *mut c_void) -> i32;
@@ -225,6 +232,33 @@ impl LinuxDma {
                 offset,
                 value,
             ))
+        }
+    }
+    /// Returns the direct kernel virtual address and byte size of a mapped coherent backing
+    /// so hot ring-buffer polling can use volatile loads/stores without locking the DMA context.
+    ///
+    /// # Safety
+    /// Caller must clear the returned pointer before unmapping or releasing `b`, and must supply
+    /// appropriate acquire/release fences around device-shared ring pointers.
+    pub unsafe fn shared_cpu_ptr(
+        &self,
+        b: &Backing,
+        m: &DeviceMapping,
+    ) -> Result<(*mut u8, usize), BackendError> {
+        unsafe {
+            let mut cpu = core::ptr::null_mut();
+            let mut bytes = 0u64;
+            status(nv_rs_dma_cpu_ptr(
+                self.context()?,
+                &backing(b),
+                &mapping(m),
+                &mut cpu,
+                &mut bytes,
+            ))?;
+            if cpu.is_null() {
+                return Err(BackendError(-5));
+            }
+            Ok((cpu.cast::<u8>(), bytes as usize))
         }
     }
     /// Actual CPU full publication fence on a retained coherent mapping. This

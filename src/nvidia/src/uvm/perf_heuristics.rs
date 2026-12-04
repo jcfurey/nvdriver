@@ -51,16 +51,20 @@ impl ThrashingDetector {
         now_ns: u64,
         remote_map_supported: bool,
     ) -> ThrashingAction {
-        if self.last_processor != u8::MAX
-            && self.last_processor != processor
-            && now_ns.saturating_sub(self.last_timestamp_ns) <= self.lapse_ns
-        {
-            self.count = self.count.saturating_add(1);
-        } else if now_ns.saturating_sub(self.last_timestamp_ns) > self.lapse_ns {
-            self.count = 0;
+        if self.last_processor != u8::MAX {
+            if let Some(elapsed_ns) = now_ns.checked_sub(self.last_timestamp_ns) {
+                if self.last_processor != processor && elapsed_ns <= self.lapse_ns {
+                    self.count = self.count.saturating_add(1);
+                } else if elapsed_ns > self.lapse_ns {
+                    self.count = 0;
+                }
+            }
         }
-        self.last_timestamp_ns = now_ns;
-        self.last_processor = processor;
+        // Never rewind the high-water timestamp on out-of-order SMP fault delivery.
+        if self.last_processor == u8::MAX || now_ns >= self.last_timestamp_ns {
+            self.last_timestamp_ns = now_ns;
+            self.last_processor = processor;
+        }
 
         if self.count >= self.pin_threshold {
             if remote_map_supported {
@@ -81,7 +85,7 @@ impl ThrashingDetector {
 ///
 /// Given `resident_mask` (bit `i` = 1 if 64 KiB page `i` is already resident on target GPU)
 /// and `fault_page` (`0..32`), returns the widest power-of-two aligned `[start_page, end_page)`
-/// containing `fault_page` whose density meets `>= 51%`.
+/// containing `fault_page` whose density exceeds the stock 51% threshold (`uvm_perf_prefetch.c:118`).
 pub fn compute_prefetch_region(resident_mask: u32, fault_page: u8) -> (u8, u8) {
     let page = fault_page.min(31);
     let mask_with_fault = resident_mask | (1u32 << page);
@@ -96,8 +100,8 @@ pub fn compute_prefetch_region(resident_mask: u32, fault_page: u8) -> (u8, u8) {
             ((1u32 << width) - 1) << start
         };
         let pop = (mask_with_fault & region_mask).count_ones();
-        // Stock threshold: pop * 100 >= width * 51 (strictly more than half).
-        if pop * 100 >= (width as u32) * 51 {
+        // Stock uvm_perf_prefetch.c:118: counter * 100 > subregion_pages * g_uvm_perf_prefetch_threshold (51).
+        if pop * 100 > (width as u32) * 51 {
             best = (start, start + width);
         }
         width = width.saturating_mul(2);
@@ -126,11 +130,30 @@ mod tests {
             ThrashingAction::MapRemote
         );
 
-        // 3 of 4 pages resident in [0..4) -> 75% >= 51% -> prefetch [0..4)
+        // 3 of 4 pages resident in [0..4) -> 75% > 51% -> prefetch [0..4)
         let (s, e) = compute_prefetch_region(0b0000_1101, 1);
         assert_eq!((s, e), (0, 4));
         // Only 1 of 4 pages resident -> stay at single page [1..2)
         let (s2, e2) = compute_prefetch_region(0, 1);
         assert_eq!((s2, e2), (1, 2));
+    }
+
+    #[test]
+    fn thrashing_detector_ignores_out_of_order_timestamps_without_rewinding() {
+        let mut det = ThrashingDetector::new();
+        assert_eq!(det.record_fault(0, 10_000, false), ThrashingAction::None);
+        assert_eq!(det.record_fault(1, 20_000, false), ThrashingAction::None);
+        assert_eq!(det.count, 1);
+        // Stale SMP delivery with older timestamp must not count as thrashing or rewind last_timestamp_ns.
+        assert_eq!(det.record_fault(0, 5_000, false), ThrashingAction::None);
+        assert_eq!(det.count, 1);
+        assert_eq!(det.last_timestamp_ns, 20_000);
+        assert_eq!(det.last_processor, 1);
+        // Fault beyond lapse_ns from 20_000 resets count.
+        assert_eq!(
+            det.record_fault(0, 20_000 + det.lapse_ns + 1, false),
+            ThrashingAction::None
+        );
+        assert_eq!(det.count, 0);
     }
 }

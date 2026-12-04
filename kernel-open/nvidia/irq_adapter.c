@@ -232,6 +232,8 @@ int nv_rs_irq_cold_capabilities(struct nv_rs_pci *pci, bool query_msix,
     struct pci_dev *pdev;
     int count;
 
+    if (!pci || !msix_vectors || !msi_capable || !legacy_irq_present)
+        return -EINVAL;
     if (nv_rs_pci_is_removed(pci))
         return -ENODEV;
     pdev = to_pci_dev(nv_rs_pci_device(pci));
@@ -246,6 +248,8 @@ int nv_rs_irq_cold_capabilities(struct nv_rs_pci *pci, bool query_msix,
 
 void nv_rs_irq_msix_boot_timeout(struct nv_rs_pci *pci, u8 progress)
 {
+    if (!pci)
+        return;
     dev_warn_ratelimited(nv_rs_pci_device(pci),
                          "MSI-X admission timed out waiting for GFW boot (progress %#x)\n",
                          (unsigned int)progress);

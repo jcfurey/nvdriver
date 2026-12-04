@@ -63,12 +63,21 @@ from pathlib import Path
 import struct
 import sys
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_acr_falcon_oracle_check import (  # noqa: E402
+    require,
+    write_or_check_bytes,
+    write_or_check_json,
+    write_or_check_text,
+)
+
 HERE = Path(__file__).resolve()
 SOURCE = HERE.with_name("check_gpu_acr_load_binary.py")
 MARKER = "# ------------------------------------------------------------------ InitLocked"
 source = SOURCE.read_text()
-assert MARKER in source and "--traced" not in sys.argv
-exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec"), globals())  # noqa: S102
+require(MARKER in source and "--traced" not in sys.argv)
+exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
 LOAD_IMAGE_SHA256 = hashlib.sha256(HS_IMAGE).hexdigest()
 BUNDLE_UNLOAD, BUNDLE_PMU_LOADER = 0x1141350, 0x11432e0
@@ -94,27 +103,27 @@ def interrupt_service(a, low):
 
 @hook("_nv031415rm")
 def gpu_mask(a, low):
-    assert a[0] == GPU
+    require(a[0] == GPU)
     return 1
 
 
 @service("PMU class vtable +508")
 def pmu_508(a, low):
-    assert (a[0], a[1], low[2]) == (GPU, PMU, 1), a
+    require((a[0], a[1], low[2]) == (GPU, PMU, 1), a)
     emit("pd")
     return 0
 
 
 @service("MemorySystem+f10")
 def memory_f10(a, low):
-    assert a[0] == GPU
+    require(a[0] == GPU)
     emit("mf")
     return 0
 
 
 @service("GPU+20c8 object +1b8")
 def vbios_1b8(a, low):
-    assert (a[0], a[1]) == (GPU, VBIOS)
+    require((a[0], a[1]) == (GPU, VBIOS))
     emit("vb")
     return 0
 
@@ -126,7 +135,7 @@ q(A00, rodata(0x5ee72c0))
 q(A00 + 8, rodata(0x5ee72d8))
 call("_nv005854rm", A00, CHIP)
 q(A00 + 0x100, F_PMU)
-assert (byte(A00 + 0xf8), byte(A00 + 0xf9)) == (1, 0)
+require((byte(A00 + 0xf8), byte(A00 + 0xf9)) == (1, 0))
 # The object _nv006726rm creates for the class _nv003201rm; PMU+b08 is its
 # base at +8 (_nv051986rm casts it to _nv003215rm).
 cpu.mem_write(IMPL, bytes(0x88))
@@ -136,11 +145,11 @@ q(IMPL + 0x68, IMPL + 0x10)
 q(IMPL + 0x70, IMPL + 8)
 q(IMPL + 0x78, IMPL)
 q(IMPL + 8 + 0x50, F_PMU)
-assert pointer(address_of(by_name["_nv003201rm"]) + 0x10) == text("_nv006348rm")
-assert call("_nv005245rm", IMPL, address_of(by_name["_nv003215rm"])) == (IMPL + 8) & 0xffffffff
+require(pointer(address_of(by_name["_nv003201rm"]) + 0x10) == text("_nv006348rm"))
+require(call("_nv005245rm", IMPL, address_of(by_name["_nv003215rm"])) == (IMPL + 8) & 0xffffffff)
 q(PMU + 0xb08, IMPL + 8)
-assert slot(pointer(IMPL + 8), 0x60) == "_nv004583rm"
-assert slot(pointer(IMPL), 0xd0) == "_nv051835rm"
+require(slot(pointer(IMPL + 8), 0x60) == "_nv004583rm")
+require(slot(pointer(IMPL), 0xd0) == "_nv051835rm")
 # The PMU+c20 object as _nv006738rm leaves it.
 cpu.mem_write(C20, bytes(0x98))
 q(C20 + 0x40, C20)
@@ -163,12 +172,12 @@ q(VBIOS + 0x1b8, vbios_1b8)
 # The boot loader records, as the PMU constructor part _nv051982rm unpacks them.
 call(slot(PMU, 0x370), PMU)
 LOADER_BUNDLE = cpu.reg_read(UC_X86_REG_RAX)
-assert analysis(LOADER_BUNDLE) == BUNDLE_PMU_LOADER
+require(analysis(LOADER_BUNDLE) == BUNDLE_PMU_LOADER)
 for tag, field in ((0x12, 0x17d0), (0x23, 0x17d8)):
     call("_nv017872rm", LOADER_BUNDLE, tag)
-    assert call("_nv017879rm", cpu.reg_read(UC_X86_REG_RAX), PMU + field) == 0
+    require(call("_nv017879rm", cpu.reg_read(UC_X86_REG_RAX), PMU + field) == 0)
 call(slot(ACR, 0x2d0), ACR)
-assert analysis(cpu.reg_read(UC_X86_REG_RAX)) == BUNDLE_UNLOAD
+require(analysis(cpu.reg_read(UC_X86_REG_RAX)) == BUNDLE_UNLOAD)
 BOUND_UNLOAD = {
     "OBJACR": (ACR, {0x130: "_nv016972rm", 0x150: "_nv016745rm", 0x158: "_nv016730rm",
                      0x2d0: "_nv016853rm", 0x370: "_nv016945rm", 0x1d0: "_nv016927rm"}),
@@ -185,18 +194,18 @@ BOUND_UNLOAD = {
 bound_unload = {}
 for label, (base, slots) in BOUND_UNLOAD.items():
     for offset, function in slots.items():
-        assert slot(base, offset) == function, (label, hex(offset), slot(base, offset))
+        require(slot(base, offset) == function, (label, hex(offset), slot(base, offset)))
         bound_unload[f"{label}+{offset:#x}"] = function
-assert slot(pointer(pointer(F_PMU + 0x5d8)), 0xd0) == "_nv028831rm"
+require(slot(pointer(pointer(F_PMU + 0x5d8)), 0xd0) == "_nv028831rm")
 # The image, prepared as the constructor _nv016731rm does for a GV100
 # (OBJACR+38b and +37b clear: type 6 into OBJACR+3c0).
-assert (byte(ACR + 0x38b), byte(ACR + 0x37b), byte(ACR + 0x391), byte(ACR + 0x390)) == (0, 0, 0, 0)
+require((byte(ACR + 0x38b), byte(ACR + 0x37b), byte(ACR + 0x391), byte(ACR + 0x390)) == (0, 0, 0, 0))
 UNLOADABLE = {}
 for fuse in (0, 0x100000):
     state["reads"] = {0x10ac08: [fuse]}
     saved_acr = bytes(cpu.mem_read(ACR + 0x3c0, 0x70))
     del trace[:]
-    assert call("_nv016905rm", GPU, ACR, 6, ACR + 0x3c0) == 0
+    require(call("_nv016905rm", GPU, ACR, 6, ACR + 0x3c0) == 0)
     PREPARE_EVENTS = list(trace)
     UNLOADABLE[fuse] = loaded_state()
     cpu.mem_write(ACR + 0x3c0, saved_acr)
@@ -286,16 +295,17 @@ def unload_case(reads=None, checks=(), entry="_nv016962rm", **changes):
 track(True)
 before = set(executed)
 status, DEFAULT_EVENTS = unload_case()
-assert status == 0, status
+require(status == 0, status)
 UNLOAD_EXECUTED = sorted(executed - before)
 track(False)
 UNLOAD_IMAGE = next(bytes(cpu.mem_read(backing, 0x1800)) for backing, size, base in state["ranges"]
                     if base == DMA)
+CHECK_MODE = "--check" in sys.argv
 out = ROOT / "target/gpu-stage"
-(out / "original-acr-unload-image-gv100.bin").write_bytes(UNLOAD_IMAGE)
+write_or_check_bytes(out / "original-acr-unload-image-gv100.bin", UNLOAD_IMAGE, check=CHECK_MODE)
 DESCRIPTOR_WORDS = [token.split(":")[2] for token in DEFAULT_EVENTS if token.startswith("w:10a1c4:")]
 LOADER_WORDS = [token for token in DEFAULT_EVENTS if token.startswith("w:10a184:")]
-assert len(DESCRIPTOR_WORDS) == 21 and len(LOADER_WORDS) == 128
+require(len(DESCRIPTOR_WORDS) == 21 and len(LOADER_WORDS) == 128)
 
 # ------------------------------------------------------------------ the wrapper
 for changes in (dict(g91d=1), dict(g69e4=1), dict(g69e4=1, o1eb=1), dict(g69e4=2), dict(v2d8=1),
@@ -371,23 +381,23 @@ for mailbox in (1, 0xb, 0xff):
 # when +100 (_nv016960rm) leaves OBJACR+37b clear. That needs the PMU feature
 # bytes of PMU+330 (_nv052503rm on a GV100, called by the PMU constructor
 # _nv051986rm), which no unload case reads; they are applied here only.
-assert slot(PMU, 0x330) == "_nv052503rm" and slot(ACR, 0x100) == "_nv016960rm"
+require(slot(PMU, 0x330) == "_nv052503rm" and slot(ACR, 0x100) == "_nv016960rm")
 for fuse in list(UNLOADABLE):
     restore_loaded(UNLOADABLE[fuse])
     call("_nv052503rm", GPU, PMU)
-    assert byte(PMU + 0x43c) == 1
+    require(byte(PMU + 0x43c) == 1)
     UNLOADABLE[fuse] = loaded_state()
 oracle_rows, urows = urows, []
 TRACED_REGION = transcript_reads(37715, 37722)[0x100cd4]
 status, PREINIT_EMPTY = unload_case(reads={0x100cd4: TRACED_REGION}, entry="_nv016961rm")
-assert status == 0 and byte(ACR + 0x37b) == 0
-assert [token for token in PREINIT_EMPTY if token[:2] in ("r:", "w:")] == transcript_tokens(
-    37715, 37722), PREINIT_EMPTY
+require(status == 0 and byte(ACR + 0x37b) == 0)
+require([token for token in PREINIT_EMPTY if token[:2] in ("r:", "w:")] == transcript_tokens(
+    37715, 37722), PREINIT_EMPTY)
 status, PREINIT_SET = unload_case(entry="_nv016961rm")
-assert status == 0 and PREINIT_SET == DEFAULT_EVENTS
+require(status == 0 and PREINIT_SET == DEFAULT_EVENTS)
 status, PREINIT_FAILED = unload_case(reads={0x10a100: [0x10, 0]}, checks=(0x65,),
                                      entry="_nv016961rm")
-assert status == 0x65
+require(status == 0x65)
 PREINIT = {
     "body": "_nv016961rm (OBJACR PreInitLocked, stage thunk _nv004038rm): OBJACR+108 "
             "_nv016733rm and +118 _nv016735rm (constant zero), +100 _nv016960rm, then "
@@ -405,7 +415,7 @@ PREINIT = {
 }
 urows = oracle_rows
 oracle = "\n".join(urows) + "\n"
-(out / "original-acr-unload.txt").write_text(oracle)
+write_or_check_text(out / "original-acr-unload.txt", oracle, check=CHECK_MODE)
 report = {
     "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,
     "environment": "tools/check_gpu_acr_load_binary.py executed unchanged up to the end of its "
@@ -434,7 +444,7 @@ report = {
     "scope": "Original GV100 OBJACR Unload after the original Load in one emulated state. "
              "Register values, time, the system-memory descriptor and the listed cross-object "
              "services are fixture-supplied; no hardware executed."}
-(ROOT / "reports/gpu-acr-unload-original.json").write_text(json.dumps(report, indent=2) + "\n")
+write_or_check_json(ROOT / "reports/gpu-acr-unload-original.json", report, check=CHECK_MODE)
 print(f"{len(urows)} original ACR unload cases; PreInit with region 1 set runs the same "
       f"unlock ({len(PREINIT_SET)} events); image sha256 "
       f"{report['unload_image']['sha256']}; oracle sha256 {report['oracle_sha256']}")

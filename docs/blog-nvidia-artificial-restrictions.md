@@ -1,6 +1,6 @@
 # You Paid for the Silicon. NVIDIA's Driver Locked It Away.
 
-*Inside `nv-kernel.o_binary`: every artificial restriction NVIDIA built into driver 580.178.04 — and how we reversed and unlocked them in [`QuixiAI/nvdriver`](https://github.com/QuixiAI/nvdriver).*
+*Inside `nv-kernel.o_binary`: every artificial restriction NVIDIA built into driver 580.178.04 — and how we reversed and unlocked them in [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).*
 
 ---
 
@@ -8,7 +8,7 @@ If you bought a flagship consumer GPU like an RTX 3090, 4090, or 5090 — or bui
 
 You can't.
 
-When we built **[`QuixiAI/nvdriver`](https://github.com/QuixiAI/nvdriver)** — a clean-room `#![no_std]` Rust reconstruction of NVIDIA's Linux kernel driver (`580.178.04`) — we didn't just reimplement the hardware protocols. We systematically reverse-engineered NVIDIA's closed-source kernel binary (`nv-kernel.o_binary`, ELF64 x86_64, SHA-256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) to see what it was actually doing under the hood.
+When we built **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)** — a clean-room `#![no_std]` Rust reconstruction of NVIDIA's Linux kernel driver (`580.178.04`) — we didn't just reimplement the hardware protocols. We systematically reverse-engineered NVIDIA's closed-source kernel binary (`nv-kernel.o_binary`, ELF64 x86_64, SHA-256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) to see what it was actually doing under the hood.
 
 What we uncovered is not a handful of obscure hardware errata. It is a **deliberate, centralized software-locking system** designed to segment the market by crippling features your GPU's silicon already supports:
 
@@ -18,9 +18,9 @@ What we uncovered is not a handful of obscure hardware errata. It is a **deliber
 - **Detecting your VM, your cloud provider, and running a 20-minute throttle timer:** The driver inspects CPUID for hypervisors like KVM (`KVMKVMKVM`), enforces a hardcoded per-cloud-provider PCI ID allowlist, blocks P2P inside VFIO virtual machines unless you paid for a Quadro, and runs hardcoded 20-minute and 24-hour timers that deliberately throttle unlicensed virtual GPUs.
 - **Capping video encoding & quietly downgrading consumer cards:** The kernel driver strips brand capabilities to feed consumer NVENC session caps, hides encoder telemetry, masks OpenGL/workstation capabilities, skips PCIe tuning, disables a performance mode, and strips frame-sync support on GeForce cards.
 
-**The takeaway is simple:** NVIDIA was artificially limiting what your hardware can do in software — and you can use **[`QuixiAI/nvdriver`](https://github.com/QuixiAI/nvdriver)** to bypass those limitations. `nvdriver` is a drop-in, clean-room Rust driver that runs unmodified CUDA, PyTorch, cuDNN, NCCL, `llama.cpp`, and H.264/HEVC video encode/decode at **bit-for-bit 0-diff parity** with stock 580.178.04 — with every single one of those artificial software locks removed.
+**The takeaway is simple:** NVIDIA was artificially limiting what your hardware can do in software — and you can use **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)** to bypass those limitations. `nvdriver` is a drop-in, clean-room Rust driver that runs unmodified CUDA, PyTorch, cuDNN, NCCL, `llama.cpp`, and H.264/HEVC video encode/decode at **bit-for-bit 0-diff parity** with stock 580.178.04 — with every single one of those artificial software locks removed.
 
-Below are the exact receipts from inside `nv-kernel.o_binary` (every function symbol, memory address, `.rodata` table, and disassembly snippet), followed by how we reversed and verified it side-by-side against NVIDIA's own driver (full technical appendix: [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/QuixiAI/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md)).
+Below are the exact receipts from inside `nv-kernel.o_binary` (every function symbol, memory address, `.rodata` table, and disassembly snippet), followed by how we reversed and verified it side-by-side against NVIDIA's own driver (full technical appendix: [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/nvdriver/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md)).
 
 ---
 
@@ -213,13 +213,13 @@ That era doesn't have to continue.
 With modern reverse engineering, CPU-emulated binary oracles, and disposable VFIO test harnesses, a clean-room, open-source Rust kernel driver can match NVIDIA's exact hardware behavior **down to the bit** — while refusing to enforce a single artificial software lock. You don't have to sacrifice CUDA, PyTorch, cuDNN, NCCL, `llama.cpp`, or hardware video acceleration to escape vendor gating: `nvdriver` runs the exact same unmodified userspace stack you already use, just without the artificial handcuffs.
 
 ### What You Can Do Today
-- **Try or inspect the code:** Check out **[`github.com/QuixiAI/nvdriver`](https://github.com/QuixiAI/nvdriver)** — it is live, buildable, and verified end-to-end on 8× Tesla V100-SXM2-32GB (256 GiB VRAM), with Maxwell, Pascal, and Turing–Blackwell HALs & GSP-RM paths ported and verified offline against `nv-kernel.o_binary` in Unicorn.
-- **Read the full forensic audit:** Every hex dump, symbol, and `.rodata` offset is published in [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/QuixiAI/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md).
+- **Try or inspect the code:** Check out **[`github.com/nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)** — it is live, buildable, and verified end-to-end on 8× Tesla V100-SXM2-32GB (256 GiB VRAM), with Maxwell, Pascal, and Turing–Blackwell HALs & GSP-RM paths ported and verified offline against `nv-kernel.o_binary` in Unicorn.
+- **Read the full forensic audit:** Every hex dump, symbol, and `.rodata` offset is published in [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/nvdriver/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md).
 - **Help bring up more GPUs:** If you have Maxwell, Pascal, Turing, Ampere, Ada, Hopper, or Blackwell silicon (especially RTX 3090 / 4090 / 5090 multi-GPU rigs or display-attached cards), we'd love live hardware test reports and PRs.
 
 If you bought the silicon, you should own what it can do.
 
 ---
 
-*Full REA report with hex dumps and offsets: [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/QuixiAI/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md).*  
-*Source code: [github.com/QuixiAI/nvdriver](https://github.com/QuixiAI/nvdriver).*
+*Full REA report with hex dumps and offsets: [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/nvdriver/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md).*  
+*Source code: [github.com/nvdriver/nvdriver](https://github.com/nvdriver/nvdriver).*

@@ -19,9 +19,15 @@ import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-ARGUMENTS = sys.argv[1:]
+from _gpu_graphics_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
+ARGUMENTS = list(sys.argv[1:])
+_saved_argv = list(sys.argv)
 sys.argv = sys.argv[:1]
-import check_gpu_graphics_load_binary as h  # noqa: E402
+try:
+    import check_gpu_graphics_load_binary as h  # noqa: E402
+finally:
+    sys.argv = _saved_argv
 
 ROOT = h.ROOT
 rows = []
@@ -53,9 +59,9 @@ def produced():
     for number in range(sms if table else 0):
         gpc, tpc, sm, order, physical = (h.d(table + 0x24 * number + offset)
                                          for offset in (0, 4, 8, 0xc, 0x18))
-        assert (sm, order) == (number % 2, number // 2), (number, sm, order)
+        require((sm, order) == (number % 2, number // 2), (number, sm, order))
         if number % 2:
-            assert entries[-1] == f"{gpc:x}:{tpc:x}:{physical:x}"
+            require(entries[-1] == f"{gpc:x}:{tpc:x}:{physical:x}", (gpc, tpc, physical))
         else:
             entries.append(f"{gpc:x}:{tpc:x}:{physical:x}")
     return [",".join(":".join(f"{h.d(records + 0x1f0 * gpc + offset):x}" for offset in RECORD)
@@ -82,7 +88,7 @@ def init(kind="N", **changes):
         return None, None, None, None
     events = h.state["events"]
     start = events.index("stage:_nv033663rm")
-    assert not any(status for name, status in stages.items() if name != "_nv033663rm"), stages
+    require(not any(status for name, status in stages.items() if name != "_nv033663rm"), stages)
     status = stages["_nv033663rm"]
     kept = [event for event in events[start + 1:] if event[0] not in "eAS" or event[1] != ":"]
     query = case["fuse_query"].get(0xff000034, (0, 0))
@@ -97,17 +103,19 @@ def words(tpc, second=4):
     return {0x502608 + 0x8000 * gpc: [count | second << 16] for gpc, count in enumerate(tpc)}
 
 
-def main():
+def main(check=False):
+    rows.clear()
+    FAULTS.clear()
     h.state["real"] = True
     # K: the constants the GPU object's function at +420 returns, and the divisor table.
     status, baseline, events, keys = init("V")
-    assert status == 0
+    require(status == 0, f"init('V') failed: {status}")
     constants = [h.call(h.q(h.GPU + 0x420), h.GPU, index) & 0xffffffff for index in CONSTANTS]
     primes = struct.unpack_from("<16I", h.sections[".rodata"], 0x4ce8a88)
     rows.insert(0, "K;" + " ".join(f"{value:x}" for value in constants) + ";"
                 + " ".join(f"{value:x}" for value in primes))
     # B: OBJBUS+300 _nv018541rm, which fills the GraphicsManager record.
-    assert h.function_at(h.q(h.BUS + 0x300)) == "_nv018541rm"
+    require(h.function_at(h.q(h.BUS + 0x300)) == "_nv018541rm", "unexpected BUS+0x300")
     random = h.Random(0x33193)
     for number in range(24):
         values = ((0x100001, 6, 6, 8, 7) if number == 0 else
@@ -168,7 +176,7 @@ def main():
 
     out = ROOT / "target/gpu-stage"
     oracle = "\n".join(rows) + "\n"
-    (out / "original-graphics-init.txt").write_text(oracle)
+    write_or_check_text(out / "original-graphics-init.txt", oracle, check=check)
     kinds = {}
     for row in rows:
         kinds[row.split(";", 1)[0]] = kinds.get(row.split(";", 1)[0], 0) + 1
@@ -194,11 +202,11 @@ def main():
         "scope": "Original GV100 Graphics InitLocked and the OBJBUS geometry query. The order "
                  "of the InitLocked register accesses has instruction-emulation evidence only "
                  "(lost events in the transcript). No hardware executed."}
-    (ROOT / "reports/gpu-graphics-init-original.json").write_text(json.dumps(report, indent=1) + "\n")
+    write_or_check_json(ROOT / "reports/gpu-graphics-init-original.json", report, check=check)
     print(f"{len(rows)} original Graphics init rows {kinds}; {failed} with a non-zero status; "
           f"registry keys with an effect: {sorted(registry_effects)}")
     print(report["oracle_sha256"])
 
 
 if __name__ == "__main__":
-    main()
+    main(check="--check" in ARGUMENTS)

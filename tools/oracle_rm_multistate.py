@@ -143,7 +143,7 @@ def build_unicorn_world():
     import check_rmapi_binary as crb
 
     if not crb.TRANSCRIPT.exists():
-        alt = Path("/home/geodd/nvidia-driver-rs/target/trace/b3-bar0.txt")
+        alt = Path(__file__).resolve().parents[1] / "target/trace/b3-bar0.txt"
         if alt.exists():
             crb.TRANSCRIPT = alt
 

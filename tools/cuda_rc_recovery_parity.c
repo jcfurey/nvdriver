@@ -18,6 +18,8 @@
  *   cc -O2 -Wall -Wextra tools/cuda_rc_recovery_parity.c -ldl -o target/hardware-hello/cuda-rc-recovery-parity
  */
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -239,10 +241,15 @@ static int run_phase3_child(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc >= 2 && strcmp(argv[1], "--phase3-only") == 0) {
+    int fault_only = 0;
+    if (argc == 2 && strcmp(argv[1], "--phase3-only") == 0) {
         return run_phase3_child();
+    } else if (argc == 2 && strcmp(argv[1], "--fault-only") == 0) {
+        fault_only = 1;
+    } else if (argc > 1) {
+        fprintf(stderr, "usage: %s [--fault-only | --phase3-only]\n", argv[0]);
+        return 2;
     }
-    int fault_only = (argc >= 2 && strcmp(argv[1], "--fault-only") == 0);
 
     signal(SIGALRM, on_alarm);
     alarm(30);
@@ -324,6 +331,13 @@ int main(int argc, char **argv) {
     int fresh_proc_ok = 0;
     uint32_t fresh_proc_digest = 0;
     if (!same_proc_ok) {
+        char self_exe_buf[PATH_MAX];
+        const char *self_exe = argv[0];
+        ssize_t exe_len = readlink("/proc/self/exe", self_exe_buf, sizeof(self_exe_buf) - 1);
+        if (exe_len > 0 && (size_t)exe_len < sizeof(self_exe_buf)) {
+            self_exe_buf[exe_len] = '\0';
+            self_exe = self_exe_buf;
+        }
         int pipefd[2];
         if (pipe(pipefd) == 0) {
             pid_t pid = fork();
@@ -331,18 +345,30 @@ int main(int argc, char **argv) {
                 close(pipefd[0]);
                 dup2(pipefd[1], STDOUT_FILENO);
                 close(pipefd[1]);
-                char *child_argv[] = { argv[0], "--phase3-only", NULL };
-                execv(argv[0], child_argv);
+                char *child_argv[] = { (char *)self_exe, "--phase3-only", NULL };
+                execv(self_exe, child_argv);
                 _exit(127);
             } else if (pid > 0) {
                 close(pipefd[1]);
                 char buf[256];
-                ssize_t n = read(pipefd[0], buf, sizeof(buf) - 1);
+                size_t pos = 0;
+                while (pos + 1 < sizeof(buf)) {
+                    ssize_t n = read(pipefd[0], buf + pos, sizeof(buf) - 1 - pos);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (n == 0) break;
+                    pos += (size_t)n;
+                }
+                buf[pos] = '\0';
                 close(pipefd[0]);
                 int status = 0;
-                waitpid(pid, &status, 0);
-                if (n > 0) {
-                    buf[n] = '\0';
+                pid_t wr;
+                do {
+                    wr = waitpid(pid, &status, 0);
+                } while (wr < 0 && errno == EINTR);
+                if (wr == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 && pos > 0) {
                     int ok_val = 0, rc_val = -1;
                     unsigned int dig_val = 0;
                     if (sscanf(buf, "CHILD_PHASE3 ok=%d rc=%d digest=0x%x",

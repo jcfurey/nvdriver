@@ -137,3 +137,18 @@ unsigned fixture_acpi_checks(void)
 /* Multi-owner identity fixture restores the primary device used by optional
  * allocation/removal injection; it does not alter any real PCI device. */
 void fixture_fifo_restore_pci(void *pci){mock_pci=(struct nv_rs_pci*)pci;}
+static bool fifo_irq_locked;
+unsigned long nv_rs_pci_fifo_irq_lock(struct nv_rs_pci *pci)
+{
+    assert(pci != NULL);
+    assert(!fifo_irq_locked);
+    fifo_irq_locked = true;
+    return 0x51a7UL;
+}
+void nv_rs_pci_fifo_irq_unlock(struct nv_rs_pci *pci, unsigned long flags)
+{
+    assert(pci != NULL);
+    assert(fifo_irq_locked);
+    assert(flags == 0x51a7UL);
+    fifo_irq_locked = false;
+}

@@ -28,6 +28,8 @@ class GspOracleTests(unittest.TestCase):
             "src/nvidia/inc/kernel/gsp/gsp_fw_wpr_meta.h",
             "src/nvidia/interface/vgpu/rpc_global_enums.h",
             "src/nvidia/interface/gmcapi/gmcapi_base.h",
+            "src/nvidia/interface/gmcapi/gmcapi_system_info.h",
+            "src/nvidia/interface/gmcapi/gmcapi_gsp_config.h",
         ]
 
     def write_tree(self):
@@ -78,16 +80,27 @@ class GspOracleTests(unittest.TestCase):
         self.assertEqual(result["header_sha256"], expected)
         self.assertEqual(result["diffs"][0]["field"], "sizeof_gmcapi_header")
 
-    def test_wrong_release_cannot_pass_the_620_70_06_gate(self):
+    def test_both_620_patch_releases_pass_the_gate(self):
+        self.write_tree()
+        for version in ("620.70.06", "620.73.04"):
+            (self.root / "version.mk").write_text(
+                f"NVIDIA_VERSION = {version}\n", encoding="utf-8"
+            )
+            rc, result = self.run_oracle(oracle.EXPECTED_RUST)
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(result["status"], "passed")
+            self.assertEqual(result["source_version"], version)
+
+    def test_unsupported_release_is_skipped(self):
         self.write_tree()
         (self.root / "version.mk").write_text(
-            "NVIDIA_VERSION = 620.73.04\n", encoding="utf-8"
+            "NVIDIA_VERSION = 619.99.99\n", encoding="utf-8"
         )
         rc, result = self.run_oracle(oracle.EXPECTED_RUST)
         self.assertEqual(rc, 2)
         self.assertEqual(result["status"], "skipped")
-        self.assertEqual(result["source_version"], "620.73.04")
-        self.assertIn("expected NVIDIA_VERSION 620.70.06", result["error"])
+        self.assertEqual(result["source_version"], "619.99.99")
+        self.assertIn("expected NVIDIA_VERSION 620.70.06 or 620.73.04", result["error"])
 
 
 if __name__ == "__main__":

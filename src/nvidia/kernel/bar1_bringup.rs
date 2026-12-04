@@ -229,6 +229,10 @@ impl bar1_setup::Io for Bar1Io<'_> {
         if offset & 3 != 0 || bytes.len() & 3 != 0 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        let len = u32::try_from(bytes.len()).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        if offset.checked_add(len).is_none() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         for (index, word) in bytes.chunks_exact(4).enumerate() {
             let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
             bar2_setup::Io::bar2_write32(self, offset + 4 * index as u32, value)?;
@@ -238,6 +242,9 @@ impl bar1_setup::Io for Bar1Io<'_> {
     fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
         if offset & 3 != 0 || bytes & 3 != 0 {
             return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if offset.checked_add(bytes).is_none() {
+            return Err(NvStatus::INVALID_ARGUMENT);
         }
         let word = u32::from_le_bytes([value; 4]);
         let mut done = 0;
@@ -343,21 +350,30 @@ pub(crate) fn not_run(pci: *mut c_void) {
 /// were equal.
 fn proof(io: &mut Bar1Io<'_>, page: u64, bar2: u32) -> Result<bool, NvStatus> {
     let saved = io.pramin(page, None)?;
-    io.bar1_write(0, WORD_BAR1)?;
-    bar2_setup::flush_bus(io).map_err(|_| bar2_setup::TIMEOUT)?;
-    let through_bar2 = bar2_setup::Io::bar2_read32(io, bar2)?;
-    io.note(NOTE_BAR1_TO_BAR2, through_bar2);
-    let through_pramin = io.pramin(page, None)?;
-    io.note(NOTE_BAR1_TO_PRAMIN, through_pramin);
-    bar2_setup::Io::bar2_write32(io, bar2, WORD_BAR2)?;
-    bar2_setup::flush_bus(io).map_err(|_| bar2_setup::TIMEOUT)?;
-    let through_bar1 = io.bar1_read(0)?;
-    io.note(NOTE_BAR2_TO_BAR1, through_bar1);
-    io.pramin(page, Some(WORD_PRAMIN))?;
-    let after_pramin = io.bar1_read(0)?;
-    io.note(NOTE_PRAMIN_TO_BAR1, after_pramin);
-    io.pramin(page, Some(saved))?;
-    Ok(through_bar2 == WORD_BAR1 && through_bar1 == WORD_BAR2)
+    let outcome = (|| -> Result<bool, NvStatus> {
+        io.bar1_write(0, WORD_BAR1)?;
+        bar2_setup::flush_bus(io).map_err(|_| bar2_setup::TIMEOUT)?;
+        let through_bar2 = bar2_setup::Io::bar2_read32(io, bar2)?;
+        io.note(NOTE_BAR1_TO_BAR2, through_bar2);
+        let through_pramin = io.pramin(page, None)?;
+        io.note(NOTE_BAR1_TO_PRAMIN, through_pramin);
+        bar2_setup::Io::bar2_write32(io, bar2, WORD_BAR2)?;
+        bar2_setup::flush_bus(io).map_err(|_| bar2_setup::TIMEOUT)?;
+        let through_bar1 = io.bar1_read(0)?;
+        io.note(NOTE_BAR2_TO_BAR1, through_bar1);
+        io.pramin(page, Some(WORD_PRAMIN))?;
+        let after_pramin = io.bar1_read(0)?;
+        io.note(NOTE_PRAMIN_TO_BAR1, after_pramin);
+        Ok(through_bar2 == WORD_BAR1 && through_bar1 == WORD_BAR2)
+    })();
+    let restored = io.pramin(page, Some(saved));
+    match outcome {
+        Ok(matched) => {
+            restored?;
+            Ok(matched)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Runs the option on the bound BAR2 space of `plan`. `Ok` only when the
@@ -472,10 +488,18 @@ pub(crate) fn run(
         note(NOTE_RESULT, RESULT_INPUTS);
         return Err(-5);
     }
-    let master_was_on = io
-        .registers
-        .read32(PCI_COMMAND)
-        .is_ok_and(|cmd| cmd & PCI_BUS_MASTER != 0);
+    let master_was_on = match io.registers.read32(PCI_COMMAND) {
+        Ok(cmd) if cmd != u32::MAX => cmd & PCI_BUS_MASTER != 0,
+        _ => {
+            let _ = io.registers.write32(FLUSH_ADDRESS_REGISTER, saved_flush);
+            let _ = dma.unmap(&flush_backing, &flush_mapping);
+            let _ = dma.release(&flush_backing);
+            let _ = dma.close_in_place();
+            note(NOTE_STAGE, STAGE_INPUTS | 1);
+            note(NOTE_RESULT, RESULT_INPUTS);
+            return Err(-5);
+        }
+    };
     if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
         let _ = io.registers.write32(FLUSH_ADDRESS_REGISTER, saved_flush);
         let _ = dma.unmap(&flush_backing, &flush_mapping);
@@ -708,21 +732,25 @@ pub(crate) fn run_runtime_hold(
     let mapped_va = if space.instance_block_zero(&mut io, plan).is_ok()
         && space.init(&mut io, plan) == Ok(NvStatus::OK)
     {
-        let map_bytes = IDENTITY_BYTES.min(aperture / 2);
-        let mapped = space
-            .map(
-                &mut io,
-                plan,
-                Mapping {
-                    address: 0,
-                    bytes: map_bytes,
-                    page: PageSize::Huge,
-                    downward: false,
-                    read_only: false,
-                },
-            )
-            .ok()
-            .and_then(Result::ok);
+        let map_bytes = IDENTITY_BYTES.min(aperture / 2) & !0x1f_ffff;
+        let mapped = if map_bytes != 0 {
+            space
+                .map(
+                    &mut io,
+                    plan,
+                    Mapping {
+                        address: 0,
+                        bytes: map_bytes,
+                        page: PageSize::Huge,
+                        downward: false,
+                        read_only: false,
+                    },
+                )
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
         io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
         unsafe {
             crate::rmapi_node::activate_runtime(

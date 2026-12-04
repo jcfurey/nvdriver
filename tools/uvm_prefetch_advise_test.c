@@ -105,11 +105,26 @@ int main(int argc, char **argv) {
     const char *bdf = "";
     const char *mode = "full";
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--mode") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for --mode (expected full, prefetched-only, or unprefetched-only)\n");
+                return 2;
+            }
             mode = argv[++i];
-        } else if (argv[i][0] != '-') {
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "unknown option: %s\n", argv[i]);
+            return 2;
+        } else if (bdf[0] != '\0') {
+            fprintf(stderr, "unexpected extra positional argument: %s\n", argv[i]);
+            return 2;
+        } else {
             bdf = argv[i];
         }
+    }
+    if (strcmp(mode, "full") != 0 && strcmp(mode, "prefetched-only") != 0 &&
+        strcmp(mode, "unprefetched-only") != 0) {
+        fprintf(stderr, "unknown --mode '%s' (expected full, prefetched-only, or unprefetched-only)\n", mode);
+        return 2;
     }
 
     void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);

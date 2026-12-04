@@ -50,6 +50,8 @@ from pathlib import Path
 import struct
 import warnings
 
+from _binary_path import resolve_580_binary
+
 warnings.filterwarnings("ignore", category=UserWarning)
 from elftools.elf.elffile import ELFFile  # noqa: E402
 from unicorn import (UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE,  # noqa: E402
@@ -61,7 +63,12 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10,  # 
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+ORIGINAL = resolve_580_binary()
+
+
+def _require(condition, message=None):
+    if not condition:
+        raise AssertionError(message if message is not None else "BAR2 setup oracle check failed")
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TRANSCRIPT = ROOT / "target/trace/b3-bar0.txt"
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
@@ -94,13 +101,13 @@ EXPECTED = {"KernelBus": {"0x110": "_nv039594rm", "0x138": "_nv039638rm", "0x140
             "OBJBUS": {"0x268": "_nv018613rm"}}
 
 raw = ORIGINAL.read_bytes()
-assert hashlib.sha256(raw).hexdigest() == DIGEST
+_require(hashlib.sha256(raw).hexdigest() == DIGEST)
 bindings = json.loads((ROOT / "reports/gv100-engine-hal-bindings.json").read_text())
-assert bindings["original_sha256"] == DIGEST
+_require(bindings["original_sha256"] == DIGEST)
 tables = {entry["class_label"]: entry["hal_slots"] for entry in bindings["classes"]}
 for label, slots in EXPECTED.items():
     for slot, function in slots.items():
-        assert tables[label][slot]["function"] == function, (label, slot)
+        _require(tables[label][slot]["function"] == function, (label, slot))
 
 with ORIGINAL.open("rb") as stream:
     elf = ELFFile(stream)
@@ -140,7 +147,7 @@ for name, blob in relocations.items():
         elif kind == 10:
             struct.pack_into("<I", data, offset, target + addend)
         else:
-            assert kind == 11, kind
+            _require(kind == 11, kind)
             struct.pack_into("<i", data, offset, target + addend)
 
 
@@ -187,7 +194,7 @@ def wb(address, value):
 def allocate(size, fill=0):
     address = state["heap"]
     state["heap"] += (size + 0x1f) & ~0xf
-    assert state["heap"] < HEAP + HEAP_SIZE
+    _require(state["heap"] < HEAP + HEAP_SIZE)
     cpu.mem_write(address, bytes([fill]) * size)
     return address
 
@@ -211,7 +218,7 @@ def call(target, *arguments, stack=()):
     for number, value in enumerate(stack):
         wq(rsp + 8 + 8 * number, value)
     cpu.emu_start(target if isinstance(target, int) else by_name[target], STOP)
-    assert cpu.reg_read(UC_X86_REG_RIP) == STOP, target
+    _require(cpu.reg_read(UC_X86_REG_RIP) == STOP, target)
     return cpu.reg_read(UC_X86_REG_RAX)
 
 
@@ -233,7 +240,7 @@ def emit(token):
 def translate(offset):
     """BAR2 offset to framebuffer address through the tables in the framebuffer model."""
     entry = state["fb"].get(q(BUS + 0x4618) + (offset >> 12) * 8, 0)
-    assert entry & 1, hex(offset)
+    _require(entry & 1, hex(offset))
     return ((entry >> 8) << 12) + (offset & 0xfff)
 
 
@@ -243,7 +250,7 @@ def pop(name, default):
 
 
 def read_register(a):
-    assert (a[0], a[1] & 0xffffffff, a[2] & 0xffffffff) == (GPU + 0x4120, 0, 0)
+    _require((a[0], a[1] & 0xffffffff, a[2] & 0xffffffff) == (GPU + 0x4120, 0, 0))
     offset = a[3] & 0xffffffff
     if offset == 0x1700:
         value = state["window"]
@@ -256,7 +263,7 @@ def read_register(a):
     elif offset == 0x100c80:
         value = pop("mmu", 0x208001)
     else:
-        assert 0x700000 <= offset < 0x800000, hex(offset)
+        _require(0x700000 <= offset < 0x800000, hex(offset))
         value = state["fb"].get(((state["window"] & 0xffffff) << 16) + offset - 0x700000, 0)
         state["pramin_reads"] += 1
         if state["pramin_reads"] == state["case"]["corrupt_pramin"]:
@@ -266,7 +273,7 @@ def read_register(a):
 
 
 def write_register(a):
-    assert (a[0], a[1] & 0xffffffff, a[2] & 0xffffffff) == (GPU + 0x4120, 0, 0)
+    _require((a[0], a[1] & 0xffffffff, a[2] & 0xffffffff) == (GPU + 0x4120, 0, 0))
     offset, value = a[3] & 0xffffffff, a[4] & 0xffffffff
     if offset == 0x1700:
         state["window"] = value
@@ -275,14 +282,14 @@ def write_register(a):
     elif 0x700000 <= offset < 0x800000:
         state["fb"][((state["window"] & 0xffffff) << 16) + offset - 0x700000] = value
     else:
-        assert offset in (0x70000, 0x100cb8, 0x100cec, 0x100cbc), hex(offset)
+        _require(offset in (0x70000, 0x100cb8, 0x100cec, 0x100cbc), hex(offset))
     emit(f"w:{offset:x}:{value:x}")
     return 0
 
 
 def bar2_access(emu, access, address, size, value, unused):
     offset = address - BAR2
-    assert size == 4, (hex(offset), size)
+    _require(size == 4, (hex(offset), size))
     if access == UC_MEM_WRITE:
         state["fb"][translate(offset)] = value & 0xffffffff
         emit(f"W:{offset:x}:{value & 0xffffffff:x}")
@@ -298,10 +305,10 @@ def bar2_access(emu, access, address, size, value, unused):
 def copy(a):
     destination, source, size = a[0], a[1], a[2] & 0xffffffff
     data = bytes(cpu.mem_read(source, size))
-    assert not BAR2 <= source < BAR2 + BAR2_SIZE
+    _require(not BAR2 <= source < BAR2 + BAR2_SIZE)
     if BAR2 <= destination < BAR2 + BAR2_SIZE:
         # The original copies page-table entries bytewise; record 32-bit words.
-        assert size % 4 == 0
+        _require(size % 4 == 0)
         for position in range(0, size, 4):
             word = struct.unpack_from("<I", data, position)[0]
             offset = destination - BAR2 + position
@@ -312,7 +319,7 @@ def copy(a):
 
 
 def fill(a):
-    assert not BAR2 <= a[0] < BAR2 + BAR2_SIZE
+    _require(not BAR2 <= a[0] < BAR2 + BAR2_SIZE)
     cpu.mem_write(a[0], bytes([a[1] & 0xff]) * (a[2] & 0xffffffff))
     return a[0]
 
@@ -338,13 +345,13 @@ def next_gpu(a):
 
 
 def timeout_start(a):
-    assert a[0] == GPU + 0x1e08
+    _require(a[0] == GPU + 0x1e08)
     emit(f"ts:{a[3] & 0xffffffff:x}")
     return 0
 
 
 def timeout_check(a):
-    assert a[0] == GPU + 0x1e08
+    _require(a[0] == GPU + 0x1e08)
     status = pop("check", 0)
     emit(f"tc:{a[2] & 0xffffffff:x}:{status:x}")
     return status
@@ -356,7 +363,7 @@ def thread_reset(a):
 
 
 def map_pci(a):
-    assert (a[0], a[4]) == (GPU, BUS + 0x7c48)
+    _require((a[0], a[4]) == (GPU, BUS + 0x7c48))
     emit(f"m:{a[1]:x}:{a[2]:x}")
     wq(a[4], BAR2)
     return 0
@@ -389,7 +396,7 @@ def map_descriptor(descriptor, flags):
 def unmap_descriptor(a):
     """_nv043773rm with flags 0: write-combine flush, the mapping stays cached, then the
     original flush of KernelBus+4a8 with the aperture flag of _nv039418rm."""
-    assert a[2] & 0xffffffff == 0
+    _require(a[2] & 0xffffffff == 0)
     emit("f")
     state["cached"].add(a[1])
     nested("_nv039418rm", [BUS, 2], lambda flag: nested(
@@ -435,7 +442,7 @@ HANDLERS = {
     "os_mem_set": fill, "os_mem_copy": copy,
     "os_flush_cpu_write_combine_buffer": lambda a: emit("f") or 0,
 }
-assert set(HOOKED) <= set(HANDLERS)
+_require(set(HOOKED) <= set(HANDLERS))
 
 
 def install(address, handler):
@@ -506,7 +513,7 @@ def prepare(case):
         call(binder, target, CHIP, RM)
     for label, base in (("KernelBus", BUS), ("KernelGmmu", MMU), ("OBJBUS", OBUS)):
         for slot, function in EXPECTED[label].items():
-            assert q(base + int(slot, 16)) == by_name[function], (label, slot)
+            _require(q(base + int(slot, 16)) == by_name[function], (label, slot))
     # Page-table format: the steps of the KernelGmmu constructor _nv040666rm for version 2.
     family = allocate(0x530)
     wq(MMU + 0x4b0, family)
@@ -517,7 +524,7 @@ def prepare(case):
     call(q(MMU + 0x1a8), MMU, family + 0x210, 2, MMU + 0x4f8)
     call(q(MMU + 0x1a0), MMU, family + 0x310, 2, MMU + 0x502, 0)
     call(q(MMU + 0x188), MMU, family + 0x310, 2)
-    assert call("_nv040782rm", MMU) == 0
+    _require(call("_nv040782rm", MMU) == 0)
     call(q(MMU + 0x1c8), GPU, MMU)
     for offset, target in ((0x1f80, BUS), (0x1f90, MMU), (0x1ed0, MEMMGR), (0x1ec8, KMEMSYS),
                            (0x1f78, OBUS), (0x1fb0, DMA)):
@@ -546,7 +553,7 @@ def prepare(case):
     relative = (q(BUS + 0x4608), q(BUS + 0x4618), q(cursor))
     # _nv043997rm relocates the instance block and creates its descriptor.
     slot = allocate(8)
-    assert call("_nv043694rm", slot, GPU, 0x1000, 0x1000, 1, 2, stack=(2, 0)) & 0xffffffff == 0
+    _require(call("_nv043694rm", slot, GPU, 0x1000, 0x1000, 1, 2, stack=(2, 0)) & 0xffffffff == 0)
     call("_nv043698rm", q(slot), 2, case["reserved_base"] + 0x1000, 0x1000)
     wq(BUS + 0x4628, q(slot))
     wq(BUS + 0x4620, case["reserved_base"] + 0x1000)
@@ -566,7 +573,7 @@ def run(name, **changes):
     case = {key: list(value) if isinstance(value, list) else value for key, value in case.items()}
     relative = prepare(case)
     status = call("_nv039592rm", GPU, BUS) & 0xffffffff
-    assert not state["continuations"]
+    _require(not state["continuations"])
     layout = (*relative, q(BUS + 0x4620), q(BUS + 0x4608), q(BUS + 0x4618), q(BUS + 0x4600),
               d(BUS + 0x4678), d(BUS + 0x4680))
     events = list(state["events"])
@@ -581,15 +588,15 @@ hook = cpu.hook_add(UC_HOOK_CODE, record_function, begin=BASES[".text"],
 # Coverage of original functions is recorded on one small case; the hook is then removed.
 status, events, layout = run("small")
 cpu.hook_del(hook)
-assert status == 0 and not any(token.startswith("e:") for token in events)
+_require(status == 0 and not any(token.startswith("e:") for token in events))
 rows.clear()
 
 # The physical V100 inputs of 0000:b3:00.0 (see the transcript comparison below).
 status, physical, layout = run("v100", visible_limit=0x1ffffff, rm_limit=0xffffff,
                                hidden_base=0x2000000, hidden_limit=0xa090fff)
-assert status == 0 and not any(token.startswith("e:") for token in physical)
-assert layout == (0x2000, 0x6000, 0x57000, 0x7fffa1000, 0x7fffa2000, 0x7fffa6000, 0xa090fff, 4,
-                  81), [hex(value) for value in layout]
+_require(status == 0 and not any(token.startswith("e:") for token in physical))
+_require(layout == (0x2000, 0x6000, 0x57000, 0x7fffa1000, 0x7fffa2000, 0x7fffa6000, 0xa090fff, 4,
+                  81), [hex(value) for value in layout])
 # BAR2 accesses of the same interval in the full trace of all mappings
 # (reports/original-mmiotrace-b3-first/mmiotrace.txt lines 30853165-30853348, BAR2 at
 # 0x39a800000000). The three entry stores are byte copies the tracer logged without values.
@@ -598,9 +605,9 @@ PHYSICAL_BAR2 = ["W:fb5d48", "W:fb5d4c", "W:fae000", "W:fae004", "R:fa9000:0", "
                  "R:4:abcdabdd", "R:8:abcdabdd", "R:c:abcdabdd", "R:fa9000:0", "W:fae000",
                  "W:fae004", "R:fa9000:0"]
 through_bar2 = [token for token in physical if token[0] in "RW"]
-assert len(through_bar2) == len(PHYSICAL_BAR2)
-assert all(token == seen or token.startswith(seen + ":")
-           for token, seen in zip(through_bar2, PHYSICAL_BAR2)), through_bar2
+_require(len(through_bar2) == len(PHYSICAL_BAR2))
+_require(all(token == seen or token.startswith(seen + ":")
+           for token, seen in zip(through_bar2, PHYSICAL_BAR2)), through_bar2)
 transcript = None
 if TRANSCRIPT.exists():
     expected = [token for token in physical if token[0] in "rw"]
@@ -621,13 +628,13 @@ if TRANSCRIPT.exists():
         token = f"{fields[0].lower()}:{int(fields[1], 16):x}:{int(fields[2], 16):x}"
         if expected[position] != token:
             skipped = expected.index(token, position) - position
-            assert pending == skipped, (107727 + number, pending, skipped)
+            _require(pending == skipped, (107727 + number, pending, skipped))
             gaps.append(skipped)
             position += skipped
             pending = None
         position += 1
         matched += 1
-    assert position == len(expected) and gaps == [52164, 828], (position, len(expected), gaps)
+    _require(position == len(expected) and gaps == [52164, 828], (position, len(expected), gaps))
     transcript = {"lines": "107728-138655", "register_accesses_matched": matched,
                   "level2_cache_service_accesses_not_executed": service,
                   "events_skipped_at_the_two_loss_markers": gaps,
@@ -687,7 +694,7 @@ for block in (0xc07fffa1, 0x40000000, 0xffffffff, 0x80000000, 0):
                  window_cache=0x7fff00000, pages=[], bind=[], flush=[], mmu=[], check=[],
                  corrupt_pramin=0, corrupt_bar2=0))
     state["bar2_block"] = block
-    assert call("_nv039604rm", GPU, BUS, 0) & 0xffffffff == 0
+    _require(call("_nv039604rm", GPU, BUS, 0) & 0xffffffff == 0)
     teardown.append(f"teardown;{block:x};0;;" + " ".join(state["events"]))
 rows += teardown
 

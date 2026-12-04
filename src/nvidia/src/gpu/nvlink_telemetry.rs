@@ -72,6 +72,19 @@ impl NvlinkLinkTelemetry {
     }
 }
 
+/// Reads a 64-bit hardware counter (`HI`/`LO`) without 32-bit rollover tearing.
+fn read_counter64(io: &mut impl RegisterIo, lo_reg: u32, hi_reg: u32) -> Result<u64, NvStatus> {
+    let hi1 = io.read32(hi_reg)?;
+    let lo1 = io.read32(lo_reg)?;
+    let hi2 = io.read32(hi_reg)?;
+    if hi1 == hi2 {
+        Ok(((hi1 as u64) << 32) | (lo1 as u64))
+    } else {
+        let lo2 = io.read32(lo_reg)?;
+        Ok(((hi2 as u64) << 32) | (lo2 as u64))
+    }
+}
+
 /// Reads live state, TX/RX throughput counters, and replay/CRC errors for GV100 link `0..6`.
 pub fn read_gv100_link_telemetry(
     io: &mut impl RegisterIo,
@@ -81,19 +94,24 @@ pub fn read_gv100_link_telemetry(
         return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
     }
     let base = GV100_NVLDL_BASE + (link_id as u32) * GV100_NVLDL_STRIDE;
-    let state_raw = (io.read32(base + NVLDL_TOP_LINK_STATE)? & 0xff) as u8;
-    let tx_lo = io.read32(base + NVLDL_TP_TX_DATA_LO)? as u64;
-    let tx_hi = io.read32(base + NVLDL_TP_TX_DATA_HI)? as u64;
-    let rx_lo = io.read32(base + NVLDL_TP_RX_DATA_LO)? as u64;
-    let rx_hi = io.read32(base + NVLDL_TP_RX_DATA_HI)? as u64;
+    let state_word = io.read32(base + NVLDL_TOP_LINK_STATE)?;
+    if state_word == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
+    let state_raw = (state_word & 0xff) as u8;
+    let tx_kib = read_counter64(io, base + NVLDL_TP_TX_DATA_LO, base + NVLDL_TP_TX_DATA_HI)?;
+    let rx_kib = read_counter64(io, base + NVLDL_TP_RX_DATA_LO, base + NVLDL_TP_RX_DATA_HI)?;
     let tx_err = io.read32(base + NVLDL_TX_ERROR_COUNT)?;
     let rx_err = io.read32(base + NVLDL_RX_ERROR_COUNT)?;
+    if tx_err == u32::MAX || rx_err == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
 
     Ok(NvlinkLinkTelemetry {
         link_id,
         state: NvlinkState::from_raw(state_raw),
-        tx_kib: (tx_hi << 32) | tx_lo,
-        rx_kib: (rx_hi << 32) | rx_lo,
+        tx_kib,
+        rx_kib,
         replay_errors: tx_err & 0xffff,
         crc_flit_errors: rx_err & 0xffff,
     })
@@ -147,5 +165,51 @@ mod tests {
         assert_eq!(out[0].tx_kib, 1024);
         assert_eq!(out[0].rx_kib, 2048);
         assert_eq!(out[0].crc_flit_errors, 1);
+    }
+
+    #[test]
+    fn nvlink_counter64_handles_hi_rollover_and_detects_lost_gpu() {
+        struct RolloverRegs {
+            tx_hi_reads: u32,
+            lost: bool,
+        }
+        impl RegisterIo for RolloverRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.lost {
+                    return Ok(u32::MAX);
+                }
+                let rel = offset.wrapping_sub(GV100_NVLDL_BASE) % GV100_NVLDL_STRIDE;
+                match rel {
+                    NVLDL_TOP_LINK_STATE => Ok(3),
+                    NVLDL_TP_TX_DATA_HI => {
+                        self.tx_hi_reads += 1;
+                        // Roll over from hi=1 to hi=2 between first and second HI read.
+                        Ok(if self.tx_hi_reads == 1 { 1 } else { 2 })
+                    }
+                    NVLDL_TP_TX_DATA_LO => {
+                        // First LO read was before rollover (0xffff_fff0); re-read after rollover is 0x10.
+                        Ok(if self.tx_hi_reads == 1 {
+                            0xffff_fff0
+                        } else {
+                            0x10
+                        })
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        let mut regs = RolloverRegs {
+            tx_hi_reads: 0,
+            lost: false,
+        };
+        let t = read_gv100_link_telemetry(&mut regs, 0).unwrap();
+        assert_eq!(t.tx_kib, (2u64 << 32) | 0x10);
+
+        regs.lost = true;
+        assert_eq!(read_gv100_link_telemetry(&mut regs, 0), Err(NvStatus(0x0f)));
     }
 }

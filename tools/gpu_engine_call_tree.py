@@ -16,11 +16,12 @@ offset computed at run time is not seen.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPORT = Path("/home/geodd/nvidia-driver/analysis-580.178.04/decompiled/kernel-rm-all")
+DEFAULT_ANALYSIS_ROOT = Path("/home/geodd/nvidia-driver/analysis-580.178.04")
 STAGES = ("ConstructEngine", "PreInitLocked", "PreInitUnlocked", "InitLocked", "InitUnlocked",
           "PreLoad", "Load", "PostLoad")
 # Shared services that are not part of an engine's own logic.
@@ -30,84 +31,126 @@ SERVICES = {"_nv047869rm", "_nv047868rm", "_nv047867rm", "_nv046745rm", "_nv0467
             "_nv054115rm", "_nv054117rm", "_nv030608rm", "_nv030522rm"}
 READ, WRITE = "_nv053907rm", "_nv053912rm"
 
-parser = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawTextHelpFormatter)
-parser.add_argument("--depth", type=int, default=8)
-arguments = parser.parse_args()
-exports = {}
-with (EXPORT / "original-symbol-export-map.jsonl").open() as stream:
-    for line in stream:
-        row = json.loads(line)
-        exports[row["name"]] = (row.get("decompiler_output"), row["ELF_size"])
-worklist = json.loads((ROOT / "reports/gpu-stage-engine-worklist.json").read_text())
-bindings = {entry["class_label"]: entry for entry in json.loads(
-    (ROOT / "reports/gv100-engine-hal-bindings.json").read_text())["classes"]}
-texts = {}
+
+def find_export_dir(explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        candidate = explicit
+    else:
+        analysis = Path(os.environ.get("NV_RS_ANALYSIS_ROOT", str(DEFAULT_ANALYSIS_ROOT)))
+        candidate = analysis / "decompiled/kernel-rm-all"
+    if not (candidate / "original-symbol-export-map.jsonl").is_file():
+        raise SystemExit(
+            f"decompiled export map not found under {candidate}; "
+            "pass --export-dir or set NV_RS_ANALYSIS_ROOT"
+        )
+    return candidate
 
 
-def text(name):
-    if name not in texts:
-        path = exports.get(name, (None, 0))[0]
-        texts[name] = (EXPORT / path).read_text() if path else ""
-    return texts[name]
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("--depth", type=int, default=8)
+    parser.add_argument("--export-dir", type=Path, default=None)
+    arguments = parser.parse_args(argv)
+    if arguments.depth < 0:
+        raise SystemExit("--depth must be >= 0")
 
+    export_dir = find_export_dir(arguments.export_dir)
+    exports = {}
+    with (export_dir / "original-symbol-export-map.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            exports[row["name"]] = (row.get("decompiler_output"), row["ELF_size"])
+    worklist = json.loads((ROOT / "reports/gpu-stage-engine-worklist.json").read_text(encoding="utf-8"))
+    bindings = {
+        entry["class_label"]: entry
+        for entry in json.loads(
+            (ROOT / "reports/gv100-engine-hal-bindings.json").read_text(encoding="utf-8")
+        )["classes"]
+    }
+    texts = {}
 
-def walk(root, slots, depth):
-    seen, registers_read, registers_written, unresolved = {}, set(), set(), set()
-    pending = [(root, 0)]
-    while pending:
-        name, level = pending.pop()
-        if name in seen or name in SERVICES or name in (READ, WRITE):
+    def text(name):
+        if name not in texts:
+            path = exports.get(name, (None, 0))[0]
+            texts[name] = (export_dir / path).read_text(encoding="utf-8") if path else ""
+        return texts[name]
+
+    def walk(root, slots, depth):
+        seen, registers_read, registers_written, unresolved = {}, set(), set(), set()
+        pending = [(root, 0)]
+        while pending:
+            name, level = pending.pop()
+            if name in seen or name in SERVICES or name in (READ, WRITE):
+                continue
+            seen[name] = exports.get(name, (None, 0))[1]
+            body = text(name)
+            for helper, found in ((READ, registers_read), (WRITE, registers_written)):
+                for match in re.finditer(helper + r"\([^,]+,0,0,(0x[0-9a-f]+|\d+),", body):
+                    found.add(int(match[1], 0))
+            if level >= depth:
+                continue
+            for callee in re.findall(r"(_nv\d{6}rm)\(", body):
+                if callee != name:
+                    pending.append((callee, level + 1))
+            for offset in re.findall(r"\(\*\*\(code \*\*\)\(param_2 \+ (0x[0-9a-f]+|\d+)\)\)", body):
+                slot = f"{int(offset, 0):#x}"
+                bound = slots.get(slot)
+                if bound:
+                    pending.append((bound["function"], level + 1))
+                else:
+                    unresolved.add(slot)
+        return seen, registers_read, registers_written, unresolved
+
+    classes = {}
+    for engine in worklist["engines"]:
+        label = engine["class_label"]
+        if not engine.get("bodies") or label in classes:
             continue
-        seen[name] = exports.get(name, (None, 0))[1]
-        body = text(name)
-        for helper, found in ((READ, registers_read), (WRITE, registers_written)):
-            for match in re.finditer(helper + r"\([^,]+,0,0,(0x[0-9a-f]+|\d+),", body):
-                found.add(int(match[1], 0))
-        if level >= depth:
-            continue
-        for callee in re.findall(r"(_nv\d{6}rm)\(", body):
-            if callee != name:
-                pending.append((callee, level + 1))
-        for offset in re.findall(r"\(\*\*\(code \*\*\)\(param_2 \+ (0x[0-9a-f]+|\d+)\)\)", body):
-            slot = f"{int(offset, 0):#x}"
-            bound = slots.get(slot)
-            if bound:
-                pending.append((bound["function"], level + 1))
-            else:
-                unresolved.add(slot)
-    return seen, registers_read, registers_written, unresolved
+        slots = bindings.get(label, {}).get("hal_slots", {})
+        via_hal = bindings.get(label, {}).get("stage_bodies_via_hal", {})
+        stages = {}
+        union = {}
+        for stage in STAGES:
+            body = engine["bodies"].get(stage)
+            if not body:
+                continue
+            root = via_hal.get(stage, {}).get("function") or body["body"]
+            seen, reads, writes, unresolved = walk(root, slots, arguments.depth)
+            union.update(seen)
+            stages[stage] = {
+                "root": root,
+                "functions": len(seen),
+                "bytes": sum(seen.values()),
+                "registers_read": [f"{offset:#x}" for offset in sorted(reads)],
+                "registers_written": [f"{offset:#x}" for offset in sorted(writes)],
+                "unresolved_hal_slots": sorted(unresolved, key=lambda s: int(s, 16)),
+            }
+        classes[label] = {
+            "engine_ordinal0": engine["engine_ordinal0"],
+            "load_position0": engine["load_position0"],
+            "stages": stages,
+            "unique_functions": len(union),
+            "unique_bytes": sum(union.values()),
+        }
+    report = {
+        "scope": __doc__.split("\n\n")[2].replace("\n", " "),
+        "depth": arguments.depth,
+        "shared_services_excluded": sorted(SERVICES),
+        "classes": classes,
+    }
+    out = ROOT / "reports/gv100-engine-call-trees.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
+    for label, entry in sorted(classes.items(), key=lambda item: (item[1]["load_position0"] is None,
+                                                                   item[1]["load_position0"] or 0)):
+        writes = sorted({offset for stage in entry["stages"].values()
+                         for offset in stage["registers_written"]}, key=lambda s: int(s, 16))
+        print(f"{entry['load_position0']!s:>4} {str(label):20} functions={entry['unique_functions']:4} "
+              f"bytes={entry['unique_bytes']:7} writes={len(writes):3} {' '.join(writes[:6])}")
 
 
-classes = {}
-for engine in worklist["engines"]:
-    label = engine["class_label"]
-    if not engine.get("bodies") or label in classes:
-        continue
-    slots = bindings.get(label, {}).get("hal_slots", {})
-    via_hal = bindings.get(label, {}).get("stage_bodies_via_hal", {})
-    stages = {}
-    union = {}
-    for stage in STAGES:
-        body = engine["bodies"].get(stage)
-        if not body:
-            continue
-        root = via_hal.get(stage, {}).get("function") or body["body"]
-        seen, reads, writes, unresolved = walk(root, slots, arguments.depth)
-        union.update(seen)
-        stages[stage] = {"root": root, "functions": len(seen), "bytes": sum(seen.values()),
-                         "registers_read": [f"{offset:#x}" for offset in sorted(reads)],
-                         "registers_written": [f"{offset:#x}" for offset in sorted(writes)],
-                         "unresolved_hal_slots": sorted(unresolved, key=lambda s: int(s, 16))}
-    classes[label] = {"engine_ordinal0": engine["engine_ordinal0"],
-                      "load_position0": engine["load_position0"], "stages": stages,
-                      "unique_functions": len(union), "unique_bytes": sum(union.values())}
-report = {"scope": __doc__.split("\n\n")[2].replace("\n", " "), "depth": arguments.depth,
-          "shared_services_excluded": sorted(SERVICES), "classes": classes}
-(ROOT / "reports/gv100-engine-call-trees.json").write_text(json.dumps(report, indent=1) + "\n")
-for label, entry in sorted(classes.items(), key=lambda item: (item[1]["load_position0"] is None,
-                                                               item[1]["load_position0"] or 0)):
-    writes = sorted({offset for stage in entry["stages"].values()
-                     for offset in stage["registers_written"]}, key=lambda s: int(s, 16))
-    print(f"{entry['load_position0']!s:>4} {str(label):20} functions={entry['unique_functions']:4} "
-          f"bytes={entry['unique_bytes']:7} writes={len(writes):3} {' '.join(writes[:6])}")
+if __name__ == "__main__":
+    main()

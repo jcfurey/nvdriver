@@ -1,9 +1,38 @@
 #!/usr/bin/env python3
 """Compare the production selected Falcon parent to original028470 transcripts."""
+import json
+import os
 from pathlib import Path
-import json,tempfile,subprocess
-R=Path(__file__).resolve().parents[1];records=json.loads((R/'reports/gpu-falcon-boot-parent-oracle.json').read_text())['cases']
-s='''use nv_rs_core::gpu::{falcon_boot::*,acr_image::ServiceError,registers::RegisterIo};use nv_rs_abi::NvStatus;
+import shutil
+import subprocess
+import tempfile
+
+R = Path(__file__).resolve().parents[1]
+
+
+def find_cargo() -> str:
+    if os.environ.get('CARGO'):
+        return os.environ['CARGO']
+    which = shutil.which('cargo')
+    if which:
+        return which
+    cargo_home = os.environ.get('CARGO_HOME')
+    if cargo_home:
+        candidate = Path(cargo_home) / 'bin/cargo'
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    try:
+        home_cargo = Path.home() / '.cargo/bin/cargo'
+    except RuntimeError:
+        home_cargo = None
+    if home_cargo is not None and home_cargo.is_file() and os.access(home_cargo, os.X_OK):
+        return str(home_cargo)
+    raise SystemExit('cargo not found; set CARGO, CARGO_HOME, or add cargo to PATH')
+
+
+def main() -> None:
+    records = json.loads((R / 'reports/gpu-falcon-boot-parent-oracle.json').read_text(encoding='utf-8'))['cases']
+    s = '''use nv_rs_core::gpu::{falcon_boot::*,acr_image::ServiceError,registers::RegisterIo};use nv_rs_abi::NvStatus;
 struct Loader{metadata:&'static[u8],code:&'static[u8]}
 struct Io{state:EngineState,events:Vec<Vec<u64>>,descriptors:Vec<String>,outcome:u32,dmem_status:u32,missing:Option<u64>,missing_clock:bool,register_failure:bool}
 impl Io{fn step(&mut self,event:Vec<u64>)->Result<(),()>{let tag=event[0];self.events.push(event);if self.missing==Some(tag){Err(())}else{Ok(())}}}
@@ -28,17 +57,34 @@ impl BootIo for Io{type Unavailable=();type Bootloader=Loader;type Image=u32;typ
 fn io(privileged:bool,a:bool,b:bool,outcome:u32,dmem_status:u32)->Io{Io{state:EngineState{busy:false,privileged,reset_flag_a:a,reset_flag_b:b,virtual_dma:false,second_mapping:false,running:false},events:vec![],descriptors:vec![],outcome,dmem_status,missing:None,missing_clock:false,register_failure:false}}
 fn descriptor()->[u8;84]{let mut d=[0;84];d[0x20..0x24].copy_from_slice(&1u32.to_le_bytes());d[0x40..0x44].copy_from_slice(&0x2f00u32.to_le_bytes());d}
 #[test]fn original64_parent_transcripts_status_fields_and_owners(){
-'''.replace('METADATA',json.dumps(str(R/'analysis/sec2-580/11401d8-12.decoded'))).replace('CODE',json.dumps(str(R/'analysis/sec2-580/11401d8-23.decoded')))
-for r in records:
- outcome={'success':0,'timeout':1,'vm_error':2,'map_error':3}[r['outcome']];fields=r['fields'];e='vec!['+','.join('vec!['+','.join(map(str,event))+']'for event in r['events'])+']';descriptor='['+','.join(map(str,bytes.fromhex(r['descriptor'])))+']';actual_fields=[fields[hex(k)]!=0 for k in [0x3a5,0x3a7,0x3aa,0x628,0x638,0x3b1]]
- s+='''{let mut owner=Bootstrap::new(io(PRIV,A,B,OUT,DMEM));let mut descriptor=descriptor();let result=owner.launch(&mut descriptor,&9,128);MATCH;assert_eq!(owner.io().events,EVENTS);assert_eq!(descriptor,DESCRIPTOR);let f=&owner.io().state;assert_eq!([f.privileged,f.reset_flag_a,f.reset_flag_b,f.virtual_dma,f.second_mapping,f.running],FIELDS);assert_eq!(owner.ownership().vm.is_some(),VM);assert_eq!(owner.ownership().image.is_some(),MAPPING);assert_eq!(owner.io().descriptors,DESCVEC);assert_eq!(owner.phase(),PHASE);}
-'''.replace('PRIV',str(r['privileged']).lower()).replace('DMEM',str(r['dmem_status'])).replace('OUT',str(outcome)).replace('A,',str(r['flag_a']).lower()+',').replace('B,',str(r['flag_b']).lower()+',').replace('MATCH',('assert_eq!(result.unwrap(),Receipt{executed_status:NvStatus(%d),dmem_status:NvStatus(%d)})'%(r['status'],r['dmem_status']))if outcome in[0,1]else('assert_eq!(result,Err(Error::Service(ServiceError::Executed(NvStatus(%d)))))'%r['status'])).replace('EVENTS',e).replace('DESCRIPTOR',descriptor).replace('FIELDS','['+','.join(str(x).lower()for x in actual_fields)+']').replace('VM',str(r['vm_retained']).lower()).replace('MAPPING',str(outcome in[0,1]and r['vm_retained']).lower()).replace('DESCVEC','vec!['+','.join(json.dumps(x)+'.to_string()'for x in r['copied_descriptors'])+']'if r['copied_descriptors']else'Vec::<String>::new()').replace('PHASE','Phase::Complete'if outcome==0 else'Phase::Failed')
-s+='''}
+'''.replace('METADATA', json.dumps(str(R / 'analysis/sec2-580/11401d8-12.decoded'))).replace('CODE', json.dumps(str(R / 'analysis/sec2-580/11401d8-23.decoded')))
+    for r in records:
+        outcome = {'success': 0, 'timeout': 1, 'vm_error': 2, 'map_error': 3}[r['outcome']]
+        fields = r['fields']
+        e = 'vec![' + ','.join('vec![' + ','.join(map(str, event)) + ']' for event in r['events']) + ']'
+        descriptor = '[' + ','.join(map(str, bytes.fromhex(r['descriptor']))) + ']'
+        actual_fields = [fields[hex(k)] != 0 for k in [0x3A5, 0x3A7, 0x3AA, 0x628, 0x638, 0x3B1]]
+        s += '''{let mut owner=Bootstrap::new(io(PRIV,A,B,OUT,DMEM));let mut descriptor=descriptor();let result=owner.launch(&mut descriptor,&9,128);MATCH;assert_eq!(owner.io().events,EVENTS);assert_eq!(descriptor,DESCRIPTOR);let f=&owner.io().state;assert_eq!([f.privileged,f.reset_flag_a,f.reset_flag_b,f.virtual_dma,f.second_mapping,f.running],FIELDS);assert_eq!(owner.ownership().vm.is_some(),VM);assert_eq!(owner.ownership().image.is_some(),MAPPING);assert_eq!(owner.io().descriptors,DESCVEC);assert_eq!(owner.phase(),PHASE);}
+'''.replace('PRIV', str(r['privileged']).lower()).replace('DMEM', str(r['dmem_status'])).replace('OUT', str(outcome)).replace('A,', str(r['flag_a']).lower() + ',').replace('B,', str(r['flag_b']).lower() + ',').replace('MATCH', ('assert_eq!(result.unwrap(),Receipt{executed_status:NvStatus(%d),dmem_status:NvStatus(%d)})' % (r['status'], r['dmem_status'])) if outcome in [0, 1] else ('assert_eq!(result,Err(Error::Service(ServiceError::Executed(NvStatus(%d)))))' % r['status'])).replace('EVENTS', e).replace('DESCRIPTOR', descriptor).replace('FIELDS', '[' + ','.join(str(x).lower() for x in actual_fields) + ']').replace('VM', str(r['vm_retained']).lower()).replace('MAPPING', str(outcome in [0, 1] and r['vm_retained']).lower()).replace('DESCVEC', 'vec![' + ','.join(json.dumps(x) + '.to_string()' for x in r['copied_descriptors']) + ']' if r['copied_descriptors'] else 'Vec::<String>::new()').replace('PHASE', 'Phase::Complete' if outcome == 0 else 'Phase::Failed')
+    s += '''}
 #[test]fn unavailable_children_and_register_failures_quarantine_retained_owners(){
  for missing in [1,2,3,6,7,8,9,10,11]{let mut io=io(true,true,true,0,0);io.missing=Some(missing);let mut owner=Bootstrap::new(io);assert!(owner.launch(&mut descriptor(),&9,128).is_err());assert_eq!(owner.phase(),Phase::Failed);let before=owner.io().events.len();assert_eq!(owner.launch(&mut descriptor(),&9,128),Err(Error::Quarantined));assert_eq!(owner.io().events.len(),before);if missing>=8{assert!(owner.ownership().image.is_some());}if missing==7{assert!(owner.ownership().vm.is_some());assert!(owner.ownership().image.is_none());}let mut recovered=false;owner.with_recovery(|_,_|recovered=true);assert!(recovered);assert_eq!(owner.phase(),Phase::Failed);}
  let mut io=io(false,true,true,0,0);io.register_failure=true;let mut owner=Bootstrap::new(io);assert_eq!(owner.launch(&mut descriptor(),&9,128),Err(Error::Register(NvStatus(0x40))));assert_eq!(owner.phase(),Phase::Failed);assert!(owner.ownership().vm.is_none());
 }
 '''
-with tempfile.TemporaryDirectory(prefix='nv-falcon-parent-')as d:
- d=Path(d);(d/'test.rs').write_text(s);(d/'Cargo.toml').write_text('[package]\nname="nv-falcon-parent-test"\nversion="0.1.0"\nedition="2024"\n[dependencies]\nnv-rs-core={path='+json.dumps(str(R/'src/nvidia'))+'}\nnv-rs-abi={path='+json.dumps(str(R/'src/common/abi'))+'}\n[[test]]\nname="parent"\npath="test.rs"\n');subprocess.run(['cargo','test','--manifest-path',str(d/'Cargo.toml')],check=True)
-print('64 whole-original selected028470 parent cases;9 unavailable children and register failure retention checks')
+    with tempfile.TemporaryDirectory(prefix='nv-falcon-parent-') as d:
+        d = Path(d)
+        (d / 'test.rs').write_text(s, encoding='utf-8')
+        (d / 'Cargo.toml').write_text(
+            '[package]\nname="nv-falcon-parent-test"\nversion="0.1.0"\nedition="2024"\n'
+            '[dependencies]\nnv-rs-core={path=' + json.dumps(str(R / 'src/nvidia')) + '}\n'
+            'nv-rs-abi={path=' + json.dumps(str(R / 'src/common/abi')) + '}\n'
+            '[[test]]\nname="parent"\npath="test.rs"\n',
+            encoding='utf-8',
+        )
+        subprocess.run([find_cargo(), 'test', '--manifest-path', str(d / 'Cargo.toml')], check=True)
+    print('64 whole-original selected028470 parent cases;9 unavailable children and register failure retention checks')
+
+
+if __name__ == '__main__':
+    main()

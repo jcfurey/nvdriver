@@ -58,6 +58,7 @@ order in which the five Falcons were registered, and the memory descriptor
 stored by OBJACR InitLocked in the region record. No hardware is involved.
 """
 import bisect
+from _binary_path import resolve_580_binary
 import hashlib
 import json
 from pathlib import Path
@@ -75,8 +76,7 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX,  # 
                                UC_X86_REG_RIP, UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/"
-                "nv-kernel.o_binary")
+ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TRANSCRIPT = ROOT / "target/trace/b3-bar0.txt"
 EXTRACT = ROOT / "target/trace/b3-bar12-rle.txt"

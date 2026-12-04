@@ -124,7 +124,12 @@ int main(void) {
 
     uint32_t *h_buf = (uint32_t *)malloc(BYTES);
     uint32_t *h_out = (uint32_t *)malloc(BYTES);
-    if (!h_buf || !h_out) return 2;
+    if (!h_buf || !h_out) {
+        fprintf(stderr, "malloc(%zu) failed\n", (size_t)BYTES);
+        free(h_buf);
+        free(h_out);
+        return 2;
+    }
 
     for (int g = 0; g < ngpus && rc == 0; g++) {
         rc = p_cuDeviceGet(&devs[g], g);

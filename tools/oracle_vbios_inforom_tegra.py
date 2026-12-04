@@ -8,15 +8,19 @@ Exports `run_checks()` returning a list of:
 
 from __future__ import annotations
 
+import argparse
 import json
 import struct
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "tools"))
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
 
-from rmapi_binary_emulator import Emulator  # noqa: E402
+if TYPE_CHECKING:
+    from rmapi_binary_emulator import Emulator
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +488,27 @@ def check_boot_id_and_tegra_gsp_capability(emu: Emulator) -> dict:
     return {"name": "boot_id_and_tegra_gsp_capability_nv030823rm_nv031458rm", "passed": not diffs, "diffs": diffs}
 
 
+def run_offline_checks() -> list[dict]:
+    """Run pure-Python InfoROM/VBIOS/boot-ID reference self-checks without Unicorn."""
+    diffs: list[str] = []
+    if rust_inforom_packed_object_size(b"3s2bwdq") != 3 + 2 + 2 + 4 + 8:
+        diffs.append("rust_inforom_packed_object_size mismatch")
+    if rust_inforom_packed_object_size(b"3n") != 0:
+        diffs.append("odd nibble count must return 0")
+    ok, unpacked = rust_inforom_unpack_object(b"2bw", bytes([0x11, 0x22, 0x34, 0x12]))
+    expected = struct.pack("<III", 0x11, 0x22, 0x1234)
+    if not ok or unpacked != expected:
+        diffs.append(
+            f"rust_inforom_unpack_object unexpected result: ok={ok} got={unpacked.hex()} expected={expected.hex()}"
+        )
+    if rust_inforom_first_nonzero_parity([0, 0, 0x07]) != 1:
+        diffs.append("rust_inforom_first_nonzero_parity mismatch")
+    return [{"name": "vbios_inforom_tegra_reference_offline", "passed": not diffs, "diffs": diffs}]
+
+
 def run_checks() -> list[dict]:
+    from rmapi_binary_emulator import Emulator
+
     emu = Emulator()
     # Stub _nv047869rm / _nv046744rm / _nv046745rm (RM logging/asserts) and _nv028876rm (memcpy)
     for noop in ("_nv047869rm", "_nv046744rm", "_nv046745rm"):
@@ -512,16 +536,31 @@ def run_checks() -> list[dict]:
     return checks
 
 
-def main() -> int:
-    results = run_checks()
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Binary & reference oracle for InfoROM, VBIOS, and Tegra SoC.")
+    ap.add_argument(
+        "--check-offline",
+        action="store_true",
+        help="Run pure-Python InfoROM/VBIOS reference self-checks without Unicorn",
+    )
+    ap.add_argument("--json", action="store_true", help="Print structured JSON output only")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    results = run_offline_checks() if args.check_offline else run_checks()
     passed = sum(1 for r in results if r["passed"])
     total = len(results)
-    for r in results:
-        status = "PASS" if r["passed"] else "FAIL"
-        print(f"[{status}] {r['name']}")
-        for d in r["diffs"]:
-            print(f"    DIFF: {d}")
-    print(json.dumps({"passed": passed, "total": total, "all_passed": passed == total}))
+    if args.json:
+        print(json.dumps({"passed": passed, "total": total, "all_passed": passed == total, "results": results}, indent=2))
+    else:
+        for r in results:
+            status = "PASS" if r["passed"] else "FAIL"
+            print(f"[{status}] {r['name']}")
+            for d in r["diffs"]:
+                print(f"    DIFF: {d}")
+        print(json.dumps({"passed": passed, "total": total, "all_passed": passed == total}))
     return 0 if passed == total else 1
 
 

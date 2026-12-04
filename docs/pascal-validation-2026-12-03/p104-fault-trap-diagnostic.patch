@@ -1,0 +1,222 @@
+diff --git a/src/nvidia/kernel/gp107_firmware.rs b/src/nvidia/kernel/gp107_firmware.rs
+index c159a74f1a5a760965d9513020ac83559fa6a3bd..f171e7c22e9c8c45759bd8dd0a5f83b1fe4185ac 100644
+--- a/src/nvidia/kernel/gp107_firmware.rs
++++ b/src/nvidia/kernel/gp107_firmware.rs
+@@ -1422,7 +1422,11 @@ fn verify_context_transfer(
+     let interrupt = aperture.guard.read(FECS_HOST_INTERRUPT_ENABLE)?;
+     unsafe { nv_rs_bringup_note(pci, 0x4c47_006e, interrupt) };
+     let instance_word = inst_block_word_vidmem(channel.instance);
+-    let mut trace = crate::gp107_gr::P104PrefixTrace::before_bind(aperture.guard);
++    let mut trace = crate::gp107_gr::P104PrefixTrace::before_bind(
++        aperture.guard,
++        channel.instance,
++        GRAPHICS_VA..GRAPHICS_VA + SCRATCH_MAPPED_BYTES as u64,
++    );
+     let result = (|| {
+         context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x20)?;
+         aperture.write(channel.data + 0x1c, 1)?;
+diff --git a/src/nvidia/kernel/gp107_gr.rs b/src/nvidia/kernel/gp107_gr.rs
+index cc49cc29c6c10a52bdb90fb6864c836dc4dd1a05..73db6dbea06a86bafd0d5b265df1aec7da94b28b 100644
+--- a/src/nvidia/kernel/gp107_gr.rs
++++ b/src/nvidia/kernel/gp107_gr.rs
+@@ -1,7 +1,7 @@
+ //! GP107 graphics engine setup before starting the context controllers.
+ //! Register sequence and firmware layout references: Linux v6.8 Nouveau
+ //! nvkm/engine/gr/{gf100,gf117,gk104,gk20a,gm107,gm200,gp100,gp102,gp107}.c.
+-use core::ffi::c_void;
++use core::{ffi::c_void, ops::Range};
+ 
+ use crate::{clock::LinuxClock, firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters};
+ use nv_rs_core::rmapi::gpu::GrFloorsweeping;
+@@ -199,6 +199,8 @@ struct PrefixBusy {
+ /// One bounded, local capture. It observes busy at ordinary fence boundaries
+ /// and never adds a new wait or attributes a transition to a specific write.
+ pub(crate) struct P104PrefixTrace {
++    instance: u64,
++    scratch_va: Range<u64>,
+     pre_bind: [u32; 3],
+     enable: Option<([u32; 3], [u32; 3])>,
+     attempted: u32,
+@@ -208,8 +210,14 @@ pub(crate) struct P104PrefixTrace {
+ }
+ 
+ impl P104PrefixTrace {
+-    pub(crate) fn before_bind(guard: &mut LockedGpuRegisters) -> Option<Self> {
++    pub(crate) fn before_bind(
++        guard: &mut LockedGpuRegisters,
++        instance: u64,
++        scratch_va: Range<u64>,
++    ) -> Option<Self> {
+         p104_snapshot_target(guard).then(|| Self {
++            instance,
++            scratch_va,
+             pre_bind: go_idle_before(guard),
+             enable: None,
+             attempted: 0,
+@@ -226,7 +234,7 @@ impl P104PrefixTrace {
+             return;
+         };
+         // Same PRI error encoding used by gpu/gp107_voltage.rs.
+-        if status == u32::MAX || status & 0xfff0_0000 == 0xbad0_0000 {
++        if !valid_trace_word(status) {
+             return;
+         }
+         self.valid |= bit;
+@@ -243,6 +251,92 @@ impl P104PrefixTrace {
+         }
+     }
+ 
++    /// Linux v6.8 Nouveau fifo/{gf100,gp100}.c and gr/gf100.c. Decode only
++    /// valid pending sources, leaving acknowledgement and teardown to the caller.
++    #[inline(never)]
++    fn log_fault_trap(
++        &self,
++        guard: &mut LockedGpuRegisters,
++        buffers: &Range<u64>,
++        gpcs: u8,
++    ) {
++        let pci = guard.pci_token();
++        let log = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
++        let fifo = trace_read(guard, 0x259c);
++        let trap = trace_read(guard, 0x400108);
++        log(0x4c47_0282, u32::from(fifo.is_some()) | (u32::from(trap.is_some()) << 1));
++        log(0x4c47_0283, self.instance as u32);
++        log(0x4c47_0284, (self.instance >> 32) as u32);
++
++        if let Some(mask) = fifo {
++            log(0x4c47_0280, mask);
++            let mut pending = mask;
++            let mut sampled = 0;
++            let mut valid = 0;
++            for slot in 0..4 {
++                if pending == 0 {
++                    break;
++                }
++                let unit = pending.trailing_zeros();
++                let bit = 1 << unit;
++                pending &= !bit;
++                sampled |= bit;
++                let reg = 0x2800 + 0x10 * unit;
++                let base = 0x4c47_0290 + 8 * slot;
++                log(base, unit);
++                if let (Some(inst), Some(lo), Some(hi), Some(kind)) = (
++                    trace_read(guard, reg),
++                    trace_read(guard, reg + 4),
++                    trace_read(guard, reg + 8),
++                    trace_read(guard, reg + 12),
++                ) {
++                    valid |= bit;
++                    let va = (u64::from(hi) << 32) | u64::from(lo);
++                    let instance_matches = (u64::from(inst) << 12) == self.instance;
++                    log(base + 1, inst);
++                    log(base + 2, lo);
++                    log(base + 3, hi);
++                    log(base + 4, kind);
++                    log(base + 5, (u32::from(instance_matches) << 8)
++                        | fault_va_region(va, &self.scratch_va, buffers));
++                }
++            }
++            log(0x4c47_0285, sampled);
++            log(0x4c47_0286, valid);
++        }
++
++        if let Some(mask) = trap {
++            log(0x4c47_0281, mask);
++            for (index, (bit, reg)) in [
++                (0x0000_0001, 0x404000), // DISPATCH
++                (0x0000_0002, 0x404600), // M2MF
++                (0x0000_0008, 0x408030), // CCACHE
++                (0x0000_0010, 0x405840), // SHADER
++                (0x0000_0040, 0x40601c), // UNK6
++                (0x0000_0080, 0x404490), // MACRO
++                (0x0000_0100, 0x407020), // SKED
++            ].into_iter().enumerate() {
++                if mask & bit != 0 {
++                    if let Some(value) = trace_read(guard, reg) {
++                        log(0x4c47_02b0 + index as u32, value);
++                    }
++                }
++            }
++            if mask & 0x0100_0000 != 0 {
++                if let Some(gpc_mask) = trace_read(guard, 0x400118) {
++                    log(0x4c47_02b7, gpc_mask);
++                    for gpc in 0..usize::from(gpcs) {
++                        if gpc_mask & (1 << gpc) != 0 {
++                            if let Some(value) = trace_read(guard, gpc_register(gpc, 0x2c90)) {
++                                log(0x4c47_02b8 + gpc as u32, value);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++
+     #[inline(never)]
+     pub(crate) fn log_failure(&self, guard: &LockedGpuRegisters) {
+         let pci = guard.pci_token();
+@@ -264,6 +358,30 @@ impl P104PrefixTrace {
+     }
+ }
+ 
++// The existing P104 prefix probe uses this PRI error mask as well.
++fn valid_trace_word(word: u32) -> bool {
++    word != u32::MAX && word & 0xfff0_0000 != 0xbad0_0000
++}
++
++fn trace_read(guard: &mut LockedGpuRegisters, register: u32) -> Option<u32> {
++    guard.read(register).ok().filter(|&word| valid_trace_word(word))
++}
++
++// Fault VA classes use the actual ranges programmed for this scratch context.
++fn fault_va_region(va: u64, scratch: &Range<u64>, buffers: &Range<u64>) -> u32 {
++    if !scratch.contains(&va) {
++        0
++    } else if !buffers.contains(&va) {
++        1
++    } else if va - buffers.start < u64::from(BUNDLE_BYTES) {
++        2
++    } else if va - buffers.start < u64::from(BUNDLE_BYTES + PAGEPOOL_BYTES) {
++        3
++    } else {
++        4
++    }
++}
++
+ struct GoldenInit {
+     context: FirmwareBytes,
+     bundles: FirmwareBytes,
+@@ -329,7 +447,7 @@ impl GoldenInit {
+                 unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_00d4, 2) };
+                 wait_graphics(guard, GR_STATUS, 1)
+             })
+-            .and_then(|()| self.program_bundles(guard, trace));
++            .and_then(|()| self.program_bundles(guard, trace, buffer_base, &topology));
+         let timeout_restore = guard.write(IDLE_TIMEOUT, saved_timeout);
+         timeout_restore.and(setup)?;
+ 
+@@ -360,7 +478,11 @@ impl GoldenInit {
+ 
+     #[inline(never)]
+     fn program_bundles(
+-        &self, guard: &mut LockedGpuRegisters, mut trace: Option<&mut P104PrefixTrace>,
++        &self,
++        guard: &mut LockedGpuRegisters,
++        mut trace: Option<&mut P104PrefixTrace>,
++        buffer_base: u64,
++        topology: &Topology,
+     ) -> Result<(), i32> {
+         if let Some(trace) = trace.as_deref_mut() {
+             trace.enable = Some((go_idle_before(guard), [u32::MAX; 3]));
+@@ -397,6 +519,11 @@ impl GoldenInit {
+                 if let Err(error) = result.and_then(|()| {
+                     wait_graphics_capture(guard, GR_ACTIVITY, 4, before.as_ref().map(|_| &mut timeout))
+                 }) {
++                    if let Some(trace) = trace.as_deref() {
++                        let bytes = BUNDLE_BYTES + PAGEPOOL_BYTES + topology.attr_bytes();
++                        let buffers = buffer_base..buffer_base + u64::from(bytes);
++                        trace.log_fault_trap(guard, &buffers, topology.gpcs);
++                    }
+                     unsafe {
+                         nv_rs_bringup_note(guard.pci_token(), 0x4c47_00d5, index as u32);
+                         nv_rs_bringup_note(guard.pci_token(), 0x4c47_00d6, address);

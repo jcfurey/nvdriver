@@ -1,0 +1,70 @@
+diff --git a/src/nvidia/kernel/adapter_start.rs b/src/nvidia/kernel/adapter_start.rs
+index 25cbff78..dff2eb27 100644
+--- a/src/nvidia/kernel/adapter_start.rs
++++ b/src/nvidia/kernel/adapter_start.rs
+@@ -1944,8 +1944,14 @@ fn boot_maxwell_pascal_pre_gsp(
+     } else {
+         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
+     };
+-    let probed_vram_bytes =
+-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok());
++    let mut cstatus = None;
++    let probed_vram_bytes = nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
++        let value = guard.read(reg).ok();
++        if reg == 0x0010_0ce0 {
++            cstatus = value;
++        }
++        value
++    });
+     let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
+     let vram_bytes =
+         nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, unsafe { nv_rs_vram_limit_mb() });
+@@ -2115,12 +2121,24 @@ fn boot_maxwell_pascal_pre_gsp(
+             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
+             // it this thread exits holding the lock and the next remove deadlocks.
+             let _api = ApiGuard::acquire();
++            let vram_probed = probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024;
++            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 && !vram_probed {
++                let reason = match (cstatus, probed_vram_bytes) {
++                    (None, _) => 1,
++                    (Some(_), None) => 2,
++                    (Some(_), Some(_)) => 3,
++                };
++                nv_rs_bringup_note(pci, 0x4c47_0077, reason);
++                if let Some(raw) = cstatus {
++                    nv_rs_bringup_note(pci, 0x4c47_0078, raw);
++                }
++            }
+             crate::rmapi_node::activate_legacy_runtime(
+                 pci,
+                 profile,
+                 main_ctx_size,
+                 vram_bytes,
+-                probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
++                vram_probed,
+             )?;
+             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index 54114ea4..8dc1b3a8 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -3933,7 +3933,17 @@ impl Engine for LiveEngine {
+     }
+
+     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
+-        let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
++        let Some(binding) = self.live_pascal_userd() else {
++            if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100) {
++                let reason = match self.pascal_userd_bar1 {
++                    None => 1,
++                    Some(binding) if !binding.ready || !self.active => 2,
++                    Some(_) => 3,
++                };
++                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0079, reason) };
++            }
++            return Err(status::NOT_SUPPORTED);
++        };
+         let offset = u64::from(channel) * nv_rs_core::fifo::USERD_BYTES as u64;
+         if channel >= self.num_channels || offset >= binding.bytes {
+             return Err(status::INVALID_ADDRESS);

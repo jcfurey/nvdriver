@@ -8,11 +8,43 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACT = Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel')
+REQUIRED_FILES = ('conftest.sh', 'nvidia/os-interface.c', 'common/inc/nv-linux.h')
+
+
+def _resolve_kernel_artifact() -> Path:
+    candidates = []
+    if env_src := os.environ.get('NV_RS_KERNEL_SRC'):
+        candidates.append(Path(env_src))
+    if env_root := os.environ.get('NV_RS_ANALYSIS_ROOT'):
+        candidates.append(Path(env_root) / 'extracted/kernel')
+    candidates.extend([
+        Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel'),
+        Path('/usr/src/nvidia-580.178.04'),
+    ])
+    for candidate in candidates:
+        if all((candidate / rel).is_file() for rel in REQUIRED_FILES):
+            return candidate
+    return candidates[0]
+
+
+def _find_rustc() -> str:
+    if env_rustc := os.environ.get('RUSTC'):
+        return env_rustc
+    if found := shutil.which('rustc'):
+        return found
+    if cargo_home := os.environ.get('CARGO_HOME'):
+        candidate = Path(cargo_home) / 'bin/rustc'
+        if candidate.is_file():
+            return str(candidate)
+    return str(Path.home() / '.cargo/bin/rustc')
+
+
+ARTIFACT = _resolve_kernel_artifact()
 NAMES = ('VGX_BUILD', 'VGX_KVM_BUILD', 'VGX_DEVICE_VM_BUILD')
 CASES = ('dom0_kernel_present', 'nvidia_vgpu_kvm_build', 'device_vm_build')
 DEFINES = ('NV_DOM0_KERNEL_PRESENT', 'NV_VGPU_KVM_BUILD', 'NV_DEVICE_VM_BUILD')
@@ -40,11 +72,28 @@ def main():
     cfg_cases = 0
     with tempfile.TemporaryDirectory(prefix='nv-vgx-test-') as temp:
         out = Path(temp)
-        rustc = str(Path.home()/'.cargo/bin/rustc')
+        rustc = _find_rustc()
+        abi_rlib = out / 'libnv_rs_abi.rlib'
+        core_rlib = out / 'libnv_rs_core.rlib'
+        run([
+            rustc, '--edition=2024', '--crate-name=nv_rs_abi', '--crate-type=rlib',
+            str(ROOT / 'src/common/abi/src/lib.rs'), '-o', str(abi_rlib),
+        ])
+        run([
+            rustc, '--edition=2024', '--crate-name=nv_rs_core', '--crate-type=rlib',
+            str(ROOT / 'src/nvidia/src/lib.rs'), '--extern', f'nv_rs_abi={abi_rlib}',
+            '-L', f'dependency={out}', '-o', str(core_rlib),
+        ])
         executables = []
         for mask in range(9):
             binary = out/f'provider-{mask}'
-            args = [rustc, '--edition=2024', '-Dwarnings', str(ROOT/'tests/timer-timeout-vgx/provider.rs'), '-o', str(binary)]
+            args = [
+                rustc, '--edition=2024', '-Dwarnings',
+                '--extern', f'nv_rs_core={core_rlib}',
+                '--extern', f'nv_rs_abi={abi_rlib}',
+                '-L', f'dependency={out}',
+                str(ROOT/'tests/timer-timeout-vgx/provider.rs'), '-o', str(binary),
+            ]
             if mask != 8:
                 args += ['--cfg=nv_rs_build_product_resolved']
                 args += ['--cfg='+cfg for bit,cfg in enumerate(CFG) if mask & (1<<bit)]

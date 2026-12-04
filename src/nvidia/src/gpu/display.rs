@@ -9,6 +9,8 @@ use crate::gpu::chip_arch::ArchFamily;
 
 #[path = "display_channels.rs"]
 pub mod display_channels;
+#[path = "nvdisp_pushbuf.rs"]
+pub mod nvdisp_pushbuf;
 
 /// BAR0 register offsets used by attach-time display fuse probing (`class_db::DisplayFuse`).
 pub const REG_PDISP_FUSE_1373A0: u32 = 0x0013_73a0;

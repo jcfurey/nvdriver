@@ -10,8 +10,10 @@ Writes target/uvm/ioctl-layout.txt, which `uvm::ioctl` is tested against.
 Two source trees are compiled and must agree: the reference tree of the analysis and, when
 present, the tree the loaded module was built from (/usr/src/nvidia-srv-580.178.04).
 """
+import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -22,6 +24,38 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = Path("/home/geodd/nvidia-driver/analysis-580.178.04/reference/"
                  "open-gpu-kernel-modules-580.178.04/kernel-open")
 INSTALLED = Path("/usr/src/nvidia-srv-580.178.04")
+INSTALLED_FALLBACK = Path("/usr/src/nvidia-580.178.04")
+
+
+def resolve_source_trees():
+    """Return available `(label, kernel_open_root)` source trees in priority order."""
+    candidates = []
+    env_kernel = os.environ.get("NV_RS_KERNEL_SRC")
+    if env_kernel:
+        candidates.append(("env", Path(env_kernel)))
+    env_analysis = os.environ.get("NV_RS_ANALYSIS_ROOT")
+    if env_analysis:
+        candidates.append((
+            "analysis",
+            Path(env_analysis) / "reference/open-gpu-kernel-modules-580.178.04/kernel-open",
+        ))
+        candidates.append(("analysis_extracted", Path(env_analysis) / "extracted/kernel"))
+    candidates.extend([
+        ("reference", REFERENCE),
+        ("installed", INSTALLED),
+        ("installed", INSTALLED_FALLBACK),
+    ])
+    found = []
+    seen = set()
+    for label, tree in candidates:
+        if not (tree / "nvidia-uvm/uvm.c").is_file() or not (tree / "common/inc").is_dir():
+            continue
+        key = tree.resolve()
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append((label, tree))
+    return found
 FIELDS = {
     "UVM_INITIALIZE": ("flags", "rmStatus"),
     "UVM_MM_INITIALIZE": ("uvmFd", "rmStatus"),
@@ -31,6 +65,24 @@ FIELDS = {
     "UVM_UNREGISTER_GPU": ("gpu_uuid", "rmStatus"),
     "UVM_CREATE_RANGE_GROUP": ("rangeGroupId", "rmStatus"),
     "UVM_DESTROY_RANGE_GROUP": ("rangeGroupId", "rmStatus"),
+    "UVM_SET_RANGE_GROUP": ("rangeGroupId", "requestedBase", "length", "rmStatus"),
+    "UVM_PREVENT_MIGRATION_RANGE_GROUPS": ("rangeGroupIds", "numGroupIds", "rmStatus"),
+    "UVM_ALLOW_MIGRATION_RANGE_GROUPS": ("rangeGroupIds", "numGroupIds", "rmStatus"),
+    "UVM_MIGRATE_RANGE_GROUP": ("rangeGroupId", "destinationUuid", "rmStatus"),
+    "UVM_SET_PREFERRED_LOCATION": ("requestedBase", "length", "preferredLocation",
+                                   "preferredCpuNumaNode", "rmStatus"),
+    "UVM_UNSET_PREFERRED_LOCATION": ("requestedBase", "length", "rmStatus"),
+    "UVM_SET_ACCESSED_BY": ("requestedBase", "length", "accessedByUuid", "rmStatus"),
+    "UVM_UNSET_ACCESSED_BY": ("requestedBase", "length", "accessedByUuid", "rmStatus"),
+    "UVM_ENABLE_READ_DUPLICATION": ("requestedBase", "length", "rmStatus"),
+    "UVM_DISABLE_READ_DUPLICATION": ("requestedBase", "length", "rmStatus"),
+    "UVM_MIGRATE": ("base", "length", "destinationUuid", "flags", "semaphoreAddress",
+                    "semaphorePayload", "cpuNumaNode", "userSpaceStart", "userSpaceLength",
+                    "rmStatus"),
+    "UVM_DISCARD": ("base", "length", "flags", "rmStatus"),
+    "UVM_PAGEABLE_MEM_ACCESS_ON_GPU": ("gpu_uuid", "pageableMemAccess", "rmStatus"),
+    "UVM_ENABLE_PEER_ACCESS": ("gpuUuidA", "gpuUuidB", "rmStatus"),
+    "UVM_DISABLE_PEER_ACCESS": ("gpuUuidA", "gpuUuidB", "rmStatus"),
     "UVM_REGISTER_GPU_VASPACE": ("gpuUuid", "rmCtrlFd", "hClient", "hVaSpace", "rmStatus"),
     "UVM_UNREGISTER_GPU_VASPACE": ("gpuUuid", "rmStatus"),
     "UVM_REGISTER_CHANNEL": ("gpuUuid", "rmCtrlFd", "hClient", "hChannel", "base", "length",
@@ -59,7 +111,8 @@ def routes(uvm_c):
 
 def layout(uvm, include):
     table = routes((uvm / "uvm.c").read_text())
-    assert len(table) == 45, len(table)
+    if len(table) != 45:
+        raise RuntimeError(f"expected 45 UVM ioctl routes in {uvm / 'uvm.c'}, found {len(table)}")
     program = ['#include <stdio.h>', '#include <stddef.h>', '#include "uvm_linux_ioctl.h"',
                'int main(void) {']
     for name, check, heap in table:
@@ -89,19 +142,35 @@ def layout(uvm, include):
         return subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout
 
 
-def main():
-    text = layout(REFERENCE / "nvidia-uvm", REFERENCE / "common/inc")
-    trees = ["reference"]
-    if INSTALLED.exists():
-        assert layout(INSTALLED / "nvidia-uvm", INSTALLED / "common/inc") == text, \
-            "the installed and the reference source disagree"
-        trees.append("installed")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Compute /dev/nvidia-uvm ioctl struct layouts.")
+    parser.add_argument("--check", action="store_true",
+                        help="Verify target/uvm/ioctl-layout.txt matches the computed layout.")
+    args = parser.parse_args(argv)
+
+    source_trees = resolve_source_trees()
+    if not source_trees:
+        raise SystemExit(
+            "Unable to locate NVIDIA 580.178.04 nvidia-uvm sources; "
+            "set NV_RS_KERNEL_SRC or NV_RS_ANALYSIS_ROOT."
+        )
+
+    first_label, first_tree = source_trees[0]
+    text = layout(first_tree / "nvidia-uvm", first_tree / "common/inc")
+    trees = [first_label]
+    for label, tree in source_trees[1:]:
+        other = layout(tree / "nvidia-uvm", tree / "common/inc")
+        if other != text:
+            raise SystemExit(f"the {label} ({tree}) and {first_label} ({first_tree}) sources disagree")
+        trees.append(label)
+
     text = ("# /dev/nvidia-uvm ioctl layouts from the public source; see "
             "tools/check_uvm_ioctl_layout.py\n" + text)
     target = ROOT / "target/uvm/ioctl-layout.txt"
     target.parent.mkdir(parents=True, exist_ok=True)
-    if "--check" in sys.argv:
-        assert target.read_text() == text, "layout record differs from the checked copy"
+    if args.check:
+        if not target.is_file() or target.read_text() != text:
+            raise SystemExit("layout record differs from the checked copy")
     else:
         target.write_text(text)
     print(json.dumps(dict(record=str(target.relative_to(ROOT)), trees=trees,

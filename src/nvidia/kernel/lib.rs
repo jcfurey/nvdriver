@@ -411,3 +411,21 @@ pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu
             .map_or_else(|error| error, |()| 0)
     }
 }
+
+/// Polls live GSP-RM telemetry for `/sys/class/hwmon` on an active GA10x+ GPU.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_hwmon_poll(
+    gpu_id: u32,
+    out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::hwmon_poll(gpu_id, out)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, out);
+        -19
+    }
+}

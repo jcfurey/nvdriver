@@ -430,6 +430,7 @@ typedef struct {
 
 static int cb_sequence(void *user, CUVIDEOFORMAT_L *fmt) {
     DecodeState *st = (DecodeState *)user;
+    if (!st || !fmt || !st->p_createDec) return 0;
     st->seq_count++;
     st->width = fmt->coded_width;
     st->height = fmt->coded_height;
@@ -466,7 +467,7 @@ static int cb_sequence(void *user, CUVIDEOFORMAT_L *fmt) {
 
 static int cb_decode(void *user, void *pic_params) {
     DecodeState *st = (DecodeState *)user;
-    if (!st->dec) return 0;
+    if (!st || !st->dec || !st->p_decodePic) return 0;
     CUresult r = st->p_decodePic(st->dec, pic_params);
     if (r != 0) {
         st->last_err = r;
@@ -478,7 +479,11 @@ static int cb_decode(void *user, void *pic_params) {
 
 static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
     DecodeState *st = (DecodeState *)user;
-    if (!st->dec || !disp) return 1;
+    if (!st || !st->dec || !disp) return 1;
+    if (!st->p_mapFrame || !st->p_unmapFrame || !g_cuMemcpyDtoH) {
+        st->last_err = -3;
+        return 0;
+    }
     CUVIDPROCPARAMS_L vpp;
     memset(&vpp, 0, sizeof(vpp));
     vpp.progressive_frame = disp->progressive_frame;
@@ -490,7 +495,13 @@ static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
         st->last_err = r;
         return 0;
     }
-    size_t plane_h = st->height + st->height / 2;
+    size_t plane_h = (size_t)st->height + (size_t)(st->height / 2u);
+    if (st->width == 0 || st->height == 0 || pitch < st->width ||
+        plane_h == 0 || (size_t)pitch > SIZE_MAX / plane_h) {
+        st->p_unmapFrame(st->dec, dptr);
+        st->last_err = -4;
+        return 0;
+    }
     size_t buf_sz = (size_t)pitch * plane_h;
     uint8_t *host = (uint8_t *)malloc(buf_sz);
     if (!host) {
@@ -543,7 +554,13 @@ static void fill_synthetic_nv12(uint8_t *dst, uint32_t pitch, uint32_t w, uint32
 }
 
 int main(int argc, char **argv) {
-    int use_hevc = (argc >= 2 && strcmp(argv[1], "--hevc") == 0);
+    int use_hevc = 0;
+    if (argc == 2 && strcmp(argv[1], "--hevc") == 0) {
+        use_hevc = 1;
+    } else if (argc != 1) {
+        fprintf(stderr, "usage: %s [--hevc]\n", argv[0]);
+        return 2;
+    }
     NV_GUID codec_guid = use_hevc ? GUID_CODEC_HEVC : GUID_CODEC_H264;
     int cuvid_codec = use_hevc ? CUDA_VIDEO_CODEC_HEVC : CUDA_VIDEO_CODEC_H264;
     const char *codec_name = use_hevc ? "hevc" : "h264";
@@ -561,6 +578,11 @@ int main(int argc, char **argv) {
     fn_cuCtxCreate_v2 p_cuCtxCreate = (fn_cuCtxCreate_v2)dlsym(libcuda, "cuCtxCreate_v2");
     fn_cuCtxDestroy_v2 p_cuCtxDestroy = (fn_cuCtxDestroy_v2)dlsym(libcuda, "cuCtxDestroy_v2");
     g_cuMemcpyDtoH = (fn_cuMemcpyDtoH_v2)dlsym(libcuda, "cuMemcpyDtoH_v2");
+    if (!p_cuInit || !p_cuDeviceGet || !p_cuDeviceGetName ||
+        !p_cuCtxCreate || !p_cuCtxDestroy || !g_cuMemcpyDtoH) {
+        printf("{\"passed\":false,\"error\":\"missing_cuda_symbols\"}\n");
+        return 1;
+    }
 
     CUdevice dev = 0;
     CUcontext ctx = NULL;
@@ -614,7 +636,10 @@ int main(int argc, char **argv) {
             op.apiVersion = NVENC_API_VER;
 
             void *enc = NULL;
-            enc_open_rc = p_open(&op, &enc);
+            if (p_open && p_init && p_createIn && p_destroyIn && p_createBs && p_destroyBs &&
+                p_encode && p_lockBs && p_unlockBs && p_lockIn && p_unlockIn && p_destroy) {
+                enc_open_rc = p_open(&op, &enc);
+            }
             if (enc_open_rc == 0 && enc) {
                 NV_ENC_PRESET_CONFIG_L pc;
                 memset(&pc, 0, sizeof(pc));
@@ -675,6 +700,11 @@ int main(int argc, char **argv) {
                             lib.inputBuffer = cib.inputBuffer;
                             NVENCSTATUS st = p_lockIn(enc, &lib);
                             if (st != 0) { enc_err_rc = st; break; }
+                            if (!lib.bufferDataPtr || lib.pitch < FRAME_W) {
+                                (void)p_unlockIn(enc, cib.inputBuffer);
+                                enc_err_rc = 8; /* NV_ENC_ERR_INVALID_PARAM */
+                                break;
+                            }
                             fill_synthetic_nv12((uint8_t *)lib.bufferDataPtr, lib.pitch, FRAME_W, FRAME_H, i);
                             st = p_unlockIn(enc, cib.inputBuffer);
                             if (st != 0) { enc_err_rc = st; break; }
@@ -703,15 +733,27 @@ int main(int argc, char **argv) {
                             if (st != 0) { enc_err_rc = st; break; }
 
                             if (lbs.bitstreamSizeInBytes > 0 && lbs.bitstreamBufferPtr) {
-                                if (bs_len + lbs.bitstreamSizeInBytes > bs_cap) {
-                                    bs_cap = (bs_len + lbs.bitstreamSizeInBytes) * 2;
-                                    bs_data = (uint8_t *)realloc(bs_data, bs_cap);
+                                size_t chunk = (size_t)lbs.bitstreamSizeInBytes;
+                                if (chunk > SIZE_MAX - bs_len) {
+                                    p_unlockBs(enc, cbb.bitstreamBuffer);
+                                    enc_err_rc = 10; /* NV_ENC_ERR_OUT_OF_MEMORY */
+                                    break;
                                 }
-                                if (bs_data) {
-                                    memcpy(bs_data + bs_len, lbs.bitstreamBufferPtr, lbs.bitstreamSizeInBytes);
-                                    bs_len += lbs.bitstreamSizeInBytes;
-                                    bs_hash = fnv1a_update(bs_hash, lbs.bitstreamBufferPtr, lbs.bitstreamSizeInBytes);
+                                size_t needed = bs_len + chunk;
+                                if (needed > bs_cap) {
+                                    size_t new_cap = (needed <= SIZE_MAX / 2u) ? (needed * 2u) : needed;
+                                    uint8_t *grown = (uint8_t *)realloc(bs_data, new_cap);
+                                    if (!grown) {
+                                        p_unlockBs(enc, cbb.bitstreamBuffer);
+                                        enc_err_rc = 10; /* NV_ENC_ERR_OUT_OF_MEMORY */
+                                        break;
+                                    }
+                                    bs_data = grown;
+                                    bs_cap = new_cap;
                                 }
+                                memcpy(bs_data + bs_len, lbs.bitstreamBufferPtr, chunk);
+                                bs_len += chunk;
+                                bs_hash = fnv1a_update(bs_hash, lbs.bitstreamBufferPtr, chunk);
                             }
                             p_unlockBs(enc, cbb.bitstreamBuffer);
                             enc_frames++;
@@ -755,7 +797,10 @@ int main(int argc, char **argv) {
         fn_cuvidParseVideoData p_parseData = (fn_cuvidParseVideoData)dlsym(libcuvid, "cuvidParseVideoData");
         fn_cuvidDestroyVideoParser p_destroyParser = (fn_cuvidDestroyVideoParser)dlsym(libcuvid, "cuvidDestroyVideoParser");
 
-        if (p_lockCreate && p_lockCreate(&dst.lock, ctx) == 0) {
+        if (p_lockCreate && p_lockDestroy && dst.p_createDec && p_destroyDec &&
+            dst.p_decodePic && dst.p_mapFrame && dst.p_unmapFrame &&
+            p_createParser && p_parseData && p_destroyParser &&
+            p_lockCreate(&dst.lock, ctx) == 0) {
             CUVIDPARSERPARAMS_L pp;
             memset(&pp, 0, sizeof(pp));
             pp.CodecType = cuvid_codec;

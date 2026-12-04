@@ -12,13 +12,18 @@ Registry values, the fuse register and the GPU bytes are case inputs. No
 hardware is involved.
 """
 from pathlib import Path
+import sys
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_acr_falcon_oracle_check import require, write_or_check_text  # noqa: E402
 
 HERE = Path(__file__).resolve()
 SOURCE = HERE.with_name("check_gpu_lsfm_mask_binary.py")
 MARKER = "# ------------------------------------------------- A: OBJACR ConstructEngine"
 source = SOURCE.read_text()
-assert MARKER in source
-exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec"), globals())  # noqa: S102
+require(MARKER in source)
+exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
 BYTES = (0x37b, 0x37c, 0x37f, 0x385, 0x386, 0x38b, 0x38e, 0x38f, 0x390, 0x391, 0x529)
 out_rows = []
@@ -62,6 +67,6 @@ for mode, fuse, g4de4, g90e in itertools.product((0, 1, 0x15, 0x3f, 0x2a), (0, 1
 
 oracle = "\n".join(out_rows) + "\n"
 target = ROOT / "target/gpu-stage/original-acr-construct.txt"
-target.write_text(oracle)
+write_or_check_text(target, oracle, check="--check" in sys.argv)
 print(f"{len(out_rows)} original OBJACR ConstructEngine cases; oracle sha256 "
       f"{hashlib.sha256(oracle.encode()).hexdigest()}")

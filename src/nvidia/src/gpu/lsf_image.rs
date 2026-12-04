@@ -97,6 +97,7 @@ impl<'a> Plan<'a> {
     }
     /// Only the verified normal HAL35/slot3/Falcon6501/LSFM190false route is
     /// admitted. Other variants need their real selected assets, not a fallback.
+    #[inline(never)]
     pub fn selected_gv100(
         images: &Images<'a>,
         kind: Kind,

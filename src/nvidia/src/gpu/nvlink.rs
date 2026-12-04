@@ -573,7 +573,11 @@ impl NvswitchRoutingTable {
         if !self.caps.supports_fla_routing {
             return NvStatus(0x56); // NV_ERR_NOT_SUPPORTED
         }
-        if !route.valid || route.fla_size == 0 || route.egress_port_mask == 0 {
+        if !route.valid
+            || route.fla_size == 0
+            || route.egress_port_mask == 0
+            || route.fla_base.checked_add(route.fla_size).is_none()
+        {
             return NvStatus(0x1f); // NV_ERR_INVALID_ARGUMENT
         }
         for slot in self.routes.iter_mut() {
@@ -604,7 +608,10 @@ impl NvswitchRoutingTable {
         if !self.caps.supports_multicast_fla || self.caps.sharp_version == 0 {
             return Err(NvStatus(0x56)); // NV_ERR_NOT_SUPPORTED
         }
-        if mc_fla_size == 0 || member_port_mask == 0 {
+        if mc_fla_size == 0
+            || member_port_mask == 0
+            || mc_fla_base.checked_add(mc_fla_size).is_none()
+        {
             return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
         }
         for (idx, slot) in self.sharp_groups.iter_mut().enumerate() {
@@ -747,6 +754,23 @@ mod tests {
         assert_eq!(
             willow.alloc_sharp_group(0x1000, 0x1000, 1, 1),
             Err(NvStatus(0x56))
+        );
+
+        // Overflowing FLA / MC-FLA ranges are rejected with INVALID_ARGUMENT (0x1f).
+        assert_eq!(
+            rt.install_fla_route(NvswitchFlaRoute {
+                valid: true,
+                fla_base: u64::MAX - 0x100,
+                fla_size: 0x1000,
+                target_node_id: 1,
+                target_gpu_id: 1,
+                egress_port_mask: 1,
+            }),
+            NvStatus(0x1f)
+        );
+        assert_eq!(
+            rt.alloc_sharp_group(u64::MAX - 0x100, 0x1000, 1, 1),
+            Err(NvStatus(0x1f))
         );
     }
 }

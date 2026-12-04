@@ -5,9 +5,7 @@
 #include "clock_adapter.h"
 u64 nv_rs_clock_monotonic_ns(void)
 {
-    struct timespec64 now;
-    jiffies_to_timespec64(jiffies, &now);
-    return (u64)timespec64_to_ns(&now);
+    return ktime_get_ns();
 }
 u64 nv_rs_clock_tick_resolution_ns(void)
 {
@@ -17,6 +15,8 @@ void nv_rs_clock_system_time(u32 *seconds, u32 *microseconds)
 {
     struct timespec64 now;
     ktime_get_real_ts64(&now);
-    *seconds = (u32)now.tv_sec;
-    *microseconds = now.tv_nsec / NSEC_PER_USEC;
+    if (seconds)
+        *seconds = (u32)now.tv_sec;
+    if (microseconds)
+        *microseconds = now.tv_nsec / NSEC_PER_USEC;
 }

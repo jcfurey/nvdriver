@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Offline tests for timer-timeout-build-product, check_original_live_timer_init,
+gpu_label_live_engines, and gpu_engine_dispatch_sites.
+"""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load module spec for {rel}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class BuildProductAndLiveTimerToolsTest(unittest.TestCase):
+    def test_all_four_tools_are_import_safe(self):
+        for rel in (
+            "tools/timer-timeout-build-product.py",
+            "tools/check_original_live_timer_init.py",
+            "tools/gpu_label_live_engines.py",
+            "tools/gpu_engine_dispatch_sites.py",
+        ):
+            mod = _load(Path(rel).stem.replace("-", "_"), rel)
+            self.assertTrue(callable(mod.main))
+
+    def test_build_product_cleans_up_tempfile_on_replace_failure(self):
+        mod = _load("timer_timeout_build_product", "tools/timer-timeout-build-product.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "receipt.json"
+            with (
+                mock.patch.object(Path, "replace", side_effect=OSError("simulated failure")),
+                self.assertRaises(OSError),
+            ):
+                mod.main(["--receipt", str(receipt)])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_live_timer_init_handles_empty_timeout_us_without_index_error(self):
+        mod = _load("check_original_live_timer_init", "tools/check_original_live_timer_init.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            perf_data = b"perf"
+            (d / "perf.data").write_bytes(perf_data)
+            sha = hashlib.sha256(perf_data).hexdigest()
+            (d / "before.json").write_text(json.dumps({
+                "sha256": "abc", "bindings": {}, "symbols": {"_nv059665rm": "0x1000"},
+            }), encoding="utf-8")
+            (d / "after.json").write_text(json.dumps({
+                "sha256": "abc", "bindings": {}, "symbols": {"_nv059665rm": "0x1000"}, "perf_sha256": sha,
+            }), encoding="utf-8")
+            (d / "rea-capture.json").write_text(json.dumps({
+                "structuredContent": {
+                    "evidence_id": "test",
+                    "limitations": [],
+                    "normalized_result": {"exit": {"code": 0}, "frames": []},
+                }
+            }), encoding="utf-8")
+            # One load sample with zero config samples -> timeout_us is [].
+            (d / "perf-script.txt").write_text(
+                "app 1/1 1.000000001: mem:0x1000:x: 1000 _nv059665rm ABI:2 DI:0x10000 SI:0x20000 DX:0x0\n",
+                encoding="utf-8",
+            )
+            (d / "perf-dump.txt").write_text("", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = mod.main([str(d)])
+            self.assertEqual(rc, 1)
+            val = json.loads((d / "validation.json").read_text(encoding="utf-8"))
+            self.assertFalse(val["checks"]["all_initial_configs_4s_os_timer_and_load_flags_zero"])
+
+    def test_label_live_engines_rejects_bad_sha256_under_O(self):
+        mod = _load("gpu_label_live_engines", "tools/gpu_label_live_engines.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "nv-kernel.o_binary"
+            fake.write_bytes(b"bad")
+            with mock.patch.dict(os.environ, {"NV_RS_RM_OBJECT": str(fake)}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "sha256 mismatch"):
+                    mod.main([])
+
+    def test_live_timer_init_rejects_incomplete_default_and_config_samples(self):
+        mod = _load("check_original_live_timer_init", "tools/check_original_live_timer_init.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            perf_data = b"perf"
+            (d / "perf.data").write_bytes(perf_data)
+            sha = hashlib.sha256(perf_data).hexdigest()
+            syms = {
+                "_nv059507rm": "0x1000",
+                "_nv059487rm": "0x2000",
+                "_nv059665rm": "0x3000",
+            }
+            (d / "before.json").write_text(json.dumps({"sha256": "abc", "bindings": {}, "symbols": syms}), encoding="utf-8")
+            (d / "after.json").write_text(json.dumps({"sha256": "abc", "bindings": {}, "symbols": syms, "perf_sha256": sha}), encoding="utf-8")
+            (d / "rea-capture.json").write_text(json.dumps({
+                "structuredContent": {
+                    "evidence_id": "test",
+                    "limitations": [],
+                    "normalized_result": {"exit": {"code": 0}, "frames": []},
+                }
+            }), encoding="utf-8")
+            # Default sample missing DI and config sample missing DX must both enter rejected.
+            (d / "perf-script.txt").write_text(
+                "\n".join([
+                    "app 1/1 1.000000001: mem:0x1000:x: 1000 _nv059507rm ABI:2 SI:0x10000",
+                    "app 1/1 1.000000002: mem:0x2000:x: 2000 _nv059487rm ABI:2 DI:0x10000 SI:0x3d0900",
+                    "app 1/1 1.000000003: mem:0x3000:x: 3000 _nv059665rm ABI:2 DI:0x10000 SI:0x20000 DX:0x0",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (d / "perf-dump.txt").write_text("", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = mod.main([str(d)])
+            self.assertEqual(rc, 1)
+            val = json.loads((d / "validation.json").read_text(encoding="utf-8"))
+            self.assertFalse(val["checks"]["all_28_samples_parsed"])
+            self.assertEqual(len(val["rejected"]), 2)
+            self.assertTrue(any("default sample" in r for r in val["rejected"]))
+            self.assertTrue(any("config sample" in r for r in val["rejected"]))
+
+    def test_gpu_engine_dispatch_sites_rejects_mismatched_driver_version_or_offsets(self):
+        mod = _load("gpu_engine_dispatch_sites", "tools/gpu_engine_dispatch_sites.py")
+        raw_620 = b"version=620.70.06\x00"
+        sections = [(".modinfo", (0, 0, 0, 0, 0, len(raw_620), 0, 0, 0, 0))]
+        by_name = {".modinfo": 0}
+        symbols = {"_nv026844rm": (1, 0x100, 0x90, 2), "_nv031217rm": (1, 0x200, 0x350, 2), "_nv031215rm": (1, 0x600, 0x40, 2)}
+        lookup = {"_nv026844rm": 0xffffffffc0000100, "_nv031217rm": 0xffffffffc0000200, "_nv031215rm": 0xffffffffc0000600}
+        with self.assertRaisesRegex(SystemExit, "version mismatch"):
+            mod.verify_module_matches_capture(raw_620, sections, by_name, symbols, lookup, ("_nv026844rm", "_nv031217rm", "_nv031215rm"))
+
+        raw_580 = b"version=580.178.04\x00"
+        sections_580 = [(".modinfo", (0, 0, 0, 0, 0, len(raw_580), 0, 0, 0, 0))]
+        bad_lookup = {**lookup, "_nv031217rm": 0xffffffffc0000999}
+        with self.assertRaisesRegex(SystemExit, "symbol layout mismatch"):
+            mod.verify_module_matches_capture(raw_580, sections_580, by_name, symbols, bad_lookup, ("_nv026844rm", "_nv031217rm", "_nv031215rm"))
+
+    def test_label_live_engines_rejects_wrong_open_gpu_release(self):
+        mod = _load("gpu_label_live_engines", "tools/gpu_label_live_engines.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tree_620 = Path(tmp) / "open-gpu-620"
+            (tree_620 / "src/nvidia/generated").mkdir(parents=True)
+            (tree_620 / "version.mk").write_text("NVIDIA_VERSION = 620.70.06\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"OPEN_GPU_ROOT": str(tree_620), "NV_RS_ANALYSIS_ROOT": str(Path(tmp) / "none")}, clear=True):
+                self.assertIsNone(mod.find_generated_dir())
+            with self.assertRaisesRegex(SystemExit, "release mismatch"):
+                mod.find_generated_dir(tree_620 / "src/nvidia/generated")
+
+            tree_580 = Path(tmp) / "open-gpu-580"
+            gen_580 = tree_580 / "src/nvidia/generated"
+            gen_580.mkdir(parents=True)
+            (tree_580 / "version.mk").write_text("NVIDIA_VERSION = 580.178.04\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"OPEN_GPU_ROOT": str(tree_580)}, clear=True):
+                self.assertEqual(mod.find_generated_dir(), gen_580)
+
+
+if __name__ == "__main__":
+    unittest.main()

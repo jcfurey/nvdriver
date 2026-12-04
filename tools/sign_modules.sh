@@ -1,0 +1,75 @@
+#!/usr/bin/env sh
+# Sign built nvidia_rs kernel modules for UEFI Secure Boot using an enrolled MOK key.
+#
+# Usage:
+#   sudo sh tools/sign_modules.sh
+#   sudo sh tools/sign_modules.sh kernel-open/nvidia_rs.ko ...
+#   sudo MOK_KEY=/path/to/MOK.priv MOK_CERT=/path/to/MOK.der sh tools/sign_modules.sh
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+KVER=${KVER:-$(uname -r)}
+SIGN_FILE=${SIGN_FILE:-/usr/src/linux-headers-${KVER}/scripts/sign-file}
+HASH_ALGO=${HASH_ALGO:-sha256}
+
+if [ ! -x "$SIGN_FILE" ]; then
+    echo "error: sign-file not found or not executable: $SIGN_FILE" >&2
+    exit 1
+fi
+
+# Auto-detect standard Ubuntu MOK locations unless explicitly overridden.
+if [ -z "${MOK_KEY:-}" ] || [ -z "${MOK_CERT:-}" ]; then
+    if [ -r /var/lib/shim-signed/mok/MOK.priv ] && [ -r /var/lib/shim-signed/mok/MOK.der ]; then
+        MOK_KEY=/var/lib/shim-signed/mok/MOK.priv
+        MOK_CERT=/var/lib/shim-signed/mok/MOK.der
+    elif [ -r /var/lib/dkms/mok.key ] && [ -r /var/lib/dkms/mok.pub ]; then
+        MOK_KEY=/var/lib/dkms/mok.key
+        MOK_CERT=/var/lib/dkms/mok.pub
+    else
+        echo "error: could not find readable MOK key/cert (set MOK_KEY and MOK_CERT, or run with sudo)" >&2
+        exit 1
+    fi
+fi
+
+if [ ! -r "$MOK_KEY" ] || [ ! -r "$MOK_CERT" ]; then
+    echo "error: MOK_KEY ($MOK_KEY) or MOK_CERT ($MOK_CERT) is not readable (try running with sudo)" >&2
+    exit 1
+fi
+
+if command -v mokutil >/dev/null 2>&1; then
+    mokutil --test-key "$MOK_CERT" 2>&1 || true
+fi
+
+if [ "$#" -eq 0 ]; then
+    for candidate in \
+        "$ROOT/kernel-open/nvidia_rs.ko" \
+        "$ROOT/kernel-open/nvidia_rs_modeset.ko" \
+        "$ROOT/kernel-open/nvidia_rs_drm.ko" \
+        "$ROOT/kernel-open/nvidia_rs_peermem.ko" \
+        "$ROOT/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
+    do
+        if [ -f "$candidate" ]; then
+            set -- "$@" "$candidate"
+        fi
+    done
+fi
+
+if [ "$#" -eq 0 ]; then
+    echo "error: no .ko modules found to sign (run 'make modules && make modeset-bridge' first)" >&2
+    exit 1
+fi
+
+signed=0
+for mod do
+    if [ ! -f "$mod" ]; then
+        echo "error: module not found: $mod" >&2
+        exit 1
+    fi
+    "$SIGN_FILE" "$HASH_ALGO" "$MOK_KEY" "$MOK_CERT" "$mod"
+    signer=$(modinfo -F signer "$mod" 2>/dev/null || echo "unknown")
+    sig_id=$(modinfo -F sig_id "$mod" 2>/dev/null || echo "unknown")
+    echo "signed: $mod (sig_id=$sig_id, signer=$signer)"
+    signed=$((signed + 1))
+done
+
+echo "done: signed $signed module(s) with $MOK_CERT"

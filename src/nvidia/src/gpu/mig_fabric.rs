@@ -86,7 +86,7 @@ impl MigManager {
             start = start.saturating_add(width);
         }
         if chosen_mask == 0 {
-            return Err(NvStatus(0x28)); // NV_ERR_INSUFFICIENT_RESOURCES
+            return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
         }
 
         for (slot, entry) in self.instances.iter_mut().enumerate() {
@@ -102,7 +102,7 @@ impl MigManager {
                 return Ok(swizz_id);
             }
         }
-        Err(NvStatus(0x28))
+        Err(NvStatus(0x1a))
     }
 
     /// Destroys a MIG GPU Instance and frees its slices.
@@ -111,7 +111,7 @@ impl MigManager {
             if let Some(gi) = *entry {
                 if gi.swizz_id == swizz_id {
                     if gi.active_ci_mask != 0 {
-                        return NvStatus(0x59); // NV_ERR_STATE_IN_USE
+                        return NvStatus(0x63); // NV_ERR_STATE_IN_USE
                     }
                     self.used_slice_mask &= !gi.slice_mask;
                     *entry = None;
@@ -132,9 +132,29 @@ impl MigManager {
                 if gi.swizz_id == swizz_id {
                     let bit = 1u8 << ci_id;
                     if (gi.active_ci_mask & bit) != 0 {
-                        return NvStatus(0x59);
+                        return NvStatus(0x63);
                     }
                     gi.active_ci_mask |= bit;
+                    return NvStatus::OK;
+                }
+            }
+        }
+        NvStatus(0x57)
+    }
+
+    /// Destroys a Compute Instance (`0xc638`) inside `swizz_id`.
+    pub fn destroy_compute_instance(&mut self, swizz_id: u8, ci_id: u8) -> NvStatus {
+        if ci_id >= 8 {
+            return NvStatus(0x1f);
+        }
+        for entry in self.instances.iter_mut() {
+            if let Some(gi) = entry.as_mut() {
+                if gi.swizz_id == swizz_id {
+                    let bit = 1u8 << ci_id;
+                    if (gi.active_ci_mask & bit) == 0 {
+                        return NvStatus(0x57); // NV_ERR_OBJECT_NOT_FOUND
+                    }
+                    gi.active_ci_mask &= !bit;
                     return NvStatus::OK;
                 }
             }
@@ -184,8 +204,11 @@ impl FabricImexState {
         fabric_addr: u64,
         size_bytes: u64,
     ) -> NvStatus {
-        if handle == 0 || size_bytes == 0 {
+        if handle == 0 || size_bytes == 0 || fabric_addr.checked_add(size_bytes).is_none() {
             return NvStatus(0x1f);
+        }
+        if self.lookup_imex_handle(handle).is_some() {
+            return NvStatus(0x19); // NV_ERR_INSERT_DUPLICATE_NAME
         }
         for slot in self.exports.iter_mut() {
             if slot.is_none() {
@@ -199,7 +222,20 @@ impl FabricImexState {
                 return NvStatus::OK;
             }
         }
-        NvStatus(0x28)
+        NvStatus(0x1a)
+    }
+
+    /// Unexports a previously exported IMEX fabric memory handle and frees its slot.
+    pub fn unexport_fabric_memory(&mut self, handle: u64) -> NvStatus {
+        for slot in self.exports.iter_mut() {
+            if let Some(exp) = *slot {
+                if exp.handle == handle {
+                    *slot = None;
+                    return NvStatus::OK;
+                }
+            }
+        }
+        NvStatus(0x57)
     }
 
     pub fn lookup_imex_handle(&self, handle: u64) -> Option<ImexExport> {
@@ -230,11 +266,11 @@ mod tests {
         assert_eq!(mig.used_slice_mask, 0xff);
         assert_eq!(
             mig.create_gpu_instance(MigProfile::OneG),
-            Err(NvStatus(0x28))
+            Err(NvStatus(0x1a))
         );
 
         assert_eq!(mig.create_compute_instance(gi1, 0), NvStatus::OK);
-        assert_eq!(mig.destroy_gpu_instance(gi1), NvStatus(0x59)); // CI still active
+        assert_eq!(mig.destroy_gpu_instance(gi1), NvStatus(0x63)); // CI still active
         assert_eq!(mig.destroy_gpu_instance(gi2), NvStatus::OK);
         assert_eq!(mig.used_slice_mask, 0x0f);
 
@@ -249,5 +285,22 @@ mod tests {
         let found = imex.lookup_imex_handle(0xdead_beef).unwrap();
         assert_eq!(found.node_id, 3);
         assert_eq!(found.size_bytes, 1 << 30);
+
+        // Destroying CI unlocks GI teardown; IMEX rejects duplicates & supports unexport.
+        assert_eq!(mig.destroy_compute_instance(gi1, 0), NvStatus::OK);
+        assert_eq!(mig.destroy_compute_instance(gi1, 0), NvStatus(0x57));
+        assert_eq!(mig.destroy_gpu_instance(gi1), NvStatus::OK);
+        assert_eq!(mig.used_slice_mask, 0);
+
+        assert_eq!(
+            imex.export_fabric_memory(0xdead_beef, 0x2000_0000_0000, 1 << 30),
+            NvStatus(0x19)
+        );
+        assert_eq!(
+            imex.export_fabric_memory(0x1234, u64::MAX - 4, 16),
+            NvStatus(0x1f)
+        );
+        assert_eq!(imex.unexport_fabric_memory(0xdead_beef), NvStatus::OK);
+        assert!(imex.lookup_imex_handle(0xdead_beef).is_none());
     }
 }

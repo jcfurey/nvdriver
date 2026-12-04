@@ -4,7 +4,15 @@ TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$TASK_ROOT"
 TASK_OUT="$TASK_ROOT/target/wpr-shadow-owner"
 mkdir -p "$TASK_OUT"
-RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
+if [ -z "${RUSTC:-}" ]; then
+    if RUSTC=$(command -v rustc 2>/dev/null); then
+        :
+    elif [ -n "${CARGO_HOME:-}" ] && [ -x "$CARGO_HOME/bin/rustc" ]; then
+        RUSTC="$CARGO_HOME/bin/rustc"
+    else
+        RUSTC="$HOME/.cargo/bin/rustc"
+    fi
+fi
 cc -std=c11 -Wall -Wextra -Werror -pthread -Itests/dma-mock -c tests/dma-mock/ffi.c -o "$TASK_OUT/c-adapter.o"
 cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -c tests/dma-mock/wpr_registry.c -o "$TASK_OUT/registry.o"
 "$RUSTC" --edition=2024 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"

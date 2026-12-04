@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate GV100 stall traces from closed 580 ELF instructions and scripted MMIO."""
 import hashlib
+from _binary_path import resolve_580_binary
 import itertools
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ from unicorn.x86_const import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TEXT, DATA, STACK, EXIT = 0x10000000, 0x30000000, 0x40000000, 0x50000000
 GPU, INTR, GMMU, KERNEL_GMMU = DATA, DATA + 0x10000, DATA + 0x12000, DATA + 0x14000

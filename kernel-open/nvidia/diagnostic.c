@@ -82,6 +82,8 @@ static int nv_rs_release(struct inode *inode, struct file *file)
     struct nv_rs_file *context=file->private_data;
     (void)inode;
     file->private_data=NULL;
+    if (!context)
+        return 0;
     return nv_rs_file_cleanup_retire(&context->cleanup);
 }
 static long nv_rs_unlocked_ioctl(struct file *file, unsigned int command,
@@ -95,7 +97,10 @@ static long nv_rs_unlocked_ioctl(struct file *file, unsigned int command,
     u64 nested_pointer = 0;
     size_t nested_size = 0;
     bool rm_request;
-    int result = nv_rs_plan(command, argument, NULL, &request);
+    int result;
+    if (!context)
+        return -EBADFD;
+    result = nv_rs_plan(command, argument, NULL, &request);
     if (result == 1) {
         if (copy_from_user(&xfer, (void __user *)argument, sizeof(xfer)))
             return -EFAULT;
@@ -219,7 +224,12 @@ static int __init nvidia_rs_init(void)
     status=nv_rs_event_workqueue_init();
     if(status)goto fail_queue;
     status = nv_rs_software_manager_init();
-    if (status) goto fail_software_manager;
+    if (status) {
+        int unwind_err = nv_rs_software_manager_shutdown();
+        if (unwind_err)
+            pr_warn("nvidia_rs: partial software manager unwind failed (%d)\n", unwind_err);
+        goto fail_event_wq;
+    }
     /* RM API control node and UVM node: registered before the PCI driver. */
     status = nv_rs_rmapi_node_init();
     if (status) goto fail_software_manager;
@@ -234,6 +244,7 @@ static int __init nvidia_rs_init(void)
     return 0;
 fail_software_manager:
     drain_software_manager();
+fail_event_wq:
     nv_rs_event_workqueue_destroy();
 fail_queue:
     nv_rs_file_cleanup_queue_destroy(&nv_rs_file_cleanup_queue);

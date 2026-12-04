@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Execute original deferred service and queue pop instructions with handler mocks."""
 import hashlib,json,struct,warnings
+from _binary_path import resolve_580_binary
 from pathlib import Path
 warnings.filterwarnings('ignore',category=UserWarning,module='unicorn')
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE
 from unicorn.x86_const import *
 ROOT=Path(__file__).resolve().parents[1]
-ARTIFACT=Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary')
+ARTIFACT=resolve_580_binary()
 TEXT=0x10000000;DATA=0x30000000;STACK=0x40000000;STUB=0x50000000;STOP=0x60000000
 GPU=DATA;MMU=DATA+0x10000;QUEUE=DATA+0x20000;PACKETS=DATA+0x30000
 names=['_nv040917rm','_nv019426rm','_nv019428rm'];hooks={}

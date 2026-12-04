@@ -66,7 +66,7 @@ int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
     error = nv_rs_pci_dma_acquire(pci, bits);
     if (error) { nv_rs_pci_put(pci); return error; }
     dev = nv_rs_pci_device(pci);
-    if (!dev || !result || bits == 0 || bits > 64 || !dev->dma_mask)
+    if (!dev || bits == 0 || bits > 64 || !dev->dma_mask)
         { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -EINVAL; }
     if (nv_rs_pci_is_removed(pci)) { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ENODEV; }
     mask = DMA_BIT_MASK(bits);
@@ -90,6 +90,9 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i)
         if (ctx->slots[i].cpu) { mutex_unlock(&ctx->lock); return -EBUSY; }
     mutex_unlock(&ctx->lock);
+#ifndef NV_RS_DMA_HOST_FIXTURE
+    mutex_destroy(&ctx->lock);
+#endif
     nv_rs_pci_dma_release(ctx->pci);
     nv_rs_pci_put(ctx->pci);
     kfree(ctx);
@@ -108,6 +111,9 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
         ++count;
     }
     mutex_unlock(&ctx->lock);
+#ifndef NV_RS_DMA_HOST_FIXTURE
+    mutex_destroy(&ctx->lock);
+#endif
     if (freed) *freed = count;
     nv_rs_pci_dma_release(ctx->pci);
     nv_rs_pci_put(ctx->pci);
@@ -310,6 +316,30 @@ int nv_rs_dma_read_word(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_ba
 int nv_rs_dma_write_word(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b,
                          const struct nv_rs_dma_mapping *m, u64 offset, u32 value)
 { return shared_word(ctx, b, m, offset, &value, true); }
+
+int nv_rs_dma_cpu_ptr(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b,
+                      const struct nv_rs_dma_mapping *m, void **cpu_out, u64 *bytes_out)
+{
+    struct nv_rs_dma_slot *s;
+    if (!ctx || !cpu_out || !bytes_out)
+        return -EINVAL;
+    *cpu_out = NULL;
+    *bytes_out = 0;
+    mutex_lock(&ctx->lock);
+    if (nv_rs_pci_is_removed(ctx->pci)) {
+        mutex_unlock(&ctx->lock);
+        return -ENODEV;
+    }
+    s = lookup(ctx, b);
+    if (!s || !s->mapped || !mapping_matches(s, m)) {
+        mutex_unlock(&ctx->lock);
+        return -EINVAL;
+    }
+    *cpu_out = s->cpu;
+    *bytes_out = s->bytes;
+    mutex_unlock(&ctx->lock);
+    return 0;
+}
 
 int nv_rs_dma_flush_sysmem(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b)
 {

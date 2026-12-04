@@ -24,8 +24,11 @@ selected directly.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import struct
+import tempfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,129 +98,72 @@ LEGACY_FAMILY_BUNDLES = {
     "gp10x": (0x1143150, 0x1143308, 0x1143768),
 }
 
-parser = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawTextHelpFormatter)
-parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
-parser.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
-                    default="gv100",
-                    help="target firmware family to extract (default: gv100; 'all' extracts gv100+gm20x+gp100+gp10x)")
-parser.add_argument("--out", type=Path,
-                    default=ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw")
-parser.add_argument("--manifest", type=Path,
-                    default=ROOT / "reports/gv100-firmware-pack.json")
-parser.add_argument("--check", action="store_true",
-                    help="fail if the existing container or manifest would change")
-arguments = parser.parse_args()
-
-source = arguments.rm_object.read_bytes()
-if hashlib.sha256(source).hexdigest() != DIGEST:
-    raise SystemExit("the kernel object is not the 580.178.04 build this list was recovered from")
-e_shoff, = struct.unpack_from("<Q", source, 40)
-e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", source, 58)
-def _sh(idx):
-    return struct.unpack_from("<IIQQQQIIQQ", source, e_shoff + idx * e_shentsize)
-shstr_off = _sh(e_shstrndx)[4]
-secs = {}
-for idx in range(e_shnum):
-    s = _sh(idx)
-    end = source.index(b"\0", shstr_off + s[0])
-    secs[source[shstr_off + s[0]:end].decode()] = (idx, s)
-_, symtab = secs[".symtab"]
-sym_off, sym_ent = symtab[4], symtab[9]
-regions = {}
-for name, base in ((".data", 0x00f7e890), (".rodata", 0x0111d660)):
-    idx, s = secs[name]
-    regions[idx] = (base, source[s[4]:s[4] + s[5]])
-pointers = {}
-for rname, tname in ((".rela.data", ".data"), (".rela.rodata", ".rodata")):
-    _, rs = secs[rname]
-    tidx, _ = secs[tname]
-    tbase = regions[tidx][0]
-    for off in range(rs[4], rs[4] + rs[5], rs[9]):
-        r_off, r_info, r_add = struct.unpack_from("<QQq", source, off)
-        if (r_info & 0xffffffff) == 1:
-            r_sym = r_info >> 32
-            _, _, _, st_shndx, st_val, _ = struct.unpack_from("<IBBHQQ", source, sym_off + r_sym * sym_ent)
-            if st_shndx in regions:
-                pointers[tbase + r_off] = regions[st_shndx][0] + st_val + r_add
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing_stat = None
+    try:
+        existing_stat = os.stat(path)
+    except FileNotFoundError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if existing_stat is not None:
+            mode = stat.S_IMODE(existing_stat.st_mode)
+            try:
+                os.chown(tmp, existing_stat.st_uid, existing_stat.st_gid)
+            except PermissionError:
+                pass
+        else:
+            mode = 0o644
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
-def read(address, length):
-    for base, data in regions.values():
-        if base <= address and address + length <= base + len(data):
-            return bytes(data[address - base:address - base + length])
-    raise SystemExit(f"{address:#x}+{length:#x} is outside the object's data sections")
+def _parse_elf_regions(source: bytes):
+    e_shoff, = struct.unpack_from("<Q", source, 40)
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", source, 58)
 
+    def _sh(idx):
+        return struct.unpack_from("<IIQQQQIIQQ", source, e_shoff + idx * e_shentsize)
 
-def word(address):
-    return struct.unpack("<I", read(address, 4))[0]
+    shstr_off = _sh(e_shstrndx)[4]
+    secs = {}
+    for idx in range(e_shnum):
+        s = _sh(idx)
+        end = source.index(b"\0", shstr_off + s[0])
+        secs[source[shstr_off + s[0]:end].decode()] = (idx, s)
+    _, symtab = secs[".symtab"]
+    sym_off, sym_ent = symtab[4], symtab[9]
+    regions = {}
+    for name, base in ((".data", 0x00f7e890), (".rodata", 0x0111d660)):
+        idx, s = secs[name]
+        regions[idx] = (base, source[s[4]:s[4] + s[5]])
+    pointers = {}
+    for rname, tname in ((".rela.data", ".data"), (".rela.rodata", ".rodata")):
+        _, rs = secs[rname]
+        tidx, _ = secs[tname]
+        tbase = regions[tidx][0]
+        for off in range(rs[4], rs[4] + rs[5], rs[9]):
+            r_off, r_info, r_add = struct.unpack_from("<QQq", source, off)
+            if (r_info & 0xffffffff) == 1:
+                r_sym = r_info >> 32
+                _, _, _, st_shndx, st_val, _ = struct.unpack_from(
+                    "<IBBHQQ", source, sym_off + r_sym * sym_ent
+                )
+                if st_shndx in regions:
+                    pointers[tbase + r_off] = regions[st_shndx][0] + st_val + r_add
+    return regions, pointers
 
-
-def descriptor(offset, bundle=0, tag=0):
-    decoded_size, stored_bytes = word(offset), word(offset + 4)
-    flags = word(offset + 0x10)
-    stored = read(pointers[offset + 8], stored_bytes)
-    if flags & 1:
-        inflater = zlib.decompressobj(-15)
-        decoded = inflater.decompress(stored)
-        consumed = stored_bytes - len(inflater.unused_data)
-    else:
-        decoded, consumed = stored, stored_bytes
-    # The original pads primary outputs to 256 bytes; only the prefix is produced here.
-    if len(decoded) > decoded_size:
-        raise SystemExit(f"descriptor {offset:#x} decodes past its declared size")
-    return {"descriptor": offset, "bundle": bundle, "tag": tag, "decoded_size": decoded_size,
-            "stored_bytes": stored_bytes, "flags": flags, "stored": stored,
-            "consumed": consumed, "produced": len(decoded),
-            "decoded_sha256": hashlib.sha256(decoded).hexdigest()}
-
-
-records = []
-seen = {}
-for bundle in BUNDLES:
-    for index in range(word(bundle)):
-        entry = bundle + 8 + 16 * index
-        record = descriptor(pointers[entry + 8], bundle, word(entry))
-        records.append(record)
-        seen[record["descriptor"]] = record
-for offset in DIRECT:
-    if offset not in seen:
-        records.append(descriptor(offset))
-        seen[offset] = records[-1]
-for bundle in LATER_BUNDLES:
-    for index in range(word(bundle)):
-        entry = bundle + 8 + 16 * index
-        if pointers[entry + 8] in seen:
-            raise SystemExit(f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}")
-        records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
-        seen[records[-1]["descriptor"]] = records[-1]
-for offset in LATER_DIRECT:
-    if offset in seen:
-        raise SystemExit(f"descriptor {offset:#x} is already selected")
-    records.append(descriptor(offset))
-    seen[offset] = records[-1]
-
-for offset in UNLOAD_DIRECT:
-    if offset in seen:
-        raise SystemExit(f"descriptor {offset:#x} is already selected")
-    records.append(descriptor(offset))
-    seen[offset] = records[-1]
-for offset in MSENC_DIRECT:
-    if offset in seen:
-        raise SystemExit(f"descriptor {offset:#x} is already selected")
-    records.append(descriptor(offset))
-    seen[offset] = records[-1]
-for bundle in MINION_BUNDLES:
-    for index in range(word(bundle)):
-        entry = bundle + 8 + 16 * index
-        if pointers[entry + 8] in seen:
-            raise SystemExit(f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}")
-        records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
-        seen[records[-1]["descriptor"]] = records[-1]
-if [pointers[0x11432e0 + 8 + 16 * index + 8] for index in range(word(0x11432e0))] != [
-        0x114fb00, 0x114fb18] or [word(0x11432e0 + 8 + 16 * index) for index in range(2)] != [
-            0x12, 0x23]:
-    raise SystemExit("bundle 0x11432e0 is not the PMU boot loader pair")
 
 def pack_container(recs):
     hdr = 48 + 64 * len(recs)
@@ -236,76 +182,186 @@ def pack_container(recs):
             + bytes(tbl) + bytes(pay))
 
 
-container = pack_container(records)
-manifest = {
-    "source_sha256": DIGEST,
-    "container": "nvidia-rs/580.178.04/gv100.fw",
-    "container_bytes": len(container),
-    "container_sha256": hashlib.sha256(container).hexdigest(),
-    "previous_container": {
-        "records": 59, "bytes": 93476,
-        "sha256": "d0cc11446bf4c2422a47845216535f001fa51b868f541d54d9fbd3fbf28cb4e6",
-        "note": "Container before the NVDEC HS (both bundles), NVDEC LS, PMU LS and SEC2 LS records were "
-                "appended. Its 59 records are the first 59 of this one with the same "
-                "descriptor, bundle, tag, sizes, flags and stored hashes; only their payload "
-                "offsets moved because the record table grew.",
-    },
-    "container_of_77_records": {
-        "records": 77, "bytes": 407461,
-        "sha256": "e4609de4e540648ac2c008d953229f952c9fdae984fb4dc11a76e0e5afa8d8f3",
-        "note": "Container before the NVDEC LS descriptor, the NVDEC LS signature and the PMU LS "
-                "signature were appended for the WPR image builder. Its 77 records are the "
-                "first 77 of this one, unchanged except for their payload offsets.",
-    },
-    "container_of_80_records": {
-        "records": 80, "bytes": 408216,
-        "sha256": "949c532bc7579b7c1b2c57741f34019fea48967b4456f2a3a6aae0b6b5dd741a",
-        "note": "Container before the header of the PMU HS boot loader (descriptor 0x114fb00) "
-                "was appended for the ACR unload. Its 80 records are the first 80 of this one, "
-                "unchanged except for their payload offsets.",
-    },
-    "scope": "Stored bytes of the selected packed firmware descriptors, copied unchanged from "
-             "the original kernel object's read-only data. Payloads remain packed and their "
-             "authenticity is established only by the GPU.",
-    "records": [{key: (f"{value:#x}" if key in ("descriptor", "bundle", "tag", "flags") else value)
-                 for key, value in record.items() if key != "stored"}
-                | {"stored_sha256": hashlib.sha256(record["stored"]).hexdigest()}
-                for record in records],
-}
-manifest_text = json.dumps(manifest, indent=1) + "\n"
-def build_legacy_pack(family_name):
-    fam_records = []
-    fam_seen = {}
-    for bundle in LEGACY_FAMILY_BUNDLES[family_name]:
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
+    parser.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
+                        default="gv100",
+                        help="target firmware family to extract (default: gv100; 'all' extracts gv100+gm20x+gp100+gp10x)")
+    parser.add_argument("--out", type=Path,
+                        default=ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw")
+    parser.add_argument("--manifest", type=Path,
+                        default=ROOT / "reports/gv100-firmware-pack.json")
+    parser.add_argument("--check", action="store_true",
+                        help="fail if the existing container or manifest would change")
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    arguments = parse_args(argv)
+    if not arguments.rm_object.is_file():
+        raise SystemExit(
+            f"kernel object not found: {arguments.rm_object}\n"
+            "Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary"
+        )
+    source = arguments.rm_object.read_bytes()
+    if hashlib.sha256(source).hexdigest() != DIGEST:
+        raise SystemExit("the kernel object is not the 580.178.04 build this list was recovered from")
+    regions, pointers = _parse_elf_regions(source)
+
+    def read(address, length):
+        for base, data in regions.values():
+            if base <= address and address + length <= base + len(data):
+                return bytes(data[address - base:address - base + length])
+        raise SystemExit(f"{address:#x}+{length:#x} is outside the object's data sections")
+
+    def word(address):
+        return struct.unpack("<I", read(address, 4))[0]
+
+    def descriptor(offset, bundle=0, tag=0):
+        decoded_size, stored_bytes = word(offset), word(offset + 4)
+        flags = word(offset + 0x10)
+        stored = read(pointers[offset + 8], stored_bytes)
+        if flags & 1:
+            inflater = zlib.decompressobj(-15)
+            decoded = inflater.decompress(stored)
+            consumed = stored_bytes - len(inflater.unused_data)
+        else:
+            decoded, consumed = stored, stored_bytes
+        # The original pads primary outputs to 256 bytes; only the prefix is produced here.
+        if len(decoded) > decoded_size:
+            raise SystemExit(f"descriptor {offset:#x} decodes past its declared size")
+        return {"descriptor": offset, "bundle": bundle, "tag": tag, "decoded_size": decoded_size,
+                "stored_bytes": stored_bytes, "flags": flags, "stored": stored,
+                "consumed": consumed, "produced": len(decoded),
+                "decoded_sha256": hashlib.sha256(decoded).hexdigest()}
+
+    records = []
+    seen = {}
+    for bundle in BUNDLES:
         for index in range(word(bundle)):
             entry = bundle + 8 + 16 * index
-            desc_addr = pointers[entry + 8]
-            if desc_addr in fam_seen:
-                continue
-            rec = descriptor(desc_addr, bundle, word(entry))
-            fam_records.append(rec)
-            fam_seen[desc_addr] = rec
-    blob = pack_container(fam_records)
-    out_path = arguments.out.parent / f"{family_name}.fw"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(blob)
-    print(f"{family_name}.fw: {len(fam_records)} records, {len(blob)} bytes, "
-          f"sha256 {hashlib.sha256(blob).hexdigest()}")
+            record = descriptor(pointers[entry + 8], bundle, word(entry))
+            records.append(record)
+            seen[record["descriptor"]] = record
+    for offset in DIRECT:
+        if offset not in seen:
+            records.append(descriptor(offset))
+            seen[offset] = records[-1]
+    for bundle in LATER_BUNDLES:
+        for index in range(word(bundle)):
+            entry = bundle + 8 + 16 * index
+            if pointers[entry + 8] in seen:
+                raise SystemExit(f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}")
+            records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
+            seen[records[-1]["descriptor"]] = records[-1]
+    for offset in LATER_DIRECT:
+        if offset in seen:
+            raise SystemExit(f"descriptor {offset:#x} is already selected")
+        records.append(descriptor(offset))
+        seen[offset] = records[-1]
+
+    for offset in UNLOAD_DIRECT:
+        if offset in seen:
+            raise SystemExit(f"descriptor {offset:#x} is already selected")
+        records.append(descriptor(offset))
+        seen[offset] = records[-1]
+    for offset in MSENC_DIRECT:
+        if offset in seen:
+            raise SystemExit(f"descriptor {offset:#x} is already selected")
+        records.append(descriptor(offset))
+        seen[offset] = records[-1]
+    for bundle in MINION_BUNDLES:
+        for index in range(word(bundle)):
+            entry = bundle + 8 + 16 * index
+            if pointers[entry + 8] in seen:
+                raise SystemExit(f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}")
+            records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
+            seen[records[-1]["descriptor"]] = records[-1]
+    if [pointers[0x11432e0 + 8 + 16 * index + 8] for index in range(word(0x11432e0))] != [
+            0x114fb00, 0x114fb18] or [word(0x11432e0 + 8 + 16 * index) for index in range(2)] != [
+                0x12, 0x23]:
+        raise SystemExit("bundle 0x11432e0 is not the PMU boot loader pair")
+
+    container = pack_container(records)
+    manifest = {
+        "source_sha256": DIGEST,
+        "container": "nvidia-rs/580.178.04/gv100.fw",
+        "container_bytes": len(container),
+        "container_sha256": hashlib.sha256(container).hexdigest(),
+        "previous_container": {
+            "records": 59, "bytes": 93476,
+            "sha256": "d0cc11446bf4c2422a47845216535f001fa51b868f541d54d9fbd3fbf28cb4e6",
+            "note": "Container before the NVDEC HS (both bundles), NVDEC LS, PMU LS and SEC2 LS records were "
+                    "appended. Its 59 records are the first 59 of this one with the same "
+                    "descriptor, bundle, tag, sizes, flags and stored hashes; only their payload "
+                    "offsets moved because the record table grew.",
+        },
+        "container_of_77_records": {
+            "records": 77, "bytes": 407461,
+            "sha256": "e4609de4e540648ac2c008d953229f952c9fdae984fb4dc11a76e0e5afa8d8f3",
+            "note": "Container before the NVDEC LS descriptor, the NVDEC LS signature and the PMU LS "
+                    "signature were appended for the WPR image builder. Its 77 records are the "
+                    "first 77 of this one, unchanged except for their payload offsets.",
+        },
+        "container_of_80_records": {
+            "records": 80, "bytes": 408216,
+            "sha256": "949c532bc7579b7c1b2c57741f34019fea48967b4456f2a3a6aae0b6b5dd741a",
+            "note": "Container before the header of the PMU HS boot loader (descriptor 0x114fb00) "
+                    "was appended for the ACR unload. Its 80 records are the first 80 of this one, "
+                    "unchanged except for their payload offsets.",
+        },
+        "scope": "Stored bytes of the selected packed firmware descriptors, copied unchanged from "
+                 "the original kernel object's read-only data. Payloads remain packed and their "
+                 "authenticity is established only by the GPU.",
+        "records": [{key: (f"{value:#x}" if key in ("descriptor", "bundle", "tag", "flags") else value)
+                     for key, value in record.items() if key != "stored"}
+                    | {"stored_sha256": hashlib.sha256(record["stored"]).hexdigest()}
+                    for record in records],
+    }
+    manifest_text = json.dumps(manifest, indent=1) + "\n"
+
+    def build_legacy_pack(family_name):
+        fam_records = []
+        fam_seen = {}
+        for bundle in LEGACY_FAMILY_BUNDLES[family_name]:
+            for index in range(word(bundle)):
+                entry = bundle + 8 + 16 * index
+                desc_addr = pointers[entry + 8]
+                if desc_addr in fam_seen:
+                    continue
+                rec = descriptor(desc_addr, bundle, word(entry))
+                fam_records.append(rec)
+                fam_seen[desc_addr] = rec
+        blob = pack_container(fam_records)
+        out_path = arguments.out.parent / f"{family_name}.fw"
+        if arguments.check:
+            if not out_path.exists() or out_path.read_bytes() != blob:
+                raise SystemExit(f"the {family_name}.fw firmware container is missing or stale: {out_path}")
+        else:
+            _atomic_write_bytes(out_path, blob)
+        print(f"{family_name}.fw: {len(fam_records)} records, {len(blob)} bytes, "
+              f"sha256 {hashlib.sha256(blob).hexdigest()}")
+
+    if arguments.family in ("gv100", "all"):
+        if arguments.check:
+            if (not arguments.out.exists() or arguments.out.read_bytes() != container
+                    or not arguments.manifest.exists()
+                    or arguments.manifest.read_text() != manifest_text):
+                raise SystemExit("the firmware container or manifest is stale")
+        else:
+            _atomic_write_bytes(arguments.out, container)
+            _atomic_write_bytes(arguments.manifest, manifest_text.encode("utf-8"))
+        print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
+
+    if arguments.family == "all":
+        for fam in ("gm20x", "gp100", "gp10x"):
+            build_legacy_pack(fam)
+    elif arguments.family in LEGACY_FAMILY_BUNDLES:
+        build_legacy_pack(arguments.family)
+    return 0
 
 
-if arguments.family in ("gv100", "all"):
-    if arguments.check:
-        if (not arguments.out.exists() or arguments.out.read_bytes() != container
-                or arguments.manifest.read_text() != manifest_text):
-            raise SystemExit("the firmware container or manifest is stale")
-    else:
-        arguments.out.parent.mkdir(parents=True, exist_ok=True)
-        arguments.out.write_bytes(container)
-        arguments.manifest.write_text(manifest_text)
-    print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
-
-if arguments.family == "all":
-    for fam in ("gm20x", "gp100", "gp10x"):
-        build_legacy_pack(fam)
-elif arguments.family in LEGACY_FAMILY_BUNDLES:
-    build_legacy_pack(arguments.family)
+if __name__ == "__main__":
+    raise SystemExit(main())

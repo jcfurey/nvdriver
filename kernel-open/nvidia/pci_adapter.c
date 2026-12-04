@@ -14,14 +14,30 @@
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/kref.h>
+#include <linux/atomic.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
+#include <linux/vgaarb.h>
+#ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
+#include <asm/video.h>
+#endif
 #endif
 #include "pci_adapter.h"
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
+#if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
 static bool enable_resizable_bar = true;
+#ifndef NV_RS_PCI_HOST_FIXTURE
 module_param(enable_resizable_bar, bool, 0444);
-MODULE_PARM_DESC(enable_resizable_bar, "Automatically resize PCIe BAR1 to the largest supported ReBAR aperture (default: 1)");
+MODULE_PARM_DESC(enable_resizable_bar, "Automatically resize PCIe BAR1 to the largest supported ReBAR aperture (default: 1; skipped on primary boot display or framebuffer-claimed BAR1)");
+#endif
+
+static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
+{
+#if defined(NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE) && IS_ENABLED(CONFIG_VIDEO)
+    if (video_is_primary_device(&pdev->dev))
+        return true;
+#endif
+    return vga_default_device() == pdev;
+}
 #endif
 struct nv_rs_pci {
     struct pci_dev *pdev;
@@ -31,6 +47,8 @@ struct nv_rs_pci {
     resource_size_t bar2_length;
     void __iomem *bar1;
     resource_size_t bar1_length;
+    void __iomem *bar1_wc;
+    resource_size_t bar1_wc_length;
     struct mutex access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -42,12 +60,16 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    atomic_t pm_resuming;
+#endif
 };
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
     pci_clear_master(p->pdev);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
+    if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
     pci_release_region(p->pdev, 0);
@@ -85,9 +107,24 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
     return 0;
 }
 #ifndef NV_RS_PCI_HOST_FIXTURE
+void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *p)
+{
+    if (p)
+        atomic_inc(&p->pm_resuming);
+}
+
+void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *p)
+{
+    if (p)
+        atomic_dec(&p->pm_resuming);
+}
+
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume
- * may sleep, so it runs outside the BAR-access mutex. */
+ * may sleep, so it runs outside the BAR-access mutex. When called from the
+ * runtime kthread spawned synchronously inside a PM/RTD3 resume callback
+ * (`pm_resuming > 0`), take a non-blocking refcount so `pm_runtime_resume_and_get`
+ * cannot deadlock waiting for the in-progress `RPM_RESUMING` callback. */
 int nv_rs_pci_power_get(struct nv_rs_pci *p)
 {
     struct device *dev;
@@ -96,7 +133,7 @@ int nv_rs_pci_power_get(struct nv_rs_pci *p)
     if (nv_rs_pci_is_removed(p))
         return -ENODEV;
     dev = &p->pdev->dev;
-    if (pm_runtime_enabled(dev)) {
+    if (pm_runtime_enabled(dev) && atomic_read(&p->pm_resuming) == 0) {
         error = pm_runtime_resume_and_get(dev);
         if (error)
             return error;
@@ -151,54 +188,79 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
         !pci_resource_start(pdev, 0) || pci_resource_len(pdev, 0) < 0xa04)
         return -ENXIO;
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
+#if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
     /* Unlock Resizable BAR1 automatically (enabled by default, no GeForce/product-tier gate).
-     * Mirrors Linux PCI ReBAR expansion before pci_enable_device_mem() / BAR1 mapping. */
+     * Mirrors Linux PCI ReBAR expansion before pci_enable_device_mem() / BAR1 mapping,
+     * but refuses to disable PCI_COMMAND_MEMORY or release BAR1 when the GPU is the primary
+     * boot display device or a child resource (e.g. simpledrm/efifb framebuffer) claims BAR1/BAR3. */
     if (enable_resizable_bar) {
         const int bar1 = 1;
         const int bar3 = 3;
-        unsigned long sizes = pci_rebar_get_possible_sizes(pdev, bar1);
+        resource_size_t bar1_len = pci_resource_len(pdev, bar1);
+        unsigned long sizes = bar1_len ? pci_rebar_get_possible_sizes(pdev, bar1) : 0;
         if (sizes != 0) {
             int requested = fls(sizes) - 1;
-            int old_size = pci_rebar_bytes_to_size(pci_resource_len(pdev, bar1));
+            int old_size = pci_rebar_bytes_to_size(bar1_len);
             struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
-            if (requested > old_size && (!host || !host->preserve_config)) {
-                u16 cmd = 0;
-                int r;
-                pci_read_config_word(pdev, PCI_COMMAND, &cmd);
-                pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
-                pci_release_resource(pdev, bar1);
-                pci_release_resource(pdev, bar3);
-                for (;;) {
+            if (old_size >= 0 && requested > old_size && (!host || !host->preserve_config)) {
+                if (nv_rs_pci_is_primary_display(pdev) ||
+                    pdev->resource[bar1].child != NULL ||
+                    pdev->resource[bar3].child != NULL) {
+                    dev_info(&pdev->dev,
+                             "nvdriver: skipping BAR1 ReBAR resize on active primary/framebuffer GPU\n");
+                } else {
+                    u16 cmd = 0;
+                    int r;
+                    bool release_bar3 = pci_resource_len(pdev, bar3) != 0 &&
+                                        !(pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET);
+                    bool resized = false;
+
+                    pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+                    pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
+                    pci_release_resource(pdev, bar1);
+                    if (release_bar3)
+                        pci_release_resource(pdev, bar3);
+                    for (;;) {
 #if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-                    r = pci_resize_resource(pdev, bar1, requested, 0);
+                        r = pci_resize_resource(pdev, bar1, requested, 0);
 #else
-                    r = pci_resize_resource(pdev, bar1, requested);
+                        r = pci_resize_resource(pdev, bar1, requested);
 #endif
-                    if (r == 0)
-                        break;
-                    if (r == -ENOSPC && requested > old_size) {
-                        clear_bit(requested, &sizes);
-                        if (sizes == 0)
+                        if (r == 0) {
+                            resized = (requested != old_size);
                             break;
-                        requested = fls(sizes) - 1;
-                        continue;
+                        }
+                        if (r == -ENOSPC && requested > old_size) {
+                            clear_bit(requested, &sizes);
+                            if (sizes == 0)
+                                break;
+                            requested = fls(sizes) - 1;
+                            if (requested <= old_size)
+                                break;
+                            continue;
+                        }
+                        break;
                     }
-                    break;
-                }
-                pci_assign_unassigned_bus_resources(pdev->bus);
-                if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
-                    (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET)) {
-                    if (requested != old_size) {
+                    pci_assign_unassigned_bus_resources(pdev->bus);
+                    if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
+                        (release_bar3 && (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET))) {
+                        if (resized) {
 #if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-                        (void)pci_resize_resource(pdev, bar1, old_size, 0);
+                            r = pci_resize_resource(pdev, bar1, old_size, 0);
 #else
-                        (void)pci_resize_resource(pdev, bar1, old_size);
+                            r = pci_resize_resource(pdev, bar1, old_size);
 #endif
-                        pci_assign_unassigned_bus_resources(pdev->bus);
+                            if (r != 0)
+                                dev_warn(&pdev->dev,
+                                         "nvdriver: failed to restore original BAR1 size (%d)\n", r);
+                            pci_assign_unassigned_bus_resources(pdev->bus);
+                        }
+                        if (pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET)
+                            dev_warn(&pdev->dev,
+                                     "nvdriver: BAR1 remained unassigned after ReBAR resize attempt\n");
                     }
+                    pci_write_config_word(pdev, PCI_COMMAND, cmd);
                 }
-                pci_write_config_word(pdev, PCI_COMMAND, cmd);
             }
         }
     }
@@ -218,6 +280,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     error = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
     if (error) goto fail_mapping;
     p->dma_bits = 32;
+    /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
+    dma_set_max_seg_size(&pdev->dev, U32_MAX);
     mutex_init(&p->access);
     raw_spin_lock_init(&p->timer_irq);
     raw_spin_lock_init(&p->fifo_irq);
@@ -316,6 +380,39 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_unlock(&p->access);
     return error;
 }
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+{
+    u16 command, status;
+    int error;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !pci_is_pcie(p->pdev)) {
+        error = -ENODEV;
+        goto unlock;
+    }
+    pci_clear_master(p->pdev);
+    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
+        command == U16_MAX || (command & PCI_COMMAND_MASTER)) {
+        error = -EIO;
+        goto unlock;
+    }
+    if (!pci_wait_for_pending_transaction(p->pdev)) {
+        error = -ETIMEDOUT;
+        goto unlock;
+    }
+    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &status) ||
+        status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND)) {
+        error = -EIO;
+        goto unlock;
+    }
+    error = 0;
+unlock:
+    mutex_unlock(&p->access);
+    return error;
+}
+
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present)
 {
@@ -501,6 +598,143 @@ int nv_rs_pci_bar1_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_bar1_access(p, offset, &value, true);
 }
+int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
+{
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    return -ENODEV;
+#else
+    int error = 0;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (p->bar1_wc) error = -EBUSY;
+    else if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
+             offset > pci_resource_len(p->pdev, 1) - bytes)
+        error = -ENXIO;
+    else {
+        p->bar1_wc = ioremap_wc(pci_resource_start(p->pdev, 1) + offset, bytes);
+        if (!p->bar1_wc) error = -ENOMEM;
+        else p->bar1_wc_length = bytes;
+    }
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *p)
+{
+    if (!p) return;
+#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
+    mutex_lock(&p->access);
+    if (p->bar1_wc) iounmap(p->bar1_wc);
+    p->bar1_wc = NULL;
+    p->bar1_wc_length = 0;
+    mutex_unlock(&p->access);
+#endif
+}
+int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
+{
+    if (!p || !value || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
+    {
+        char __iomem *src = (char __iomem *)p->bar1_wc + rel_off;
+        u32 lo = readl(src);
+        u32 hi = readl(src + 4);
+        *value = (u64)lo | ((u64)hi << 32);
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
+{
+    if (!p || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        writel_relaxed((u32)value, dst);
+        writel_relaxed((u32)(value >> 32), dst + 4);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *p, u64 rel_off, const u32 *words, u32 count)
+{
+    u32 i;
+    if (!p || !words || (rel_off & 3)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 4 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++)
+            writel_relaxed(words[i], dst + 4 * i);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *p, u64 rel_off, u32 value, u32 count)
+{
+    u32 i;
+    if (!p || (rel_off & 3)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 4 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++)
+            writel_relaxed(value, dst + 4 * i);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
+{
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+    /* Single atomic 64-bit MMIO store so live MMU PTEs never tear across DWORDS. */
+    writeq_relaxed(pte, dst);
+#else
+    writel_relaxed((u32)pte, dst);
+    writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
+#endif
+}
+int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *p, u64 rel_off, u64 phys_start,
+                                      u64 step_bytes, u64 flags, u32 count)
+{
+    u32 i;
+    if (!p || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++) {
+            u64 pa = phys_start + (u64)i * step_bytes;
+            u64 pte = (pa >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *p, u64 rel_off, const u64 *dmas,
+                                        u64 flags, u32 count)
+{
+    u32 i;
+    if (!p || !dmas || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++) {
+            u64 pte = (dmas[i] >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
 int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 {
     return nv_rs_pci_access(p, offset, value, false);
@@ -523,6 +757,51 @@ int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
         char __iomem *dst = (char __iomem *)p->bar0 + offset;
         for (i = 0; i < count; i++)
             writel(value, dst + 4 * i);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar0_write_vram_ptes(struct nv_rs_pci *p, u64 offset, u64 phys_start,
+                                   u64 step_bytes, u64 flags, u32 count)
+{
+    u32 i;
+    int error = 0;
+    if (!p || (offset & 7)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 8 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++) {
+            u64 pa = phys_start + (u64)i * step_bytes;
+            u64 pte = (pa >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        wmb();
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar0_write_sysmem_ptes(struct nv_rs_pci *p, u64 offset, const u64 *dmas,
+                                     u64 flags, u32 count)
+{
+    u32 i;
+    int error = 0;
+    if (!p || !dmas || (offset & 7)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 8 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++) {
+            u64 pte = (dmas[i] >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        wmb();
     }
     mutex_unlock(&p->access);
     return error;
@@ -579,12 +858,14 @@ void nv_rs_pci_fifo_irq_unlock(struct nv_rs_pci *p, unsigned long flags)
 
 void nv_rs_pci_context_wc_flush(void)
 {
-#if defined(CONFIG_X86_64) || defined(NV_RS_PCI_HOST_FIXTURE)
+#if defined(CONFIG_X86_64) || (defined(NV_RS_PCI_HOST_FIXTURE) && defined(__x86_64__))
     __asm__ __volatile__("sfence" ::: "memory");
-#elif defined(CONFIG_ARM64)
+#elif defined(CONFIG_ARM64) || (defined(NV_RS_PCI_HOST_FIXTURE) && defined(__aarch64__))
     __asm__ __volatile__("dsb st" ::: "memory");
+#elif defined(NV_RS_PCI_HOST_FIXTURE)
+    __sync_synchronize();
 #else
-    mb();
+    wmb();
 #endif
 }
 

@@ -23,6 +23,7 @@ function at +220 of the GPU+1f78 object (GV100 _nv018640rm, which has its own
 oracle in check_gpu_bus_stage_binary.py). No hardware is involved.
 """
 import bisect
+from _binary_path import resolve_580_binary
 import hashlib
 import itertools
 import json
@@ -36,7 +37,7 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TEXT, DATA, STACK, STOP = 0x10000000, 0x30000000, 0x40000000, 0x50000000
 (GPU, MC, CHILD, CHIP, RM, BIF, KERNEL_BIF, BUS, TIMER, INTR, PMU, FIFO, LIST) = (

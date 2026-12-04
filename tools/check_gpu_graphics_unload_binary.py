@@ -15,9 +15,15 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-ARGUMENTS = sys.argv[1:]
+from _gpu_graphics_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
+ARGUMENTS = list(sys.argv[1:])
+_saved_argv = list(sys.argv)
 sys.argv = sys.argv[:1]
-import check_gpu_graphics_zbc_binary as z  # noqa: E402
+try:
+    import check_gpu_graphics_zbc_binary as z  # noqa: E402
+finally:
+    sys.argv = _saved_argv
 
 h = z.h
 ROOT = h.ROOT
@@ -45,8 +51,8 @@ def loaded(case):
         load["reads"][0x12006c] = [0x10]
         z.prepare(load)
         h.state["real"] = False
-        assert h.call("_nv033665rm", h.GPU, h.GR, 0) & 0xffffffff == 0
-        assert h.d(h.GR + 0x1620) == 1 and h.b(h.GR + 0x1591) == 1
+        require(h.call("_nv033665rm", h.GPU, h.GR, 0) & 0xffffffff == 0, "_nv033665rm failed")
+        require(h.d(h.GR + 0x1620) == 1 and h.b(h.GR + 0x1591) == 1, "unexpected GR load state")
         LOADED[key] = (bytes(h.cpu.mem_read(h.OBJ, h.OBJ_SIZE)),
                        bytes(h.cpu.mem_read(h.HEAP, h.state["heap"] - h.HEAP)), h.state["heap"],
                        {name: bytes(h.cpu.mem_read(h.BASES[name], len(h.sections[name])))
@@ -86,14 +92,15 @@ def unload(kind="U", **changes):
               " ".join(f"{h.d(records + 0x1f0 * gpc):x}" for gpc in range(count))]
     h.state["events"].clear()
     status = h.call("_nv033671rm", h.GPU, h.GR, case["flags"]) & 0xffffffff
-    assert not h.state["continuations"]
+    require(not h.state["continuations"], "unexpected pending continuations")
     events = z.kept(h.state["events"])
     rows.append(f"{kind};" + ";".join(fields) + f";{status:x};{h.d(h.GR + 0x1620):x} "
                 f"{h.b(h.GR + 0x1591):x};" + " ".join(events))
     return status, events
 
 
-def main():
+def main(check=False):
+    rows.clear()
     h.hook("os_delay_us", lambda a: h.emit(f"du:{a[0] & 0xffffffff:x}") or 0)
     # R: the Falcon functions as the original runs them on the emulated objects. The Falcon
     # objects are only constructed here (no Falcon PreInit or Init), so this row documents the
@@ -107,7 +114,7 @@ def main():
     h.fixture(gpccs_88, falcon("g88"))
     h.fixture("_nv033702rm", lambda a: h.emit("cu") or 0)
     status, original = unload("R", real=True)
-    assert status == 0
+    require(status == 0, f"unload('R') failed: {status}")
     falcon_tail = original[original.index("w:409c24:0") + 1:]
     random = h.Random(0x33670)
     for flags in (0, 1, 2, 3, 0x20, 0xffffffff):
@@ -129,9 +136,9 @@ def main():
     # Wait for idle before the body: it runs whatever the wait returned.
     for current in ([0], [0x80000000, 0], [0x80000000] * 3 + [0x7fffffff], [0xffffffff] * 40):
         for pending, busy in (([0], []), ([1, 0], []), ([0], [1, 0]), ([1], [1])):
-            for check in ([], [0, 0x65], [0x65]):
+            for checks in ([], [0, 0x65], [0x65]):
                 unload(reads={0x409b00: list(current), 0x40060c: list(pending)},
-                       busy=list(busy), check=list(check) + [0x65] * 40)
+                       busy=list(busy), check=list(checks) + [0x65] * 40)
     for gpu in ({0x917: 1}, {0x918: 1}, {0x919: 1}, {0x926: 1}, {0x915: 0}):
         unload(reads={0x409b00: [0x80000000], 0x40060c: [1]}, gpu={0x911: 1, **gpu},
                check=[0x65] * 40)
@@ -149,7 +156,7 @@ def main():
 
     out = ROOT / "target/gpu-stage"
     oracle = "\n".join(rows) + "\n"
-    (out / "original-graphics-unload.txt").write_text(oracle)
+    write_or_check_text(out / "original-graphics-unload.txt", oracle, check=check)
     kinds = {}
     for row in rows:
         kinds[row.split(";", 1)[0]] = kinds.get(row.split(";", 1)[0], 0) + 1
@@ -177,10 +184,10 @@ def main():
         "scope": "Original GV100 Graphics StateUnload for instance 0 without MIG, Graphics+45f4 "
                  "and Graphics+f8 clear. Instruction emulation only: the physical transcript "
                  "contains no unload. No hardware executed."}
-    (ROOT / "reports/gpu-graphics-unload-original.json").write_text(json.dumps(report, indent=1) + "\n")
+    write_or_check_json(ROOT / "reports/gpu-graphics-unload-original.json", report, check=check)
     print(f"{len(rows)} original Graphics unload rows {kinds}; {failed} with a non-zero status")
     print(report["oracle_sha256"])
 
 
 if __name__ == "__main__":
-    main()
+    main(check="--check" in ARGUMENTS)

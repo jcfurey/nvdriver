@@ -40,28 +40,76 @@ def functions():
     return found
 
 
+BDF_RE = re.compile(r"^([0-9a-fA-F]{1,8}):([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$")
+
+
+def normalize_bdf(text):
+    m = BDF_RE.fullmatch(text.strip())
+    if not m:
+        return None
+    dom = int(m.group(1), 16)
+    return f"{dom:04x}:{m.group(2).lower()}:{m.group(3).lower()}.{m.group(4)}"
+
+
+def check_no_d_state():
+    result = subprocess.run(["ps", "-eo", "stat,comm"], capture_output=True, text=True, timeout=15)
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"exit status {result.returncode}"
+        raise SystemExit(f"failed to inspect process list via ps ({detail}); refusing to touch /dev/nvidia*")
+    for line in result.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].startswith("D") and ("nv_open_q" in parts[1] or "nvidia" in parts[1]):
+            raise SystemExit(f"D-state NVIDIA kernel task detected ({line.strip()}); refusing to touch /dev/nvidia*")
+
+
 def smi(*query):
     result = subprocess.run(["nvidia-smi", *query], capture_output=True, text=True, timeout=120)
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
-def smi_row(bdf):
-    code, out, error = smi("--query-gpu=pci.bus_id,memory.used,name", "--format=csv,noheader,nounits")
-    if code != 0:
-        raise SystemExit(f"nvidia-smi failed: {error or out}")
+def parse_smi_row(out, bdf):
+    want = normalize_bdf(bdf)
+    if want is None:
+        return None
     for line in out.splitlines():
-        bus, used, name = (field.strip() for field in line.split(",", 2))
-        if bus.lower().endswith(bdf):
-            return {"memory_used_mib": int(used), "name": name}
+        if "," not in line:
+            continue
+        fields = [field.strip() for field in line.split(",", 2)]
+        if len(fields) != 3:
+            continue
+        bus, used, name = fields
+        if normalize_bdf(bus) == want:
+            try:
+                used_mib = int(used)
+            except ValueError:
+                used_mib = None
+            return {"memory_used_mib": used_mib, "memory_used_raw": used, "name": name}
     return None
 
 
+def smi_row(bdf, allow_error=False):
+    code, out, error = smi("--query-gpu=pci.bus_id,memory.used,name", "--format=csv,noheader,nounits")
+    if code != 0:
+        if allow_error:
+            return None
+        raise SystemExit(f"nvidia-smi failed: {error or out}")
+    return parse_smi_row(out, bdf)
+
+
 def compute_processes(bdf):
+    want = normalize_bdf(bdf)
     code, out, error = smi("--query-compute-apps=gpu_bus_id,pid,process_name",
                            "--format=csv,noheader")
     if code != 0:
         raise SystemExit(f"nvidia-smi failed: {error or out}")
-    return [line for line in out.splitlines() if line.split(",")[0].strip().lower().endswith(bdf)]
+    matches = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        bus = line.split(",", 1)[0].strip()
+        if want is not None and normalize_bdf(bus) == want:
+            matches.append(line)
+    return matches
 
 
 def write(path, text):
@@ -70,6 +118,7 @@ def write(path, text):
 
 
 def release(bdf, report):
+    check_no_d_state()
     before = functions()
     if before.get(bdf) != "nvidia":
         raise SystemExit(f"{bdf} is bound to {before.get(bdf)}, not the original driver")
@@ -91,6 +140,7 @@ def release(bdf, report):
 
 
 def restore(bdf, report):
+    check_no_d_state()
     steps = []
     if REPLACEMENT.exists():
         result = subprocess.run(["rmmod", "nvidia_rs"], capture_output=True, text=True, timeout=120)
@@ -99,7 +149,7 @@ def restore(bdf, report):
             report["restore_steps"] = steps
             raise SystemExit("could not unload nvidia_rs; the GPU stays with it")
     override = DEVICES / bdf / "driver_override"
-    if override.read_text().strip() not in ("", "(null)"):
+    if override.exists() and override.read_text().strip() not in ("", "(null)"):
         write(override, "\n")
         steps.append("cleared driver_override")
     current = functions().get(bdf)
@@ -111,7 +161,7 @@ def restore(bdf, report):
         raise SystemExit(f"{bdf} is held by {current}; unbind that driver first")
     row = None
     for _ in range(30):
-        row = smi_row(bdf)
+        row = smi_row(bdf, allow_error=True)
         if row is not None:
             break
         time.sleep(1)
@@ -122,35 +172,40 @@ def restore(bdf, report):
         raise SystemExit(f"restore did not complete: {report['restored']}")
 
 
-parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-parser.add_argument("action", choices=("status", "release", "restore", "cycle"))
-parser.add_argument("bdf", nargs="?")
-parser.add_argument("--report")
-arguments = parser.parse_args()
-report = {"action": arguments.action, "kernel": os.uname().release,
-          "replacement_loaded_before": REPLACEMENT.exists()}
-if arguments.action == "status":
-    report["bindings"] = functions()
-else:
-    if os.geteuid() != 0:
-        raise SystemExit("run with sudo")
-    if not arguments.bdf or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]",
-                                             arguments.bdf):
-        parser.error("a lowercase domain:bus:device.function is required")
-    report["bdf"] = arguments.bdf
-    failure = None
-    try:
-        if arguments.action in ("release", "cycle"):
-            release(arguments.bdf, report)
-        if arguments.action in ("restore", "cycle"):
-            restore(arguments.bdf, report)
-    except SystemExit as error:
-        failure = str(error)
-    report["error"] = failure
-    report["passed"] = failure is None
-    report["bindings_final"] = functions()
-text = json.dumps(report, indent=2) + "\n"
-if arguments.report:
-    Path(arguments.report).write_text(text)
-sys.stdout.write(text)
-raise SystemExit(0 if report.get("passed", True) else 1)
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("action", choices=("status", "release", "restore", "cycle"))
+    parser.add_argument("bdf", nargs="?")
+    parser.add_argument("--report")
+    arguments = parser.parse_args(argv)
+    report = {"action": arguments.action, "kernel": os.uname().release,
+              "replacement_loaded_before": REPLACEMENT.exists()}
+    if arguments.action == "status":
+        report["bindings"] = functions()
+    else:
+        if os.geteuid() != 0:
+            raise SystemExit("run with sudo")
+        if not arguments.bdf or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]",
+                                                 arguments.bdf):
+            parser.error("a lowercase domain:bus:device.function is required")
+        report["bdf"] = arguments.bdf
+        failure = None
+        try:
+            if arguments.action in ("release", "cycle"):
+                release(arguments.bdf, report)
+            if arguments.action in ("restore", "cycle"):
+                restore(arguments.bdf, report)
+        except SystemExit as error:
+            failure = str(error)
+        report["error"] = failure
+        report["passed"] = failure is None
+        report["bindings_final"] = functions()
+    text = json.dumps(report, indent=2) + "\n"
+    if arguments.report:
+        Path(arguments.report).write_text(text)
+    sys.stdout.write(text)
+    return 0 if report.get("passed", True) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

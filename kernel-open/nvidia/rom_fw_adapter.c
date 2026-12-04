@@ -152,6 +152,9 @@ int nv_rs_rom_fw_close(struct nv_rs_rom_fw *c)
     mutex_lock(&c->lock);
     if (c->descriptor) { mutex_unlock(&c->lock); return -EBUSY; }
     mutex_unlock(&c->lock);
+#ifndef NV_RS_ROM_FW_HOST_FIXTURE
+    mutex_destroy(&c->lock);
+#endif
     nv_rs_pci_dma_release(c->pci); nv_rs_pci_put(c->pci); kfree(c); return 0;
 }
 int nv_rs_rom_fw_desc_create(struct nv_rs_rom_fw *c, const struct nv_rs_rom_fw_spec *spec, u64 *token)

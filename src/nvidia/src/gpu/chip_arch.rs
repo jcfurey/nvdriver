@@ -94,7 +94,7 @@ impl ArchFamily {
             0x11 => Some(Self::Maxwell1),
             0x12 => Some(Self::Maxwell2),
             0x13 => Some(Self::Pascal),
-            0x14 => Some(Self::Volta),
+            0x14 | 0x15 => Some(Self::Volta),
             0x16 => Some(Self::Turing),
             0x17 => Some(Self::Ampere),
             0x18 => Some(Self::Hopper),
@@ -190,33 +190,38 @@ pub const fn is_copy_engine_class(class_id: u16) -> bool {
     )
 }
 
+/// Canonical `(compute_class, three_d_class, channel_class, copy_engine_class)` tuple
+/// for any discrete `(ArchFamily, boot42_impl)` pair. Shared by `profile_for()` and
+/// `rmapi::providers::class_db::map_class_for_arch()` so architecture class tables stay in sync.
+pub const fn arch_classes(family: ArchFamily, boot42_impl: u32) -> (u16, u16, u16, u16) {
+    match (family, boot42_impl) {
+        (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
+        (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
+        (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
+        (ArchFamily::Pascal, _) => (0xc1c0, 0xc197, 0xc06f, 0xc1b5),
+        (ArchFamily::Volta, _) => (0xc3c0, 0xc397, 0xc36f, 0xc3b5),
+        (ArchFamily::Turing, _) => (0xc5c0, 0xc597, 0xc46f, 0xc5b5),
+        (ArchFamily::Ampere, 0) => (0xc6c0, 0xc697, 0xc56f, 0xc6b5),
+        (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc7b5),
+        (ArchFamily::Ada, _) => (0xc9c0, 0xc997, 0xc56f, 0xc7b5),
+        (ArchFamily::Hopper, _) => (0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
+        (ArchFamily::Blackwell1, _) => (0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
+        (ArchFamily::Blackwell2, _) => (0xcec0, 0xce97, 0xca6f, 0xcab5),
+        (ArchFamily::Rubin, _) => (0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
+    }
+}
+
 /// Resolves the static HAL profile for any discrete `(boot42_arch, boot42_impl)` pair
 /// supported by NVIDIA 580.178.04.
 pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
     let family = ArchFamily::from_boot42_arch(boot42_arch)?;
     let (compute_class, three_d_class, channel_class, copy_engine_class) =
-        match (family, boot42_impl) {
-            (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
-            (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
-            (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
-            (ArchFamily::Pascal, _) => (0xc1c0, 0xc197, 0xc06f, 0xc1b5),
-            (ArchFamily::Volta, _) => (0xc3c0, 0xc397, 0xc36f, 0xc3b5),
-            (ArchFamily::Turing, _) => (0xc5c0, 0xc597, 0xc46f, 0xc5b5),
-            (ArchFamily::Ampere, 0) => (0xc6c0, 0xc697, 0xc56f, 0xc6b5),
-            (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc6b5),
-            (ArchFamily::Ada, _) => (0xc9c0, 0xc997, 0xc56f, 0xc7b5),
-            (ArchFamily::Hopper, _) => (0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
-            (ArchFamily::Blackwell1, _) => (0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
-            (ArchFamily::Blackwell2, _) => (0xcec0, 0xce97, 0xca6f, 0xcab5),
-            (ArchFamily::Rubin, _) => (0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
-        };
+        arch_classes(family, boot42_impl);
     let usermode_class = match family {
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
         ArchFamily::Volta => Some(0xc361),
-        ArchFamily::Turing => Some(0xc461),
-        ArchFamily::Ampere
-        | ArchFamily::Ada
-        | ArchFamily::Hopper
+        ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
+        ArchFamily::Hopper
         | ArchFamily::Blackwell1
         | ArchFamily::Blackwell2
         | ArchFamily::Rubin => Some(0xc661),
@@ -310,10 +315,12 @@ pub struct TegraSocProfile {
     pub channel_class: u16,
     pub copy_engine_class: u16,
     pub usermode_class: u16,
-    /// GSP-RM capability from `_nv031458rm(boot42, soc_display=true, vgpu_host=false)`.
+    /// Whether the iGPU supports GSP-RM (`false` on pre-GSP Volta `T194`/`GV11B`,
+    /// `arch=0x15`, which lacks GSP hardware; for Turing+ SoCs matches
+    /// `_nv031458rm(boot42, soc_display=true, vgpu_host=false)`).
     pub gsp_supported: bool,
-    /// GSP-RM default enablement from `_nv031458rm` (always `false` when `soc_display=true`
-    /// and explicitly disabled for GB20B `arch=0x1b, impl=0xb`).
+    /// Whether GSP-RM is enabled by default (always `false` on pre-GSP Volta `T194` and
+    /// on Turing+ Tegra SoCs with `soc_display=true`, including `GB20B` `arch=0x1b, impl=0xb`).
     pub gsp_default: bool,
 }
 
@@ -325,7 +332,7 @@ pub const TEGRA_SOC_PROFILES: [TegraSocProfile; 3] = [
         soc_key: 0x194,
         hidrev_chip_id: 0x19,
         gpu_family: ArchFamily::Volta,
-        boot42_arch: 0x14,
+        boot42_arch: 0x15,
         boot42_impl: 0xb,
         mmu_format: MmuFormat::Ver2,
         integrated_sysmem_only: true,
@@ -336,7 +343,7 @@ pub const TEGRA_SOC_PROFILES: [TegraSocProfile; 3] = [
         channel_class: 0xc36f,
         copy_engine_class: 0xc3b5,
         usermode_class: 0xc361,
-        gsp_supported: true,
+        gsp_supported: false,
         gsp_default: false,
     },
     TegraSocProfile {
@@ -456,6 +463,21 @@ mod tests {
             profile_for(0x18, 0x0).unwrap().gsp_firmware,
             Some("gsp_ga10x.bin")
         );
+        // GA100 uses AMPERE_DMA_COPY_A (0xc6b5); GA10x (including GA107 / RTX 3050 Mobile)
+        // and AD10x use AMPERE_DMA_COPY_B (0xc7b5) and TURING_USERMODE_A (0xc461).
+        let ga100 = profile_for(0x17, 0x0).unwrap();
+        assert_eq!(ga100.copy_engine_class, 0xc6b5);
+        assert_eq!(ga100.usermode_class, Some(0xc461));
+        let ga107 = profile_for(0x17, 0x7).unwrap();
+        assert_eq!(ga107.compute_class, 0xc7c0);
+        assert_eq!(ga107.channel_class, 0xc56f);
+        assert_eq!(ga107.copy_engine_class, 0xc7b5);
+        assert_eq!(ga107.usermode_class, Some(0xc461));
+        assert_eq!(ga107.gsp_firmware, Some("gsp_ga10x.bin"));
+        let ad107 = profile_for(0x19, 0x7).unwrap();
+        assert_eq!(ad107.copy_engine_class, 0xc7b5);
+        assert_eq!(ad107.usermode_class, Some(0xc461));
+        assert_eq!(profile_for(0x18, 0x0).unwrap().usermode_class, Some(0xc661));
     }
 
     #[test]
@@ -469,6 +491,38 @@ mod tests {
     }
 
     #[test]
+    fn gv11b_boot_decode_and_profile_match_xavier_hardware() {
+        let id = BootId::decode(0x15b0_00a2, 0x15b0_00a2);
+        assert_eq!(id.architecture, 0x150);
+        assert_eq!(id.implementation, 0xb);
+        assert_eq!(id.chip_id, 0x15b);
+        assert_eq!(id.major_rev, 0x0);
+        assert_eq!(id.minor_rev, 0x0);
+        assert_eq!(id.minor_ext_rev, 0x0);
+        assert_eq!(id.boot0_arch, 0x150);
+        assert_eq!(id.boot0_impl, 0xb);
+        assert_eq!(id.boot0_major, 0xa);
+        assert_eq!(id.boot0_minor, 0x2);
+        assert_eq!(id.boot42_arch(), 0x15);
+        assert_eq!(id.arch_family(), Some(ArchFamily::Volta));
+
+        let prof = profile_for(0x15, 0xb).expect("GV11B (0x15, 0xb) must resolve to Volta profile");
+        assert_eq!(prof.family, ArchFamily::Volta);
+        assert_eq!(prof.boot42_arch, 0x15);
+        assert_eq!(prof.boot42_impl, 0xb);
+        assert_eq!(prof.mmu_format, MmuFormat::Ver2);
+        assert_eq!(prof.compute_class, 0xc3c0);
+        assert_eq!(prof.three_d_class, 0xc397);
+        assert_eq!(prof.channel_class, 0xc36f);
+        assert_eq!(prof.copy_engine_class, 0xc3b5);
+        assert_eq!(prof.usermode_class, Some(0xc361));
+        assert_eq!(prof.gsp_firmware, None);
+        assert!(!prof.gsp_supported);
+        assert!(!prof.gsp_default);
+        assert_eq!(id.profile(), Some(prof));
+    }
+
+    #[test]
     fn tegra_soc_descriptors_match_580_classes_and_gsp_policy() {
         for prof in &TEGRA_SOC_PROFILES {
             assert_eq!(method_class_kind(prof.compute_class), 3);
@@ -478,15 +532,26 @@ mod tests {
             assert!(prof.integrated_sysmem_only);
             assert!(prof.has_soc_display);
             assert!(prof.supports_railgating);
-            let boot42 = (u32::from(prof.boot42_arch) << 24) | (u32::from(prof.boot42_impl) << 20);
-            let cap = hardware::firmware_capability(boot42, prof.has_soc_display, false);
-            assert_eq!(prof.gsp_supported, cap.supported);
-            assert_eq!(prof.gsp_default, cap.default_enabled);
+            if prof.soc_id == TegraSocId::T194 {
+                // T194 (GV11B, arch=0x15) is pre-GSP Volta: never supports GSP-RM.
+                assert!(!prof.gsp_supported);
+                assert!(!prof.gsp_default);
+            } else {
+                let boot42 =
+                    (u32::from(prof.boot42_arch) << 24) | (u32::from(prof.boot42_impl) << 20);
+                let cap = hardware::firmware_capability(boot42, prof.has_soc_display, false);
+                assert_eq!(prof.gsp_supported, cap.supported);
+                assert_eq!(prof.gsp_default, cap.default_enabled);
+            }
         }
         // T194 (Xavier)
         let t194 = tegra_soc_profile_for_boot0(0x0000_1940).unwrap();
         assert_eq!(t194.soc_id, TegraSocId::T194);
+        assert_eq!(t194.boot42_arch, 0x15);
+        assert_eq!(t194.boot42_impl, 0xb);
         assert_eq!(t194.mmu_format, MmuFormat::Ver2);
+        assert!(!t194.gsp_supported);
+        assert!(!t194.gsp_default);
         // T234 (Orin) direct and 0x23a -> 0x234 alias from hardware::soc_key
         let t234 = tegra_soc_profile_for_boot0(0x0000_2340).unwrap();
         assert_eq!(t234.soc_id, TegraSocId::T234);

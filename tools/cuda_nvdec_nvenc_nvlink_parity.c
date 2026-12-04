@@ -274,7 +274,11 @@ static void rm_free(int fd, uint32_t root, uint32_t parent, uint32_t obj) {
     (void)ioctl(fd, _IOWR(NV_IOCTL_MAGIC, NV_ESC_RM_FREE, NVOS00_PARAMS), &p);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s\n", argv[0]);
+        return 2;
+    }
     int passed = 1;
 
     /* 1. Initialize CUDA context via unmodified libcuda.so.1 */
@@ -288,6 +292,11 @@ int main(void) {
     fn_cuDeviceGetName p_cuDeviceGetName = (fn_cuDeviceGetName)dlsym(libcuda, "cuDeviceGetName");
     fn_cuCtxCreate_v2 p_cuCtxCreate = (fn_cuCtxCreate_v2)dlsym(libcuda, "cuCtxCreate_v2");
     fn_cuCtxDestroy_v2 p_cuCtxDestroy = (fn_cuCtxDestroy_v2)dlsym(libcuda, "cuCtxDestroy_v2");
+    if (!p_cuInit || !p_cuDeviceGet || !p_cuDeviceGetName ||
+        !p_cuCtxCreate || !p_cuCtxDestroy) {
+        printf("{\"passed\":false,\"error\":\"missing_cuda_symbols\"}\n");
+        return 1;
+    }
 
     CUresult cr = p_cuInit(0);
     CUdevice dev = 0;
@@ -439,12 +448,16 @@ int main(void) {
                 op.apiVersion = api_ver;
 
                 void *encoder = NULL;
-                nvenc_open_rc = p_open ? p_open(&op, &encoder) : 999;
+                nvenc_open_rc = (p_open && p_getCount && p_getGuids && p_getCaps && p_destroy)
+                    ? p_open(&op, &encoder) : 999;
                 if (nvenc_open_rc == 0 && encoder) {
                     nvenc_guid_count_rc = p_getCount(encoder, &nvenc_guid_count);
                     if (nvenc_guid_count_rc == 0 && nvenc_guid_count > 0) {
                         uint32_t cap = nvenc_guid_count > 16 ? 16 : nvenc_guid_count;
                         nvenc_guids_rc = p_getGuids(encoder, nvenc_guids, cap, &nvenc_guids_returned);
+                        if (nvenc_guids_returned > cap) {
+                            nvenc_guids_returned = cap;
+                        }
                     }
                     for (int i = 0; i < 6; i++) {
                         NV_ENC_CAPS_PARAM_LOCAL cp;

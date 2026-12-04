@@ -39,11 +39,15 @@ import json
 from pathlib import Path
 import sys
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_pmu_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
 HERE = Path(__file__).resolve()
 START = HERE.with_name("check_gpu_pmu_ls_start_binary.py")
 _text = START.read_text()
 _begin, _end = "HERE = Path(__file__).resolve()", "# ------------------------------------------------------------------ variations"
-assert _begin in _text and _end in _text
+require(_begin in _text and _end in _text)
 __file__ = str(START)
 exec(compile(_text[_text.index(_begin):_text.index(_end)], str(START), "exec"), globals())  # noqa: S102
 __file__ = str(HERE)
@@ -194,14 +198,14 @@ def rpc_case(scenario, payload, replies, checks=()):
 def ready(tail=0):
     begin("S", tail)
     cpu.mem_write(SURF + MSGQ + MESSAGE * tail, init_message())
-    assert call("_nv052433rm", GPU, TRANSPORT, 0, 0) == 0
+    require(call("_nv052433rm", GPU, TRANSPORT, 0, 0) == 0)
     del trace[:]
     state["reads"][0x10a4c8] = [(tail + 1) % 16]
 
 
 OK = (1, 0, 0, 0, 4)
 # ------------------------------------------------------------------- INIT
-assert init_case() == 0
+require(init_case() == 0)
 QUEUES = pointer(pointer(F_PMU + 0x610) + 0x48)
 for index in range(3):
     base = QUEUES + 0xd0 * index
@@ -210,9 +214,9 @@ for index in range(3):
                             "kind": byte(base + 0xb8),
                             "surface_offset": pointer(base + 0xa8) - SURF,
                             "next_message_number": half(base + 0xc8)}
-assert [(entry["surface_offset"], entry["element_bytes"], entry["elements"])
+require([(entry["surface_offset"], entry["element_bytes"], entry["elements"])
         for entry in QUEUE_OBJECTS.values()] == [(0x200, 0x800, 16), (0x8200, 0x800, 16),
-                                                 (0x10200, 0x40, 16)], QUEUE_OBJECTS
+                                                 (0x10200, 0x40, 16)], QUEUE_OBJECTS)
 INFORMATION = bytes(cpu.mem_read(pointer(F_PMU + 0x610), 0x40)).hex()
 for changes in (dict(status=1), dict(status=3), dict(status=0xff), dict(unit=0xe), dict(kind=1),
                 dict(offset=0, size=0x20), dict(offset=0x400, size=0x1000), dict(falcon=0xffff),
@@ -225,10 +229,10 @@ for tail in (1, 5, 15):
 # First open: region command and SEC2, then FECS, then GPCCS (transcript
 # 164966-165083 and 166380-167028 show two, one and one exchanges).
 ready()
-assert request_case(1, 7, 0, [(2, (1, 0, 0, 0, 4), 1), (4, (2, 0, 0, 0, 4), 2)],
-                    checks=(0,) * 8) == 0
-assert request_case(1, 2, 0, [(1, (3, 0, 0, 0, 4), 3)], checks=(0,) * 8) == 0
-assert request_case(1, 3, 0, [(3, (4, 0, 0, 0, 4), 4)], checks=(0,) * 8) == 0
+require(request_case(1, 7, 0, [(2, (1, 0, 0, 0, 4), 1), (4, (2, 0, 0, 0, 4), 2)],
+                    checks=(0,) * 8) == 0)
+require(request_case(1, 2, 0, [(1, (3, 0, 0, 0, 4), 3)], checks=(0,) * 8) == 0)
+require(request_case(1, 3, 0, [(3, (4, 0, 0, 0, 4), 4)], checks=(0,) * 8) == 0)
 for flags in (1, 7):
     request_case(1, 2, flags, [(1, (5 + (flags == 7), 0, 0, 0, 4), 5 + (flags == 7))],
                  checks=(0,) * 4)
@@ -253,12 +257,12 @@ ready()
 request_case(8, 7, 0, [(1, (1, 2, 0, 0, 4), 1), (2, (2, 2, 0, 0, 4), 2)], checks=(0,) * 6)
 ready()                             # fourteen exchanges, then the positions wrap
 for number in range(1, 15):
-    assert rpc_case(9, bytes([0, 0x0a, 2, 0]) + bytes([number] * 0x14),
-                    [(1, (number, 0, 0, 0, 4), number)], checks=(0,) * 4) == 0
-assert request_case(9, 7, 0, [(1, (15, 0, 0, 0, 4), 15), (2, (16, 0, 0, 0, 4), 0)],
-                    checks=(0,) * 6) == 0
-assert request_case(9, 3, 0, [(2, (17, 0, 0, 0, 4), 1)], checks=(0,) * 6) == 0
-assert state["reads"][0x10a804] == [1] and state["reads"][0x10a4cc] == [2]
+    require(rpc_case(9, bytes([0, 0x0a, 2, 0]) + bytes([number] * 0x14),
+                    [(1, (number, 0, 0, 0, 4), number)], checks=(0,) * 4) == 0)
+require(request_case(9, 7, 0, [(1, (15, 0, 0, 0, 4), 15), (2, (16, 0, 0, 0, 4), 0)],
+                    checks=(0,) * 6) == 0)
+require(request_case(9, 3, 0, [(2, (17, 0, 0, 0, 4), 1)], checks=(0,) * 6) == 0)
+require(state["reads"][0x10a804] == [1] and state["reads"][0x10a4cc] == [2])
 
 # ------------------------------------------------------------ raw requests
 ready()
@@ -272,9 +276,10 @@ rpc_case(10, bytes([1, 0x0a, 2, 0]) + bytes(0x14), [])                 # callbac
 begin("S")
 rpc_case(11, bytes([0, 0x0a, 2, 0]) + bytes(0x14), [])                 # before INIT
 
+CHECK_MODE = "--check" in sys.argv
 out = ROOT / "target/gpu-stage"
 oracle = "\n".join(rows) + "\n"
-(out / "original-pmu-fbq.txt").write_text(oracle)
+write_or_check_text(out / "original-pmu-fbq.txt", oracle, check=CHECK_MODE)
 report = {
     "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,
     "environment": "tools/check_gpu_pmu_ls_start_binary.py through its traced Load",
@@ -285,5 +290,5 @@ report = {
     "scope": "Original GV100 PMU INIT handling, command post, reply receive and the "
              "light-secure manager's Falcon requests over the framebuffer queues. The "
              "firmware side (message bytes) is a fixture; no hardware executed."}
-(ROOT / "reports/gpu-pmu-fbq-original.json").write_text(json.dumps(report, indent=2) + "\n")
+write_or_check_json(ROOT / "reports/gpu-pmu-fbq-original.json", report, check=CHECK_MODE)
 print(f"{len(rows)} original PMU queue cases {counts}; oracle sha256 {report['oracle_sha256']}")

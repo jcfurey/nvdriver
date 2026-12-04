@@ -16,16 +16,15 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
 from pathlib import Path
 
-from elftools.elf.elffile import ELFFile
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from rmapi_binary_emulator import Emulator, ORIGINAL  # noqa: E402
+from rmapi_binary_emulator import Emulator, ORIGINAL, read_elf64_section  # noqa: E402
 
 NV_OK = 0x0000
 NV_ERR_INVALID_ARGUMENT = 0x001F
@@ -619,9 +618,7 @@ def check_framelock_sli_unlocked_unicorn(emu: Emulator) -> dict:
 def check_advanced_nv0073_nv30f1_rodata() -> dict:
     """Verify advanced display NV0073 & NV30F1 control IDs and param sizes against `.rodata`."""
     diffs = []
-    with ORIGINAL.open("rb") as f:
-        elf = ELFFile(f)
-        rodata = elf.get_section_by_name(".rodata").data()
+    rodata = read_elf64_section(ORIGINAL, ".rodata")
 
     found: dict[int, int] = {}
     for start, prefix in [(0x4D984E0, 0x0073), (0x4DA11C0, 0x30F1)]:
@@ -660,12 +657,30 @@ def check_advanced_nv0073_nv30f1_rodata() -> dict:
     }
 
 
+def _resolve_cargo() -> str:
+    env_cargo = os.environ.get("CARGO")
+    if env_cargo:
+        return env_cargo
+    found = shutil.which("cargo")
+    if found:
+        return found
+    for base in (os.environ.get("CARGO_HOME"), str(Path.home() / ".cargo")):
+        if not base:
+            continue
+        candidate = Path(base) / "bin/cargo"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return "cargo"
+
+
 def check_e2e_boot_to_kms_rust() -> dict:
     """Execute real Rust `e2e_boot_to_kms_full_pipeline` and `advanced_display_*` tests."""
+    cargo = _resolve_cargo()
     env = os.environ.copy()
-    env["PATH"] = f"{Path.home() / '.cargo/bin'}:{env.get('PATH', '')}"
+    cargo_bin_dir = str(Path(cargo).parent) if os.path.sep in cargo else str(Path.home() / ".cargo/bin")
+    env["PATH"] = f"{cargo_bin_dir}:{env.get('PATH', '')}"
     cmd = [
-        "cargo", "test",
+        cargo, "test",
         "--manifest-path", str(ROOT / "src/nvidia/Cargo.toml"),
         "--lib",
         "gpu::display::display_channels::tests",

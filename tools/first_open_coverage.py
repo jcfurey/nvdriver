@@ -43,18 +43,38 @@ This is a planning aid derived from the tables in this file, not evidence about 
 give. `--markdown` prints the tables for the integration plan.
 """
 import json
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/"
-                "nv-kernel.o_binary")
+
+
+def find_original_rm_object():
+    candidates = []
+    if os.environ.get("NV_RS_RM_OBJECT"):
+        candidates.append(Path(os.environ["NV_RS_RM_OBJECT"]))
+    if os.environ.get("NV_RS_ANALYSIS_ROOT"):
+        candidates.append(
+            Path(os.environ["NV_RS_ANALYSIS_ROOT"]) / "extracted/kernel/nvidia/nv-kernel.o_binary"
+        )
+    candidates.extend([
+        Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
+        Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
+        Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/"
+             "nv-kernel.o_binary"),
+    ])
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise SystemExit("nv-kernel.o_binary not found (set NV_RS_RM_OBJECT or NV_RS_ANALYSIS_ROOT)")
+
+
 LIVE = ROOT / "target/gpu-stage/original-engine-live.txt"
 REPORT = ROOT / "reports/first-open-coverage.json"
-SPINE = json.loads((ROOT / "analysis/closed-driver-580/first-open-spine.json").read_text())
-NAMES = {child["class_id"]: child["name"] for child in SPINE["children"]}
+SPINE_PATH = ROOT / "analysis/closed-driver-580/first-open-spine.json"
 PASS_OF = {"PreInitUnlocked": "PreInit", "PreInitLocked": "PreInit", "InitUnlocked": "Init",
            "InitLocked": "Init", "PreLoad": "PreLoad", "Load": "Load", "PostLoad": "PostLoad"}
 SLOT_ORDER = ("PreInitUnlocked", "PreInitLocked", "InitUnlocked", "InitLocked", "PreLoad", "Load",
@@ -220,13 +240,16 @@ def walk():
 
 
 def sizes():
-    listing = subprocess.run(["nm", "-S", "--defined-only", str(ORIGINAL)], capture_output=True,
+    original = find_original_rm_object()
+    listing = subprocess.run(["nm", "-S", "--defined-only", str(original)], capture_output=True,
                              text=True, check=True).stdout
     return {fields[3]: int(fields[1], 16) for fields in map(str.split, listing.splitlines())
             if len(fields) == 4}
 
 
 def build():
+    spine = json.loads(SPINE_PATH.read_text())
+    names = {child["class_id"]: child["name"] for child in spine["children"]}
     callbacks, classes = walk()
     answered = connected()
     size = sizes()
@@ -235,7 +258,7 @@ def build():
     trees = json.loads((ROOT / "reports/gv100-engine-call-trees.json").read_text())["classes"]
     segments = {segment["id"]: segment for segment in json.loads(
         (ROOT / "reports/original-trace-b3-segment-map.json").read_text())["segments"]}
-    by_name = {name: class_id for class_id, name in NAMES.items()}
+    by_name = {name: class_id for class_id, name in names.items()}
 
     def status_of(name, slot, class_id, body):
         if answered.get((class_id, slot)) == body:
@@ -250,7 +273,7 @@ def build():
     rows, order = {}, []
     for position, (descriptor, slot, body) in enumerate(callbacks):
         class_id = descriptor >> 8
-        name = NAMES[class_id]
+        name = names[class_id]
         key = (name, slot)
         if key not in rows:
             rows[key] = {"class": name, "class_id": f"{class_id:x}", "slot": slot,
@@ -312,8 +335,8 @@ def build():
         return found
 
     walk_verified = [position for position, (descriptor, slot, _body) in enumerate(callbacks)
-                     if (NAMES[descriptor >> 8], slot) in verified
-                     and NAMES[descriptor >> 8] in COMPUTE_PATH]
+                     if (names[descriptor >> 8], slot) in verified
+                     and names[descriptor >> 8] in COMPUTE_PATH]
     candidates = []
     for name in COMPUTE_PATH:
         slots = [slot for slot in ("ConstructEngine",) + SLOT_ORDER if missing(name, slot)]
@@ -441,7 +464,7 @@ def main():
     report = build()
     text = json.dumps(report, indent=1) + "\n"
     if "--check" in sys.argv:
-        if REPORT.read_text() != text:
+        if not REPORT.is_file() or REPORT.read_text() != text:
             print("reports/first-open-coverage.json is stale", file=sys.stderr)
             return 1
         print("reports/first-open-coverage.json is current")

@@ -1,10 +1,14 @@
 /* Fixtures execute the same Rust FFI and shared C envelope policy. No driver. */
 #include <assert.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../../../kernel-open/nvidia/ioctl_policy.h"
+static pthread_mutex_t nv_rs_version_mtx = PTHREAD_MUTEX_INITIALIZER;
+void nv_rs_version_lock(void) { pthread_mutex_lock(&nv_rs_version_mtx); }
+void nv_rs_version_unlock(void) { pthread_mutex_unlock(&nv_rs_version_mtx); }
 extern size_t nv_rs_device_size(void), nv_rs_file_size(void);
 extern int nv_rs_device_init(void *),nv_rs_file_open(void *,void *),nv_rs_file_close(void *,void *);
 extern int nv_rs_nested_copy_error(uint32_t,uint8_t*,size_t,bool);
@@ -51,7 +55,13 @@ int main(void){
     struct version version={.cmd='2'};memset(version.text,0x5a,64);direct(&version,sizeof(version));assert(!call(d,f,ioc(210,72),&version));assert(version.reply==1&&!strcmp(version.text,"580.178.04")&&version.text[63]==0x5a);fixtures++;
     version.cmd=0;direct(&version,72);assert(!call(d,f,ioc(210,72),&version));fixtures++;
     version.cmd='1';strcpy(version.text,"580.999.99");assert(!call(d,f,ioc(210,72),&version));fixtures++;
-    version.cmd=0;memset(version.text,'X',64);assert(call(d,f,ioc(210,72),&version)==-22);assert(version.reply==1&&!strcmp(version.text,"580.178.04")&&version.text[63]==0);fixtures++;
+    version.cmd=0;memset(version.text,'X',64);assert(call(d,f,ioc(210,72),&version)==-22);assert(version.reply==1&&!strcmp(version.text,"580.999.99")&&version.text[63]==0);fixtures++;
+    struct version v_g={.cmd='2'};memset(v_g.text,0x5a,64);direct(&v_g,sizeof(v_g));assert(!call(d,g,ioc(210,72),&v_g));assert(v_g.reply==1&&!strcmp(v_g.text,"580.178.04")&&v_g.text[63]==0x5a);
+    v_g.cmd=0;strcpy(v_g.text,"620.73.04");assert(!call(d,g,ioc(210,72),&v_g));
+    v_g.cmd='2';memset(v_g.text,0,64);assert(!call(d,g,ioc(210,72),&v_g));assert(!strcmp(v_g.text,"620.73.04"));
+    assert(!nv_rs_file_close(d,g));assert(!nv_rs_file_open(d,g));
+    v_g.cmd='2';memset(v_g.text,0,64);assert(!call(d,g,ioc(210,72),&v_g));assert(!strcmp(v_g.text,"580.178.04"));
+    direct(&version,72);version.cmd=0;strcpy(version.text,"580.178.04");assert(!call(d,f,ioc(210,72),&version));fixtures++;
     version.cmd=99;strcpy(version.text,"580.178.04");assert(!call(d,f,ioc(210,72),&version));fixtures++;
     uint8_t saved[72];memcpy(saved,&version,72);direct(&version,72);assert(call(d,f,ioc(210,71),&version)==-22);assert(!memcmp(saved,&version,72));fixtures++;
     direct(&version,71);assert(call(d,f,ioc(210,72),&version)==-14&&reads==0);fixtures++;

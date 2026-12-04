@@ -157,7 +157,11 @@ static uint32_t expected_elem(uint32_t i, uint32_t w_xor, uint32_t w_mul,
         return 2; \
     }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s\n", argv[0]);
+        return 2;
+    }
     void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
         fprintf(stderr, "dlopen libcuda.so.1 failed: %s\n", dlerror());
@@ -297,14 +301,18 @@ int main(void) {
 
         size_t base_gran = gran0 > gran1 ? gran0 : gran1;
         if (base_gran == 0) base_gran = 2u * 1024u * 1024u;
-        chunk_size = 2u * 1024u * 1024u;
-        if (chunk_size < base_gran) chunk_size = base_gran;
-        chunk_size = ((chunk_size + base_gran - 1u) / base_gran) * base_gran;
-        total_vmm_bytes = 2u * chunk_size;
+        if (base_gran <= SIZE_MAX / 4u) {
+            chunk_size = 2u * 1024u * 1024u;
+            if (chunk_size < base_gran) chunk_size = base_gran;
+            chunk_size = ((chunk_size + base_gran - 1u) / base_gran) * base_gran;
+            total_vmm_bytes = 2u * chunk_size;
+        }
 
         CUdeviceptr va = 0;
         CUmemGenericAllocationHandle h0 = 0, h1 = 0;
-        rc_vmm_reserve = p_cuMemAddressReserve(&va, total_vmm_bytes, 0, 0, 0);
+        if (total_vmm_bytes > 0) {
+            rc_vmm_reserve = p_cuMemAddressReserve(&va, total_vmm_bytes, 0, 0, 0);
+        }
         if (rc_vmm_reserve == 0) {
             rc_vmm_create0 = p_cuMemCreate(&h0, chunk_size, &prop0, 0);
             rc_vmm_create1 = p_cuMemCreate(&h1, chunk_size, &prop1, 0);
@@ -395,6 +403,8 @@ int main(void) {
             rc_vmm_unmap = p_cuMemUnmap(va, total_vmm_bytes);
         } else if (rc_vmm_map0 == 0) {
             rc_vmm_unmap = p_cuMemUnmap(va, chunk_size);
+        } else if (rc_vmm_map1 == 0) {
+            rc_vmm_unmap = p_cuMemUnmap(va + chunk_size, chunk_size);
         }
         if (rc_vmm_create0 == 0) rc_vmm_rel0 = p_cuMemRelease(h0);
         if (rc_vmm_create1 == 0) rc_vmm_rel1 = p_cuMemRelease(h1);
@@ -556,40 +566,42 @@ int main(void) {
                 if (rc_pool_alloc == 0) {
                     void *args0[] = { &d_pool, &count, &w_xor, &w_mul };
                     rc_pool_launch0 = p_cuLaunchKernel(fn_w0, grid, 1, 1, block, 1, 1, 0, stream0, args0, NULL);
-                    p_cuEventRecord(ev0, stream0);
+                    CUresult rc_ev0 = p_cuEventRecord(ev0, stream0);
 
                     p_cuCtxSetCurrent(ctx1);
-                    p_cuStreamWaitEvent(stream1, ev0, 0);
+                    CUresult rc_wait0 = p_cuStreamWaitEvent(stream1, ev0, 0);
                     void *args1[] = { &d_pool, &count, &t_xor, &t_add };
                     rc_pool_launch1 = p_cuLaunchKernel(fn_t1, grid, 1, 1, block, 1, 1, 0, stream1, args1, NULL);
-                    p_cuEventRecord(ev1, stream1);
+                    CUresult rc_ev1 = p_cuEventRecord(ev1, stream1);
 
                     uint32_t *h_out = (uint32_t *)malloc(pool_bytes);
                     uint32_t *h_exp = (uint32_t *)malloc(pool_bytes);
+                    p_cuCtxSetCurrent(ctx0);
+                    CUresult rc_wait1 = p_cuStreamWaitEvent(stream0, ev1, 0);
                     if (h_out && h_exp) {
                         memset(h_out, 0, pool_bytes);
-                        p_cuCtxSetCurrent(ctx0);
-                        p_cuStreamWaitEvent(stream0, ev1, 0);
                         rc_pool_dtoh = p_cuMemcpyDtoHAsync_v2(h_out, d_pool, pool_bytes, stream0);
-                        rc_pool_free = p_cuMemFreeAsync(d_pool, stream0);
-                        rc_pool_sync0 = p_cuStreamSynchronize(stream0);
-                        p_cuCtxSetCurrent(ctx1);
-                        rc_pool_sync1 = p_cuStreamSynchronize(stream1);
+                    }
+                    rc_pool_free = p_cuMemFreeAsync(d_pool, stream0);
+                    rc_pool_sync0 = p_cuStreamSynchronize(stream0);
+                    p_cuCtxSetCurrent(ctx1);
+                    rc_pool_sync1 = p_cuStreamSynchronize(stream1);
 
-                        if (rc_pool_launch0 == 0 && rc_pool_launch1 == 0 &&
-                            rc_pool_dtoh == 0 && rc_pool_free == 0 &&
-                            rc_pool_sync0 == 0 && rc_pool_sync1 == 0) {
-                            int mism = 0;
-                            for (uint32_t i = 0; i < count; i++) {
-                                h_exp[i] = expected_elem(i, w_xor, w_mul, t_xor, t_add);
-                                if (h_out[i] != h_exp[i]) mism++;
-                            }
-                            pool_p2p_mismatches = mism;
-                            pool_p2p_digest = fnv1a_64(h_out, pool_bytes);
-                            pool_p2p_expected_digest = fnv1a_64(h_exp, pool_bytes);
-                            pool_p2p_ok = (mism == 0 &&
-                                           pool_access_flags == CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
+                    if (h_out && h_exp &&
+                        rc_ev0 == 0 && rc_wait0 == 0 && rc_ev1 == 0 && rc_wait1 == 0 &&
+                        rc_pool_launch0 == 0 && rc_pool_launch1 == 0 &&
+                        rc_pool_dtoh == 0 && rc_pool_free == 0 &&
+                        rc_pool_sync0 == 0 && rc_pool_sync1 == 0) {
+                        int mism = 0;
+                        for (uint32_t i = 0; i < count; i++) {
+                            h_exp[i] = expected_elem(i, w_xor, w_mul, t_xor, t_add);
+                            if (h_out[i] != h_exp[i]) mism++;
                         }
+                        pool_p2p_mismatches = mism;
+                        pool_p2p_digest = fnv1a_64(h_out, pool_bytes);
+                        pool_p2p_expected_digest = fnv1a_64(h_exp, pool_bytes);
+                        pool_p2p_ok = (mism == 0 &&
+                                       pool_access_flags == CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
                     }
                     free(h_out);
                     free(h_exp);

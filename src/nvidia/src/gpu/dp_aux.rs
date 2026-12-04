@@ -43,6 +43,22 @@ impl DpcdCaps {
     }
 }
 
+fn dp_aux_wait_complete(io: &mut impl RegisterIo, base: u32) -> Result<(), NvStatus> {
+    for _ in 0..256 {
+        if (io.read32(base + DP_AUX_CTRL)? & DP_AUX_CTRL_TRANSACTREQ) == 0 {
+            let stat = io.read32(base + DP_AUX_STAT)?;
+            if (stat & DP_AUX_STAT_TIMEOUT) != 0 {
+                return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+            }
+            if (stat & DP_AUX_STAT_REPLY_MASK) != DP_AUX_STAT_REPLY_ACK {
+                return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
+            }
+            return Ok(());
+        }
+    }
+    Err(NvStatus(0x65))
+}
+
 /// Executes a bounded 1..=16 byte DisplayPort AUX native read on `port` (`0..4`).
 pub fn dp_aux_read(
     io: &mut impl RegisterIo,
@@ -57,27 +73,44 @@ pub fn dp_aux_read(
     io.write32(base + DP_AUX_ADDR, dpcd_addr)?;
     let ctrl = DP_AUX_CTRL_TRANSACTREQ | DP_AUX_CTRL_CMD_AUXRD | ((out.len() as u32 - 1) << 16);
     io.write32(base + DP_AUX_CTRL, ctrl)?;
+    dp_aux_wait_complete(io, base)?;
 
-    for _ in 0..256 {
-        let stat = io.read32(base + DP_AUX_STAT)?;
-        if (stat & DP_AUX_STAT_TIMEOUT) != 0 {
-            return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
-        }
-        if (io.read32(base + DP_AUX_CTRL)? & DP_AUX_CTRL_TRANSACTREQ) == 0 {
-            if (stat & DP_AUX_STAT_REPLY_MASK) != DP_AUX_STAT_REPLY_ACK {
-                return Err(NvStatus(0x25));
-            }
-            for (idx, chunk) in out.chunks_mut(4).enumerate() {
-                let w = io.read32(base + DP_AUX_DATA_IN_0 + (idx as u32) * 4)?;
-                let b = w.to_le_bytes();
-                for (j, dst) in chunk.iter_mut().enumerate() {
-                    *dst = b[j];
-                }
-            }
-            return Ok(out.len());
+    for (idx, chunk) in out.chunks_mut(4).enumerate() {
+        let w = io.read32(base + DP_AUX_DATA_IN_0 + (idx as u32) * 4)?;
+        let b = w.to_le_bytes();
+        for (j, dst) in chunk.iter_mut().enumerate() {
+            *dst = b[j];
         }
     }
-    Err(NvStatus(0x65))
+    Ok(out.len())
+}
+
+/// Executes a bounded 1..=16 byte DisplayPort AUX native write on `port` (`0..4`).
+pub fn dp_aux_write(
+    io: &mut impl RegisterIo,
+    port: u8,
+    dpcd_addr: u32,
+    data: &[u8],
+) -> Result<usize, NvStatus> {
+    if port >= 4 || data.is_empty() || data.len() > 16 || dpcd_addr >= (1 << 20) {
+        return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
+    }
+    let base = NV_PMGR_DP_AUX_BASE + (port as u32) * NV_PMGR_DP_AUX_STRIDE;
+    for (idx, chunk) in data.chunks(4).enumerate() {
+        let mut word = [0u8; 4];
+        for (j, src) in chunk.iter().enumerate() {
+            word[j] = *src;
+        }
+        io.write32(
+            base + DP_AUX_DATA_OUT_0 + (idx as u32) * 4,
+            u32::from_le_bytes(word),
+        )?;
+    }
+    io.write32(base + DP_AUX_ADDR, dpcd_addr)?;
+    let ctrl = DP_AUX_CTRL_TRANSACTREQ | DP_AUX_CTRL_CMD_AUXWR | ((data.len() as u32 - 1) << 16);
+    io.write32(base + DP_AUX_CTRL, ctrl)?;
+    dp_aux_wait_complete(io, base)?;
+    Ok(data.len())
 }
 
 /// Evaluates DPCD lane status bytes (`0x00202..0x00204`) for CR + EQ link training completion.
@@ -136,5 +169,105 @@ mod tests {
         assert!(caps.enhanced_framing);
         assert!(is_link_trained(4, 0x77, 0x77, 0x01));
         assert!(!is_link_trained(4, 0x77, 0x71, 0x01));
+    }
+
+    #[test]
+    fn dp_aux_ignores_stale_stat_until_transactreq_clears_and_supports_write() {
+        struct SequencedDpAuxRegs {
+            busy_polls_left: u32,
+            stale_stat: u32,
+            final_stat: u32,
+            data_out: [u32; 4],
+            data_in0: u32,
+            last_addr: u32,
+            last_ctrl: u32,
+        }
+
+        impl RegisterIo for SequencedDpAuxRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let base = NV_PMGR_DP_AUX_BASE + NV_PMGR_DP_AUX_STRIDE; // port 1
+                match offset {
+                    x if x == base + DP_AUX_CTRL => {
+                        if self.busy_polls_left > 0 {
+                            self.busy_polls_left -= 1;
+                            Ok(DP_AUX_CTRL_TRANSACTREQ)
+                        } else {
+                            Ok(0)
+                        }
+                    }
+                    x if x == base + DP_AUX_STAT => {
+                        if self.busy_polls_left > 0 {
+                            Ok(self.stale_stat)
+                        } else {
+                            Ok(self.final_stat)
+                        }
+                    }
+                    x if x == base + DP_AUX_DATA_IN_0 => Ok(self.data_in0),
+                    _ => Ok(0),
+                }
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                let base = NV_PMGR_DP_AUX_BASE + NV_PMGR_DP_AUX_STRIDE; // port 1
+                if offset == base + DP_AUX_ADDR {
+                    self.last_addr = value;
+                } else if offset == base + DP_AUX_CTRL {
+                    self.last_ctrl = value;
+                } else if offset >= base + DP_AUX_DATA_OUT_0
+                    && offset < base + DP_AUX_DATA_OUT_0 + 16
+                {
+                    let idx = ((offset - (base + DP_AUX_DATA_OUT_0)) / 4) as usize;
+                    self.data_out[idx] = value;
+                }
+                Ok(())
+            }
+        }
+
+        // Stale TIMEOUT from a prior transaction while TRANSACTREQ=1 must not abort a clean read.
+        let mut regs = SequencedDpAuxRegs {
+            busy_polls_left: 2,
+            stale_stat: DP_AUX_STAT_TIMEOUT,
+            final_stat: DP_AUX_STAT_REPLY_ACK,
+            data_out: [0; 4],
+            data_in0: u32::from_le_bytes([0x12, 0x0a, 0x04, 0x00]),
+            last_addr: 0,
+            last_ctrl: 0,
+        };
+        let mut raw = [0u8; 4];
+        assert_eq!(dp_aux_read(&mut regs, 1, 0x00000, &mut raw).unwrap(), 4);
+        assert_eq!(raw, [0x12, 0x0a, 0x04, 0x00]);
+
+        // Native 5-byte AUX write packs DATA_OUT_0/1 little-endian and issues AUXWR.
+        regs.busy_polls_left = 1;
+        let payload = [0x01, 0x02, 0x03, 0x04, 0x05];
+        assert_eq!(dp_aux_write(&mut regs, 1, 0x00100, &payload).unwrap(), 5);
+        assert_eq!(regs.last_addr, 0x00100);
+        assert_eq!(
+            regs.last_ctrl,
+            DP_AUX_CTRL_TRANSACTREQ | DP_AUX_CTRL_CMD_AUXWR | (4 << 16)
+        );
+        assert_eq!(
+            regs.data_out[0],
+            u32::from_le_bytes([0x01, 0x02, 0x03, 0x04])
+        );
+        assert_eq!(
+            regs.data_out[1],
+            u32::from_le_bytes([0x05, 0x00, 0x00, 0x00])
+        );
+
+        // NACK reply returns NV_ERR_INVALID_DATA (0x25); invalid args return 0x1f.
+        regs.final_stat = 0x1;
+        assert_eq!(
+            dp_aux_write(&mut regs, 1, 0x00100, &payload),
+            Err(NvStatus(0x25))
+        );
+        assert_eq!(
+            dp_aux_write(&mut regs, 4, 0x00100, &payload),
+            Err(NvStatus(0x1f))
+        );
+        assert_eq!(
+            dp_aux_write(&mut regs, 0, 0x00100, &[]),
+            Err(NvStatus(0x1f))
+        );
     }
 }

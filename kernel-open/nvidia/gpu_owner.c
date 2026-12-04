@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/atomic.h>
@@ -35,9 +36,13 @@ struct nv_rs_gpu_owner {
     struct completion runtime_gr_reset_done;
     struct completion runtime_hshub_done;
     wait_queue_head_t runtime_wq;
+    atomic_t runtime_starting;
+    struct task_struct *runtime_task;
     bool runtime_started;
     bool runtime_parked;
     bool runtime_stop_req;
+    bool runtime_stopping;
+    bool aer_recovering;
     bool runtime_gr_reset_req;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
@@ -73,21 +78,67 @@ module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
 static unsigned int v100_hbm_ndiv = 0;
-module_param(v100_hbm_ndiv, uint, 0644);
+static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);
+static int v100_hbm_ndiv_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_uint(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&v100_hbm_ndiv_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops v100_hbm_ndiv_ops = {
+    .set = v100_hbm_ndiv_set,
+    .get = param_get_uint,
+};
+module_param_cb(v100_hbm_ndiv, &v100_hbm_ndiv_ops, &v100_hbm_ndiv, 0644);
 MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
+u32 nv_rs_v100_hbm_ndiv_gen(void)
+{
+    u32 gen = (u32)atomic_read(&v100_hbm_ndiv_gen);
+    smp_rmb();
+    return gen;
+}
 static char v100_hbm_ndiv_map[256] = "";
-module_param_string(v100_hbm_ndiv_map, v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map), 0644);
+static atomic_t v100_hbm_ndiv_map_gen = ATOMIC_INIT(0);
+static int v100_hbm_ndiv_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&v100_hbm_ndiv_map_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops v100_hbm_ndiv_map_ops = {
+    .set = v100_hbm_ndiv_map_set,
+    .get = param_get_string,
+};
+static struct kparam_string v100_hbm_ndiv_map_kps = {
+    .maxlen = sizeof(v100_hbm_ndiv_map),
+    .string = v100_hbm_ndiv_map,
+};
+module_param_cb(v100_hbm_ndiv_map, &v100_hbm_ndiv_map_ops, &v100_hbm_ndiv_map_kps, 0644);
 MODULE_PARM_DESC(v100_hbm_ndiv_map, "Optional per-PCI-BDF GV100 HBM2 NDIV overrides, e.g. '0000:81:00.0=67,82:00.0=82' (runtime-writable via sysfs)");
+u32 nv_rs_v100_hbm_ndiv_map_gen(void)
+{
+    u32 gen = (u32)atomic_read(&v100_hbm_ndiv_map_gen);
+    smp_rmb();
+    return gen;
+}
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap)
 {
     size_t n;
     if (!out || !cap)
         return 0;
+    kernel_param_lock(THIS_MODULE);
     n = strnlen(v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map));
     if (n > cap)
         n = cap;
     memcpy(out, v100_hbm_ndiv_map, n);
+    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
@@ -96,6 +147,90 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
             from_khz / 1000, (from_khz % 1000) / 100,
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
+}
+static unsigned int p100_hbm_ndiv = 0;
+module_param(p100_hbm_ndiv, uint, 0644);
+MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
+u32 nv_rs_p100_hbm_ndiv(void) { return READ_ONCE(p100_hbm_ndiv); }
+static char p100_hbm_ndiv_map[256] = "";
+module_param_string(p100_hbm_ndiv_map, p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map), 0644);
+MODULE_PARM_DESC(p100_hbm_ndiv_map, "Optional per-PCI-BDF GP100 HBM2 NDIV overrides, e.g. '0000:01:00.0=58,02:00.0=0' (runtime-writable via sysfs, #1 #170)");
+size_t nv_rs_p100_hbm_ndiv_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    size_t i;
+    if (!out || !cap)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)p100_hbm_ndiv_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+static unsigned int ga100_hbm_ndiv = 0;
+module_param(ga100_hbm_ndiv, uint, 0644);
+MODULE_PARM_DESC(ga100_hbm_ndiv, "Opt-in GA100 (A100 / CMP 170HX) HBM2e PLL NDIV target (default 0=leave the device clock unchanged; requires unlocked PLM WRITE_L0; range 30..80 at 27MHz/step; restored on teardown, #170)");
+u32 nv_rs_ga100_hbm_ndiv(void) { return READ_ONCE(ga100_hbm_ndiv); }
+static char ga100_hbm_ndiv_map[256] = "";
+module_param_string(ga100_hbm_ndiv_map, ga100_hbm_ndiv_map, sizeof(ga100_hbm_ndiv_map), 0644);
+MODULE_PARM_DESC(ga100_hbm_ndiv_map, "Optional per-PCI-BDF GA100 HBM2e NDIV overrides, e.g. '0000:01:00.0=70,02:00.0=0' (runtime-writable via sysfs, #170)");
+size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    size_t i;
+    if (!out || !cap)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(ga100_hbm_ndiv_map, sizeof(ga100_hbm_ndiv_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)ga100_hbm_ndiv_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
+{
+    const char *name = (arch_id == 1) ? "GP100 HBM2" : (arch_id == 3) ? "GA100 HBM2e" : "GV100 HBM2";
+    pr_info("nvidia_rs: %s clock tuned: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us)\n",
+            name,
+            from_khz / 1000, (from_khz % 1000) / 100,
+            to_khz / 1000, (to_khz % 1000) / 100,
+            from_ndiv, to_ndiv, lock_us);
+}
+void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
+                                 u32 lock_us, u32 reason_mask)
+{
+    char reasons[96];
+    int pos = 0;
+
+    reasons[0] = '\0';
+    if (reason_mask & (1u << 1))
+        pos += scnprintf(reasons + pos, sizeof(reasons) - pos, "%sFBPA DRAM ECC DBE",
+                         pos ? ", " : "");
+    if (reason_mask & (1u << 0))
+        pos += scnprintf(reasons + pos, sizeof(reasons) - pos, "%sFBPA DRAM ECC SBE",
+                         pos ? ", " : "");
+    if (reason_mask & (1u << 2))
+        pos += scnprintf(reasons + pos, sizeof(reasons) - pos, "%sCE scrub timeout",
+                         pos ? ", " : "");
+    if (reason_mask & (1u << 3))
+        pos += scnprintf(reasons + pos, sizeof(reasons) - pos, "%sECC poison Xid",
+                         pos ? ", " : "");
+    if (pos == 0)
+        scnprintf(reasons, sizeof(reasons), "unknown (0x%x)", reason_mask);
+
+    pr_warn("nvidia_rs: GV100 HBM2 adaptive backoff: %u.%u MHz -> %u.%u MHz (NDIV %u -> %u, locked in %u us, reason: %s)\n",
+            from_khz / 1000, (from_khz % 1000) / 100,
+            to_khz / 1000, (to_khz % 1000) / 100,
+            from_ndiv, to_ndiv, lock_us, reasons);
 }
 static unsigned int v100_p0_gpc_ndiv = 190;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
@@ -109,10 +244,12 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
     size_t n;
     if (!out || !cap)
         return 0;
+    kernel_param_lock(THIS_MODULE);
     n = strnlen(v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map));
     if (n > cap)
         n = cap;
     memcpy(out, v100_p0_gpc_ndiv_map, n);
+    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 static unsigned int v100_p0_volt_uv = 0;
@@ -127,10 +264,93 @@ u32 nv_rs_v100_p0_volt_uv(void) {
         return 1050000u;
     return v100_p0_volt_uv;
 }
+/* #136: live board power + `nvidia-smi -pl` on GV100 boards whose PMU PMGR groups are
+ * otherwise never populated (seen on SXM2-to-PCIe adapter boards). Builds the nine
+ * PERF/PMGR board-object groups from the card's own VBIOS, sends them to the PMU, then
+ * reads power through the PWR_DEVICE status copy-out. Opt-in: the field mappings are
+ * observed on one card, not yet REA-confirmed. */
+static bool v100_pmu_power = false;
+module_param(v100_pmu_power, bool, 0444);
+MODULE_PARM_DESC(v100_pmu_power, "GV100: build the PMU PERF/PMGR groups from the VBIOS for live board power and power capping (#136; default: 0)");
+bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
+void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
+{
+    pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",
+            gpu_id, stage, a, b, c);
+}
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
 MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
+static char force_pcie_gen_map[256] = "";
+module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
+MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=3' (0 disables on that BDF, #168)");
+size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || cap == 0)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(force_pcie_gen_map, sizeof(force_pcie_gen_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++)
+        out[i] = (u8)force_pcie_gen_map[i];
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev, *bridge;
+    u32 lnkcap = 0;
+    if (!device)
+        return 0;
+    pdev = to_pci_dev(device);
+    bridge = pci_upstream_bridge(pdev);
+    if (!bridge || !pci_is_pcie(bridge))
+        return 0;
+    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
+        return 0;
+    return lnkcap & PCI_EXP_LNKCAP_SLS;
+}
+u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev, *bridge;
+    u16 lnkctl2 = 0;
+    if (!device)
+        return 0;
+    pdev = to_pci_dev(device);
+    bridge = pci_upstream_bridge(pdev);
+    if (!bridge || !pci_is_pcie(bridge))
+        return 0;
+    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
+        return 0;
+    return lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+}
+int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev, *bridge;
+    u32 lnkcap = 0, max_gen;
+    u16 lnkctl2 = 0;
+    if (!device || target_gen < 1 || target_gen > 5)
+        return -EINVAL;
+    pdev = to_pci_dev(device);
+    bridge = pci_upstream_bridge(pdev);
+    if (!bridge || !pci_is_pcie(bridge))
+        return 0;
+    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
+        return 0;
+    max_gen = lnkcap & PCI_EXP_LNKCAP_SLS;
+    if (max_gen == 0 || target_gen > max_gen)
+        return -EINVAL;
+    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
+        return 0;
+    lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
+    return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
+}
 static bool idle_pstate = false;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Opt-in built-in headless idle P-state power governor (default 0; 1 steps GPC to low-power idle after idle_pstate_delay_s, #169)");
@@ -139,10 +359,58 @@ static unsigned int idle_pstate_delay_s = 5;
 module_param(idle_pstate_delay_s, uint, 0644);
 MODULE_PARM_DESC(idle_pstate_delay_s, "Consecutive idle seconds before idle_pstate steps down clocks (default 5, #169)");
 u32 nv_rs_idle_pstate_delay_s(void) { return READ_ONCE(idle_pstate_delay_s); }
+static unsigned int idle_pstate_gpc_khz = 0;
+module_param(idle_pstate_gpc_khz, uint, 0644);
+MODULE_PARM_DESC(idle_pstate_gpc_khz, "Explicit idle GPC clock floor in kHz for idle_pstate=1 (0=safe 555 MHz arch default, #169)");
+u32 nv_rs_idle_pstate_gpc_khz(void) { return READ_ONCE(idle_pstate_gpc_khz); }
 static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
 u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
+static char vram_limit_mb_map[256] = "";
+module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
+MODULE_PARM_DESC(vram_limit_mb_map, "Optional per-PCI-BDF downward VRAM ceiling in MiB, e.g. '0000:41:00.0=40960,42:00.0=0' (0=full detected hardware VRAM, #174)");
+size_t nv_rs_vram_limit_mb_map_copy(u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(vram_limit_mb_map, sizeof(vram_limit_mb_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++)
+        out[i] = (u8)vram_limit_mb_map[i];
+    return n;
+}
+static unsigned int gddr5x_timing_profile = 0;
+module_param(gddr5x_timing_profile, uint, 0644);
+MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");
+u32 nv_rs_gddr5x_timing_profile(void) { return READ_ONCE(gddr5x_timing_profile); }
+static char gddr5x_timing_map[256] = "";
+module_param_string(gddr5x_timing_map, gddr5x_timing_map, sizeof(gddr5x_timing_map), 0644);
+MODULE_PARM_DESC(gddr5x_timing_map, "Optional per-PCI-BDF Pascal GDDR5X timing profile overrides, e.g. '0000:01:00.0=1,02:00.0=0' (runtime-writable via sysfs, #171)");
+size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    size_t i;
+    if (!out || !cap)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(gddr5x_timing_map, sizeof(gddr5x_timing_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)gddr5x_timing_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1)
+{
+    pr_info("nvidia_rs: Pascal GDDR5X timings applied (profile=%u): t0 %u -> %u, t1 %u -> %u\n",
+            profile, from_t0, to_t0, from_t1, to_t1);
+}
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz)
 {
     pr_info("nvidia_rs: GV100 P0 boost active: GPC %u.%u -> %u.%u MHz, XBAR %u.%u MHz\n",
@@ -167,11 +435,13 @@ MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 
 bool nv_rs_nvlink_enabled(void) { return nvlink; }
 static bool unlock_ada_tensor;
 module_param(unlock_ada_tensor, bool, 0444);
-MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Ada Lovelace (RTX 40-series) pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (SS0=0x88888888, SS1=0x8; default: 0)");
+MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (alias: unlock_tensor_fp32_acc; default: 0)");
+module_param_named(unlock_tensor_fp32_acc, unlock_ada_tensor, bool, 0444);
+MODULE_PARM_DESC(unlock_tensor_fp32_acc, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (SS0=0x88888888, SS1=0x8; default: 0)");
 bool nv_rs_unlock_ada_tensor(void) { return unlock_ada_tensor; }
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1)
 {
-    pr_info("nvidia_rs: Ada Tensor unlock gpu=0x%08x status=%u plm=0x%08x ss0=0x%08x ss1=0x%08x\n",
+    pr_info("nvidia_rs: Tensor FP32-acc speed-select gpu=0x%08x status=%u plm=0x%08x ss0=0x%08x ss1=0x%08x\n",
             gpu_id, status, plm, ss0, ss1);
 }
 static bool dyn_bar1_p2p = true;
@@ -232,6 +502,14 @@ bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *fun
     return true;
 }
 
+u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    if (!device)
+        return 0;
+    return pci_get_dsn(to_pci_dev(device));
+}
+
 static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;
@@ -249,6 +527,7 @@ static int runtime_kthread_fn(void *data)
         }
     }
     mutex_unlock(&runtime_owner_lock);
+    WRITE_ONCE(owner->runtime_task, NULL);
     complete(&owner->runtime_stopped);
     return 0;
 }
@@ -271,7 +550,10 @@ static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
-    if (!owner)
+    /* Only the dedicated nvidia_rs_rtN kthread may park here. A direct VFS
+     * open (/dev/nvidia-rs-<bdf>) holds misc_mtx and nv_rs_rm_api_lock and
+     * must never sleep waiting on runtime_stop_req (#57). */
+    if (!owner || READ_ONCE(owner->runtime_task) != current)
         return 0;
     if (!owner->runtime_parked) {
         owner->runtime_parked = true;
@@ -378,16 +660,34 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
 {
+    struct nv_rs_pci *pci;
     struct task_struct *task;
     int err, slot = -1, i;
     if (!owner || !runtime_engines)
         return 0;
-    mutex_lock(&owner->runtime_lock);
-    if (owner->runtime_started) {
-        err = owner->runtime_error;
-        mutex_unlock(&owner->runtime_lock);
+    /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
+     * concurrent runtime suspend finishes first and no new runtime suspend can
+     * start while startup waits on runtime_ready (breaks the AB-BA deadlock
+     * between Linux PM runtime and runtime_lock). Inside a PM resume callback
+     * (pm_resuming > 0), nv_rs_pci_power_get takes a non-blocking reference. */
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return -ENODEV;
+    err = nv_rs_pci_power_get(pci);
+    if (err) {
+        nv_rs_pci_put(pci);
         return err;
     }
+    mutex_lock(&owner->runtime_lock);
+    if (READ_ONCE(owner->runtime_started)) {
+        err = owner->runtime_error;
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return err;
+    }
+    atomic_inc(&owner->runtime_starting);
+    smp_mb__after_atomic();
     init_completion(&owner->runtime_ready);
     init_completion(&owner->runtime_stop);
     init_completion(&owner->runtime_stopped);
@@ -396,8 +696,11 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
+    WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
     owner->runtime_gr_reset_rc = 0;
+    owner->runtime_hshub_req = false;
+    owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
@@ -410,30 +713,51 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     if (slot < 0) {
         mutex_unlock(&runtime_owner_lock);
+        atomic_dec(&owner->runtime_starting);
         mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
         return -ENOSPC;
     }
     nv_rs_runtime_owners[slot] = owner;
     mutex_unlock(&runtime_owner_lock);
-    task = kthread_run(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot);
+    task = kthread_create(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot);
     if (IS_ERR(task)) {
         mutex_lock(&runtime_owner_lock);
         if (nv_rs_runtime_owners[slot] == owner)
             nv_rs_runtime_owners[slot] = NULL;
         mutex_unlock(&runtime_owner_lock);
         err = PTR_ERR(task);
+        atomic_dec(&owner->runtime_starting);
         mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
         return err;
     }
+    WRITE_ONCE(owner->runtime_task, task);
+    wake_up_process(task);
     wait_for_completion(&owner->runtime_ready);
     err = owner->runtime_error;
     if (err) {
         wait_for_completion(&owner->runtime_stopped);
     } else {
-        owner->runtime_started = true;
+        smp_store_release(&owner->runtime_started, true);
     }
+    atomic_dec(&owner->runtime_starting);
     mutex_unlock(&owner->runtime_lock);
+    nv_rs_pci_power_put(pci);
+    nv_rs_pci_put(pci);
     return err;
+}
+
+bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return false;
+    /* Lockless read so PM runtime suspend callbacks never block on runtime_lock
+     * while startup holds it waiting for the worker's power reference. */
+    return smp_load_acquire(&owner->runtime_started) ||
+           atomic_read(&owner->runtime_starting) > 0;
 }
 
 void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
@@ -441,29 +765,53 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     if (!owner)
         return;
     mutex_lock(&owner->runtime_lock);
-    if (owner->runtime_started) {
+    if (READ_ONCE(owner->runtime_started)) {
+        bool stopped;
+
+        /* Mark teardown in progress and drop runtime_started before waking the
+         * worker so concurrent diagnostic open_gpu calls see -EBUSY rather than
+         * reusing a dying session or racing into first-open before retirement. */
+        smp_store_release(&owner->runtime_stopping, true);
+        smp_store_release(&owner->runtime_started, false);
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
-        if (!wait_for_completion_timeout(&owner->runtime_stopped, msecs_to_jiffies(10000))) {
+        stopped = wait_for_completion_timeout(&owner->runtime_stopped,
+                                              msecs_to_jiffies(10000)) != 0;
+        if (!stopped) {
             dev_warn(nv_rs_pci_device(owner->pci),
                      "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
         }
-        owner->runtime_started = false;
         owner->runtime_parked = false;
+        /* Only lift the admission veto once the worker has actually retired. */
+        if (stopped)
+            smp_store_release(&owner->runtime_stopping, false);
     }
     mutex_unlock(&owner->runtime_lock);
 }
+
+void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
+{
+    if (!owner)
+        return;
+    smp_store_release(&owner->aer_recovering, recovering);
+}
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
+    if (!pci)
+        return;
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
 {
+    if (!pci)
+        return;
     dev_info(nv_rs_pci_device(pci), "inventory %06x %08x\n", offset, value);
 }
 void nv_rs_hardware_inventory_firmware(struct nv_rs_pci *pci, int error, u32 records, u32 bytes)
 {
+    if (!pci)
+        return;
     if (error)
         dev_info(nv_rs_pci_device(pci), "inventory firmware container unavailable: %d\n", error);
     else
@@ -505,7 +853,7 @@ bool nv_rs_gpu_module_get(void) { return try_module_get(THIS_MODULE); }
 void nv_rs_gpu_module_put(void) { module_put(THIS_MODULE); }
 unsigned int nv_rs_gpu_owner_pending(void) { return atomic_read(&pending_owners); }
 unsigned int nv_rs_gpu_owner_retries(void) { return atomic_read(&cleanup_retries); }
-unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *owner) { return atomic_read(&owner->operation_waiters); }
+unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *owner) { return owner ? atomic_read(&owner->operation_waiters) : 0; }
 static void wait_operation(struct nv_rs_gpu_owner *owner)
 {
     atomic_inc(&owner->operation_waiters);
@@ -608,7 +956,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     *result = owner;
     return 0;
 }
-void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner->gpu; }
+void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner ? owner->gpu : NULL; }
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
 {
     if (!owner || !owner->pci)
@@ -619,7 +967,30 @@ struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
 static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
-    struct nv_rs_gpu_owner *owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+    struct nv_rs_gpu_owner *owner;
+
+    if (!device)
+        return -ENODEV;
+    owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+
+    /* If the background runtime worker already owns a live, ready session,
+     * reuse it instead of re-entering first-open under misc_mtx (#57).
+     * While bring-up, teardown, or AER recovery is in flight, return -EBUSY
+     * instead of reporting false success or racing into first-open. Once a
+     * stop and any AER recovery complete cleanly, allow first-open again. */
+    if (smp_load_acquire(&owner->runtime_stopping) ||
+        smp_load_acquire(&owner->aer_recovering))
+        return -EBUSY;
+    if (smp_load_acquire(&owner->runtime_started)) {
+        if (smp_load_acquire(&owner->runtime_stopping) ||
+            smp_load_acquire(&owner->aer_recovering))
+            return -EBUSY;
+        return 0;
+    }
+    if (READ_ONCE(owner->runtime_task) != NULL ||
+        smp_load_acquire(&owner->runtime_stopping) ||
+        smp_load_acquire(&owner->aer_recovering))
+        return -EBUSY;
 
     /* misc_open holds its registration lock through this callback.
      * Remove joins the callback before retiring and freeing the owner. */
@@ -634,9 +1005,12 @@ static const struct file_operations gpu_open_operations = {
 
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
 {
-    struct device *device = nv_rs_pci_device(owner->pci);
+    struct device *device;
     int error;
 
+    if (!owner || !owner->pci)
+        return -EINVAL;
+    device = nv_rs_pci_device(owner->pci);
     if (!device)
         return -ENODEV;
     if (!owner->registered || owner->open_device.name)
@@ -649,13 +1023,19 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
     owner->open_device.mode = 0600;
     owner->open_device.fops = &gpu_open_operations;
     error = misc_register(&owner->open_device);
-    if (!error)
+    if (!error) {
         owner->open_registered = true;
+    } else {
+        kfree(owner->open_device.name);
+        owner->open_device.name = NULL;
+    }
     return error;
 }
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {
+    if (!owner)
+        return;
     nv_rs_gpu_mark_removed(owner->gpu);
     if (owner->open_registered) {
         misc_deregister(&owner->open_device);
@@ -676,6 +1056,12 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
+    {
+        int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
+        if (hbm_rc)
+            pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
+                   hbm_rc);
+    }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     nv_rs_gpu_release_driver(owner->gpu);

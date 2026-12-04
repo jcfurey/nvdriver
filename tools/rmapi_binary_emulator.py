@@ -13,21 +13,88 @@ import struct
 import warnings
 
 warnings.filterwarnings("ignore", category=UserWarning)
-from elftools.elf.elffile import ELFFile  # noqa: E402
-from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64, Uc, UcError  # noqa: E402
-from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10,  # noqa: E402
-                               UC_X86_REG_R11, UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14,
-                               UC_X86_REG_R15, UC_X86_REG_RAX, UC_X86_REG_RBP, UC_X86_REG_RBX,
-                               UC_X86_REG_RCX, UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RIP,
-                               UC_X86_REG_RSI, UC_X86_REG_RSP)
+
+try:
+    from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64, Uc, UcError  # noqa: E402
+    from unicorn.x86_const import (  # noqa: E402
+        UC_X86_REG_R8,
+        UC_X86_REG_R9,
+        UC_X86_REG_R10,
+        UC_X86_REG_R11,
+        UC_X86_REG_R12,
+        UC_X86_REG_R13,
+        UC_X86_REG_R14,
+        UC_X86_REG_R15,
+        UC_X86_REG_RAX,
+        UC_X86_REG_RBP,
+        UC_X86_REG_RBX,
+        UC_X86_REG_RCX,
+        UC_X86_REG_RDI,
+        UC_X86_REG_RDX,
+        UC_X86_REG_RIP,
+        UC_X86_REG_RSI,
+        UC_X86_REG_RSP,
+    )
+
+    _UNICORN_IMPORT_ERROR = None
+    ARGS = (
+        UC_X86_REG_RDI,
+        UC_X86_REG_RSI,
+        UC_X86_REG_RDX,
+        UC_X86_REG_RCX,
+        UC_X86_REG_R8,
+        UC_X86_REG_R9,
+    )
+    THUNKS = {
+        "rax": UC_X86_REG_RAX,
+        "rbx": UC_X86_REG_RBX,
+        "rcx": UC_X86_REG_RCX,
+        "rdx": UC_X86_REG_RDX,
+        "rsi": UC_X86_REG_RSI,
+        "rdi": UC_X86_REG_RDI,
+        "r8": UC_X86_REG_R8,
+        "r9": UC_X86_REG_R9,
+        "r10": UC_X86_REG_R10,
+        "r11": UC_X86_REG_R11,
+        "r12": UC_X86_REG_R12,
+        "r13": UC_X86_REG_R13,
+        "r14": UC_X86_REG_R14,
+        "r15": UC_X86_REG_R15,
+    }
+except ImportError as _exc:
+    _UNICORN_IMPORT_ERROR = _exc
+    UC_ARCH_X86 = UC_HOOK_CODE = UC_MODE_64 = Uc = UcError = None
+    ARGS = ()
+    THUNKS = {}
 
 ROOT = Path(__file__).resolve().parents[1]
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
-_DEFAULT_ORIGINALS = (
-    Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary"),
-    Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
-    Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
-)
+SHT_NOBITS = 8
+
+
+def _candidate_originals() -> list[Path]:
+    candidates: list[Path] = []
+    for var in ("NV_KERNEL_O_BINARY", "NV_RS_RM_OBJECT"):
+        val = os.environ.get(var)
+        if val:
+            candidates.append(Path(val).expanduser())
+    env_kernel = os.environ.get("NV_RS_KERNEL_SRC")
+    if env_kernel:
+        candidates.append(Path(env_kernel).expanduser() / "nvidia/nv-kernel.o_binary")
+    env_analysis = os.environ.get("NV_RS_ANALYSIS_ROOT")
+    if env_analysis:
+        candidates.append(
+            Path(env_analysis).expanduser() / "extracted/kernel/nvidia/nv-kernel.o_binary"
+        )
+    candidates.extend(
+        [
+            Path.home()
+            / "nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary",
+            Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
+            Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
+        ]
+    )
+    return candidates
 
 
 def _matches_digest(path: Path) -> bool:
@@ -42,18 +109,71 @@ def _matches_digest(path: Path) -> bool:
 
 
 def _resolve_original() -> Path:
-    override = os.environ.get("NV_KERNEL_O_BINARY")
-    if override:
-        return Path(override)
+    for var in ("NV_KERNEL_O_BINARY", "NV_RS_RM_OBJECT"):
+        override = os.environ.get(var)
+        if override:
+            return Path(override).expanduser()
+    candidates = _candidate_originals()
     first_existing = None
-    for path in _DEFAULT_ORIGINALS:
+    for path in candidates:
         if not path.is_file():
             continue
         if first_existing is None:
             first_existing = path
         if _matches_digest(path):
             return path
-    return first_existing or _DEFAULT_ORIGINALS[0]
+    return first_existing or candidates[0]
+
+
+def read_elf64_sections(raw: bytes) -> tuple[dict[str, int], dict[str, tuple[int, int, bytes]]]:
+    """Parse ELF64 little-endian section headers using only stdlib `struct`.
+
+    Returns `(index_by_name, sections_by_name)` where each entry in
+    `sections_by_name` is `(sh_type, sh_size, data_bytes)`.
+    """
+    if len(raw) < 64 or raw[:4] != b"\x7fELF" or raw[4] != 2 or raw[5] != 1:
+        raise ValueError("Not a little-endian ELF64 object")
+    e_shoff = struct.unpack_from("<Q", raw, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", raw, 58)
+    if e_shoff == 0 or e_shentsize < 64:
+        raise ValueError("ELF64 object has no valid section header table")
+    if e_shoff + e_shentsize > len(raw):
+        raise ValueError("ELF64 section header table truncated")
+    sh0 = struct.unpack_from("<IIQQQQIIQQ", raw, e_shoff)
+    if e_shnum == 0:
+        e_shnum = sh0[5]  # sh_size
+    if e_shstrndx == 0xFFFF:
+        e_shstrndx = sh0[6]  # sh_link
+    if e_shoff + e_shnum * e_shentsize > len(raw):
+        raise ValueError("ELF64 section header table exceeds file length")
+    if e_shstrndx >= e_shnum:
+        raise ValueError(f"Invalid ELF64 shstrndx {e_shstrndx} >= {e_shnum}")
+
+    headers = [
+        struct.unpack_from("<IIQQQQIIQQ", raw, e_shoff + i * e_shentsize)
+        for i in range(e_shnum)
+    ]
+    _, _, _, _, shstr_off, shstr_size, _, _, _, _ = headers[e_shstrndx]
+    shstr = raw[shstr_off : shstr_off + shstr_size]
+
+    index_by_name: dict[str, int] = {}
+    sections_by_name: dict[str, tuple[int, int, bytes]] = {}
+    for number, hdr in enumerate(headers):
+        sh_name, sh_type, _flags, _addr, sh_offset, sh_size, *_rest = hdr
+        end = shstr.find(b"\0", sh_name)
+        name = shstr[sh_name : end if end != -1 else len(shstr)].decode("utf-8", errors="replace")
+        index_by_name[name] = number
+        data = b"" if sh_type == SHT_NOBITS else raw[sh_offset : sh_offset + sh_size]
+        sections_by_name[name] = (sh_type, sh_size, data)
+    return index_by_name, sections_by_name
+
+
+def read_elf64_section(path: Path, section_name: str) -> bytes:
+    """Read a single named section from an ELF64 file without pyelftools."""
+    _, sections = read_elf64_sections(path.read_bytes())
+    if section_name not in sections:
+        raise KeyError(f"Section {section_name!r} not found in {path}")
+    return sections[section_name][2]
 
 
 ORIGINAL = _resolve_original()
@@ -61,38 +181,41 @@ BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss"
 EXT, HEAP, STACK, STOP = 0x08000000, 0x40000000, 0x4c000000, 0x4d000000
 HEAP_SIZE = 0xb000000
 CONTINUE = STOP + 0x100
-ARGS = (UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX, UC_X86_REG_R8,
-        UC_X86_REG_R9)
-THUNKS = {"rax": UC_X86_REG_RAX, "rbx": UC_X86_REG_RBX, "rcx": UC_X86_REG_RCX,
-          "rdx": UC_X86_REG_RDX, "rsi": UC_X86_REG_RSI, "rdi": UC_X86_REG_RDI,
-          "r8": UC_X86_REG_R8, "r9": UC_X86_REG_R9, "r10": UC_X86_REG_R10,
-          "r11": UC_X86_REG_R11, "r12": UC_X86_REG_R12, "r13": UC_X86_REG_R13,
-          "r14": UC_X86_REG_R14, "r15": UC_X86_REG_R15}
 MASK = (1 << 64) - 1
 
 
 class Emulator:
     def __init__(self):
+        if _UNICORN_IMPORT_ERROR is not None:
+            raise RuntimeError(
+                "Unicorn (`unicorn`) is required to run Emulator"
+            ) from _UNICORN_IMPORT_ERROR
         raw = ORIGINAL.read_bytes()
-        assert hashlib.sha256(raw).hexdigest() == DIGEST
-        with ORIGINAL.open("rb") as stream:
-            elf = ELFFile(stream)
-            index = {section.name: number for number, section in enumerate(elf.iter_sections())}
-            sections = {name: bytearray(elf.get_section_by_name(name).data()) if name != ".bss"
-                        else bytearray(elf.get_section_by_name(name)["sh_size"])
-                        for name in BASES}
-            symbol_bytes = elf.get_section_by_name(".symtab").data()
-            strings = elf.get_section_by_name(".strtab").data()
-            relocations = {name: elf.get_section_by_name(".rela" + name).data()
-                           for name in (".text", ".data", ".rodata")}
+        got_digest = hashlib.sha256(raw).hexdigest()
+        if got_digest != DIGEST:
+            raise ValueError(
+                f"SHA-256 mismatch for {ORIGINAL}: expected {DIGEST}, got {got_digest}"
+            )
+        index, sec_map = read_elf64_sections(raw)
+        sections = {}
+        for name in BASES:
+            _stype, sh_size, data = sec_map[name]
+            sections[name] = bytearray(sh_size) if name == ".bss" else bytearray(data)
+        symbol_bytes = sec_map[".symtab"][2]
+        strings = sec_map[".strtab"][2]
+        relocations = {name: sec_map[".rela" + name][2] for name in (".text", ".data", ".rodata")}
+
         section_base = {index[name]: base for name, base in BASES.items()}
         symbols, self.by_name, self.externals, functions = [], {}, {}, []
         for name_offset, info, _other, section, value, size in struct.iter_unpack(
-                "<IBBHQQ", symbol_bytes):
-            name = strings[name_offset:strings.index(b"\0", name_offset)].decode()
+            "<IBBHQQ", symbol_bytes
+        ):
+            name = strings[name_offset : strings.index(b"\0", name_offset)].decode()
             address = None
             if section == 0 and name:
-                address = self.externals.setdefault(name, EXT + 0x100 + 16 * len(self.externals))
+                address = self.externals.setdefault(
+                    name, EXT + 0x100 + 16 * len(self.externals)
+                )
             elif section in section_base:
                 address = section_base[section] + value
                 if name:
@@ -120,9 +243,10 @@ class Emulator:
                     struct.pack_into("<i", data, offset, target + addend - (base + offset))
                 elif kind == 10:
                     struct.pack_into("<I", data, offset, target + addend)
-                else:
-                    assert kind == 11, kind
+                elif kind == 11:
                     struct.pack_into("<i", data, offset, target + addend)
+                else:
+                    raise ValueError(f"Unsupported x86_64 relocation kind {kind} in {name}")
         self.cpu = Uc(UC_ARCH_X86, UC_MODE_64)
         for name, base in BASES.items():
             self.cpu.mem_map(base, (len(sections[name]) + 0xfff) & ~0xfff)
@@ -137,8 +261,15 @@ class Emulator:
         for name, address in self.externals.items():
             if name.startswith("__x86_indirect_thunk_"):
                 register = THUNKS[name.rsplit("_", 1)[1]]
-                self.cpu.hook_add(UC_HOOK_CODE, lambda emu, pc, size, register: emu.reg_write(
-                    UC_X86_REG_RIP, emu.reg_read(register)), register, begin=address, end=address)
+                self.cpu.hook_add(
+                    UC_HOOK_CODE,
+                    lambda emu, pc, size, register: emu.reg_write(
+                        UC_X86_REG_RIP, emu.reg_read(register)
+                    ),
+                    register,
+                    begin=address,
+                    end=address,
+                )
         self.cpu.hook_add(UC_HOOK_CODE, self._unexpected, begin=EXT, end=EXT + 0x10000)
         self.cpu.hook_add(UC_HOOK_CODE, self._resume, begin=CONTINUE, end=CONTINUE)
 
@@ -172,8 +303,10 @@ class Emulator:
 
     def allocate(self, size, fill=0):
         address = self.heap
-        self.heap += (size + 0x1f) & ~0xf
-        assert self.heap < HEAP + HEAP_SIZE, "fixture heap exhausted"
+        next_heap = self.heap + ((size + 0x1f) & ~0xf)
+        if next_heap >= HEAP + HEAP_SIZE:
+            raise MemoryError("fixture heap exhausted")
+        self.heap = next_heap
         self.cpu.mem_write(address, bytes([fill]) * size)
         return address
 
@@ -217,8 +350,13 @@ class Emulator:
         except UcError as error:
             pc = self.cpu.reg_read(UC_X86_REG_RIP)
             raise RuntimeError(
-                f"{error} at {pc:#x} {self.function_at(pc)} after {self.calls[-16:]}") from error
-        assert self.cpu.reg_read(UC_X86_REG_RIP) == STOP, target
+                f"{error} at {pc:#x} {self.function_at(pc)} after {self.calls[-16:]}"
+            ) from error
+        rip = self.cpu.reg_read(UC_X86_REG_RIP)
+        if rip != STOP:
+            raise RuntimeError(
+                f"Execution of {target!r} stopped at {rip:#x} instead of STOP ({STOP:#x})"
+            )
         return self.cpu.reg_read(UC_X86_REG_RAX)
 
     def nested(self, target, arguments, after):
@@ -228,8 +366,9 @@ class Emulator:
         self.wq(rsp, CONTINUE)
         for register, argument in zip(ARGS, arguments):
             self.cpu.reg_write(register, argument & MASK)
-        self.cpu.reg_write(UC_X86_REG_RIP,
-                           target if isinstance(target, int) else self.by_name[target])
+        self.cpu.reg_write(
+            UC_X86_REG_RIP, target if isinstance(target, int) else self.by_name[target]
+        )
         self.continuations.append(after)
 
     def _resume(self, emu, pc, size, unused):
@@ -251,6 +390,7 @@ class Emulator:
             value = handler([emu.reg_read(register) for register in ARGS])
             if value is not None:
                 self.leave(value)
+
         return self.cpu.hook_add(UC_HOOK_CODE, run, begin=address, end=address)
 
     def stack_argument(self, number):
@@ -263,8 +403,10 @@ class Emulator:
             if name:
                 self.calls.append(name)
                 del self.calls[:-256]
-        self.cpu.hook_add(UC_HOOK_CODE, record, begin=BASES[".text"],
-                          end=BASES[".text"] + 0x8000000)
+
+        self.cpu.hook_add(
+            UC_HOOK_CODE, record, begin=BASES[".text"], end=BASES[".text"] + 0x8000000
+        )
 
     def _unexpected(self, emu, address, size, unused):
         for name, target in self.externals.items():

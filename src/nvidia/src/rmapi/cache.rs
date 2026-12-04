@@ -111,8 +111,12 @@ fn privileged_enough(flags: u32, admin: bool) -> bool {
 
 /// The (index, value) pairs of a 0x20808159 block, when its count and indexes are valid.
 fn byte_table_indexes(params: &[u8]) -> Option<impl Iterator<Item = (usize, usize)> + '_> {
+    if params.len() < 4 {
+        return None;
+    }
     let count = word(params, 0) as usize;
-    if count == 0 || count > BYTE_TABLE_ENTRIES || params.len() < 4 + 8 * count {
+    let needed = count.checked_mul(8).and_then(|n| n.checked_add(4))?;
+    if count == 0 || count > BYTE_TABLE_ENTRIES || params.len() < needed {
         return None;
     }
     if (0..count).any(|entry| word(params, 4 + 8 * entry) as usize >= BYTE_TABLE_ENTRIES) {
@@ -327,5 +331,24 @@ mod tests {
         assert_eq!(&query[8..12], &[0x22, 0, 0, 0]);
         query[4] = 9;
         assert!(!cache.get(0, method, false, &mut query));
+    }
+
+    #[test]
+    fn byte_table_short_params_do_not_panic() {
+        let mut cache = ControlCache::new();
+        let method = control_info(CMD_BYTE_TABLE).unwrap();
+        let mut block = [0u8; 332];
+        block[0] = 1;
+        block[4] = 0;
+        block[8] = 0x55;
+        assert!(cache.set(0, method, &block));
+
+        let mut empty: [u8; 0] = [];
+        assert!(!cache.get(0, method, false, &mut empty));
+        assert!(cache.set(0, method, &empty));
+
+        let mut short = [1u8; 3];
+        assert!(!cache.get(0, method, false, &mut short));
+        assert!(cache.set(0, method, &short));
     }
 }

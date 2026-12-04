@@ -48,6 +48,10 @@ import re
 import sys
 from pathlib import Path
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_bar1_engine_oracle_check import require, write_or_check_text  # noqa: E402
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_rmapi_binary as R  # noqa: E402
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs  # noqa: E402
@@ -79,7 +83,7 @@ def symbol(address):
 
 def number(name):
     """`_nv043631rm` -> 43631."""
-    assert name.startswith("_nv") and name.endswith("rm"), name
+    require(name.startswith("_nv") and name.endswith("rm"), name)
     return int(name[3:-2])
 
 
@@ -95,7 +99,7 @@ def class_body(engstate, wrapper):
         if instruction.mnemonic == "endbr64":
             continue
         if instruction.mnemonic == "jmp":
-            assert int(instruction.op_str, 16) == E.externals["__x86_indirect_thunk_rax"], text
+            require(int(instruction.op_str, 16) == E.externals["__x86_indirect_thunk_rax"], text)
             return registers["rax"], kind, slot
         match = re.fullmatch(r"(mov|lea) (\w+), (?:qword ptr )?\[(\w+) ([+-]) (0x[0-9a-f]+|\d+)\]",
                              text)
@@ -105,18 +109,18 @@ def class_body(engstate, wrapper):
             if operation == "lea":
                 registers[target] = address
             else:
-                assert target == "rax", text
+                require(target == "rax", text)
                 if base == "rsi":
                     # Through the object: a class block pointer below the engine state, or
                     # a HAL slot of the object (object offset = engine-state offset + 8).
                     kind, slot = ("class", None) if sign == "-" else ("hal", int(amount, 0) + 8)
                 else:
-                    assert base == "rax" and kind == "class", text
+                    require(base == "rax" and kind == "class", text)
                     slot = int(amount, 0)
                 registers[target] = E.q(address)
             continue
         match = re.fullmatch(r"mov (\w+), (\w+)", text)
-        assert match, f"thunk shape of {symbol(wrapper)}: {text}"
+        require(match, f"thunk shape of {symbol(wrapper)}: {text}")
         registers[match.group(1)] = registers[match.group(2)]
     raise AssertionError(f"thunk of {symbol(wrapper)} does not end")
 
@@ -132,7 +136,7 @@ def stub_hook(emu, address, size, unused):
     table, slot, target = world["stubs"][index]
     engstate = emu.reg_read(UC_X86_REG_RSI)
     descriptor = world["engstates"].get(engstate)
-    assert descriptor is not None, f"callback on an unknown object {engstate:#x}"
+    require(descriptor is not None, f"callback on an unknown object {engstate:#x}")
     if slot in OBSERVED:
         # Original code runs; the recorder notes its answer when it returns.
         event = ["observe", descriptor, slot, symbol(target), None]
@@ -197,7 +201,7 @@ def construct():
         if offset not in table:
             # First value the physical transcript holds for the register; a register it
             # never read is a case defect and stops the harness.
-            assert offset in values, f"register {offset:#x} has no transcript value"
+            require(offset in values, f"register {offset:#x} has no transcript value")
             table[offset] = values[offset]
         R.gpu_state["read"].append(offset)
         return table[offset]
@@ -221,8 +225,8 @@ def construct():
         for table in tables:
             counts[E.q(table + offset)] = counts.get(E.q(table + offset), 0) + 1
         defaults[name] = max(counts, key=counts.get)
-    assert symbol(defaults["PreInitUnlocked"]) == "_nv026849rm"
-    assert symbol(defaults["InitUnlocked"]) == "_nv026843rm"
+    require(symbol(defaults["PreInitUnlocked"]) == "_nv026849rm")
+    require(symbol(defaults["InitUnlocked"]) == "_nv026843rm")
     world["defaults"] = defaults
     sample = next(iter(world["engstates"]))
     lines.append("defaults " + " ".join(
@@ -243,7 +247,7 @@ def construct():
     # descriptor (engine state +0x4c). Its answers for the engines that use the default:
     answers = []
     for engstate, descriptor in world["engstates"].items():
-        assert E.d(engstate + 0x4c) == descriptor
+        require(E.d(engstate + 0x4c) == descriptor)
         if E.q(E.q(engstate) + SLOT_OFFSET["IsPresent"]) == defaults["IsPresent"]:
             answers.append(f"{descriptor:x}={E.call(E.q(gpu + 0x128), gpu, descriptor) & 0xff:x}")
     lines.append(f"default-present {number(symbol(E.q(gpu + 0x128)))} " + " ".join(answers))
@@ -266,13 +270,13 @@ def construct():
 
 def run_pass(name, *arguments):
     gpu = world["gpu"]
-    assert E.call("_nv031506rm") & 0xffffffff == 0
-    assert E.call("_nv054115rm", 0, 1) & 0xffffffff == 0
+    require(E.call("_nv031506rm") & 0xffffffff == 0)
+    require(E.call("_nv054115rm", 0, 1) & 0xffffffff == 0)
     world["locked"] = True
     world["events"].append(["pass", name])
     status = E.call(name, gpu, *arguments) & 0xffffffff
     world["events"].append(["status", name, status, int(world["locked"])])
-    assert E.call("_nv054117rm", 0, 0) & 0xffffffff == 0
+    require(E.call("_nv054117rm", 0, 0) & 0xffffffff == 0)
     E.call("_nv031505rm")
     return status
 
@@ -357,9 +361,8 @@ def main():
         lines += produced
     if "DEBUG" in sys.argv or "PRINT" in sys.argv:
         print("\n".join(lines))
-    OUT.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
-    (OUT / "original-engine-dispatch.txt").write_text(text)
+    write_or_check_text(OUT / "original-engine-dispatch.txt", text, check="--check" in sys.argv)
     print(json.dumps({"oracle": "target/gpu-stage/original-engine-dispatch.txt",
                       "sha256": hashlib.sha256(text.encode()).hexdigest(),
                       "cases": len(cases), "lines": len(lines)}))

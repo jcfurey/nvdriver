@@ -35,7 +35,7 @@ binds the card. The cover affects **all kmod users**, including `lsmod`, `modpro
 `mkinitcpio` and `dracut`, not just NVIDIA commands. It preserves the entries
 present when `nodes.sh` runs, but modules loaded later are absent until the
 cover is refreshed. The file/directory staging fix does not remove that
-snapshot limitation (see [#62](https://github.com/QuixiAI/nvdriver/issues/62)).
+snapshot limitation (see [#62](https://github.com/nvdriver/nvdriver/issues/62)).
 
 ## Remove the compatibility mounts before module maintenance
 

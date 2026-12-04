@@ -48,9 +48,57 @@ unsafe extern "C" {
     fn nv_rs_ga10x_events_enabled() -> bool;
 }
 
-/// Event slots: 0 = GR0 (subdevice notifier `NV2080_NOTIFIERS_GR0` 12), 1..10 = CE0..9 (`NV2080_NOTIFIERS_CE0`
-/// 23..32).
-pub(crate) const SLOTS: usize = 11;
+/// Event slots (fit in `u32` pending bitmask; REA-verified against 580.196.07 `nv-kernel.o_binary`
+/// `gkflcnServiceNotificationInterrupt_IMPL` `0x1be430`, `ksec2ServiceNotificationInterrupt_IMPL` `0x2bd2d0`,
+/// and `eventGetEngineTypeFromSubNotifyIndex` `0x329820`):
+/// - `0` = GR0 (`MC_ENGINE_IDX_GR0` `0x54` / `NV2080_NOTIFIERS_GR0` `0x0c`)
+/// - `1..=10` = CE0..9 (`MC_ENGINE_IDX_CE0..9` `0x0f..=0x18` / `NV2080_NOTIFIERS_CE0..9` `0x17..=0x20`)
+/// - `11` = GSP stall (`MC_ENGINE_IDX_GSP` `0x32`, MSGQ async events)
+/// - `12` = Display stall (`MC_ENGINE_IDX_DISP` `0x02` / `DISP_LOW` `0xb1`, head VBLANK timing)
+/// - `13..=20` = NVDEC0..7 (`MC_ENGINE_IDX_NVDEC0..7` `0x41..=0x48` / `NV2080_NOTIFIERS_NVDEC0..7` `0x0e..=0x15`)
+/// - `21..=24` = NVENC0..3 (`MC_ENGINE_IDX_MSENC0..3` `0x26..=0x29` / `NV2080_NOTIFIERS_MSENC0..2` `0x26..=0x28`, `MSENC3` `0xb7`)
+/// - `25` = NVJPG0 (`MC_ENGINE_IDX_NVJPG0` `0x33` / `NV2080_NOTIFIERS_NVJPG0` `0x7e`)
+/// - `26` = OFA0 (`MC_ENGINE_IDX_OFA0` `0x51` / `NV2080_NOTIFIERS_OFA0` `0x99`)
+/// - `27` = SEC2 (`MC_ENGINE_IDX_SEC2` `0x2f` / `NV2080_NOTIFIERS_SEC2` `0x73`)
+/// - `28` = FIFO/HOST (`MC_ENGINE_IDX_FIFO` `0x04` / `NV2080_NOTIFIERS_FIFO_EVENT_MTHD` `0x23`)
+pub(crate) const SLOTS: usize = 29;
+pub(crate) const SLOT_GSP: usize = 11;
+pub(crate) const SLOT_DISP: usize = 12;
+const SLOT_NVDEC0: usize = 13;
+const SLOT_NVENC0: usize = 21;
+const SLOT_NVJPG0: usize = 25;
+const SLOT_OFA0: usize = 26;
+const SLOT_SEC2: usize = 27;
+const SLOT_FIFO: usize = 28;
+
+/// Snapshot of deferred modeset IRQ work (vblank heads + hotplug masks) for one GPU,
+/// collected under `nv_rs_rmapi_lock` and dispatched outside it.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingModeset {
+    pub gpu_id: u32,
+    pub vblank_heads: u32,
+    pub plug_mask: u32,
+    pub unplug_mask: u32,
+}
+
+/// Deferred `NV01_EVENT_KERNEL_CALLBACK` (`0x78`) / `EX` (`0x7e`) invocation decoded from
+/// GSP `EVENT_POST_EVENT` (`0x1003`) or GA10x display `AWAKEN`/`WIN_SEM`/`RG_SEM` interrupts
+/// under `nv_rs_rmapi_lock` and invoked after lock release.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingKernelCb {
+    pub client: u32,
+    pub class: u32,
+    pub h_event: u32,
+    pub data: u32,
+    pub status: u32,
+    pub callback_fn: u64,
+    pub callback_arg: u64,
+    pub ev_data: [u32; 2],
+    pub ev_data_words: u8,
+}
+
+const KERNEL_CB_RING: usize = 512;
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
@@ -97,7 +145,7 @@ fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy:
 pub(crate) struct Events {
     pci: *mut c_void,
     irq: AtomicPtr<c_void>,
-    /// Non-stall vector of each slot, `u32::MAX` = none.
+    /// Interrupt vector of each slot (non-stall for 0..11, stall for GSP/DISP), `u32::MAX` = none.
     vec: [u32; SLOTS],
     leaf: [u32; SLOTS],
     nleaf: usize,
@@ -107,13 +155,72 @@ pub(crate) struct Events {
     on: AtomicBool,
     armed: AtomicBool,
     pending: AtomicU32,
+    /// Bit `head` (0..4) set in hard IRQ when `NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING(head)` VBLANK fires.
+    vblank_pending: AtomicU32,
+    /// Bit `i` (0..32) set in hard IRQ from `NV_PDISP_FE_EVT_STAT_AWAKEN_WIN` (`0x611858`).
+    awaken_win_pending: AtomicU32,
+    /// Bit 0 set in hard IRQ from `NV_PDISP_FE_EVT_STAT_AWAKEN_OTHER` (`0x61185c`, Core channel).
+    awaken_core_pending: AtomicU32,
+    /// Bitmask set in hard IRQ from `NV_PDISP_FE_EVT_STAT_WIN_SEM` (`0x611868`).
+    win_sem_pending: AtomicU32,
+    /// Per-head RG_SEM[0..5] bitmask set in hard IRQ from `0x611c00 + 4*head` bits 16..21.
+    rg_sem_pending: [AtomicU32; 4],
+    /// Hotplug/unplug displayId masks queued from GSP `EVENT_POST_EVENT` (`0x1003`) under `nv_rs_rmapi_lock`.
+    hotplug_plug_pending: AtomicU32,
+    hotplug_unplug_pending: AtomicU32,
+    /// Serialized ring of deferred `0x78`/`0x7e` kernel event callbacks (producer: `nv_rs_gpu_events`
+    /// under `nv_rs_rmapi_lock`; consumer: `ga10x_thread` / deferred retry outside all RM locks).
+    kcb_ring: [core::cell::UnsafeCell<PendingKernelCb>; KERNEL_CB_RING],
+    kcb_head: AtomicU32,
+    kcb_tail: AtomicU32,
+    kcb_lock: AtomicBool,
+    kcb_draining: AtomicBool,
+    kcb_stopped: AtomicBool,
+    kcb_exec_active: AtomicBool,
+    kcb_exec_client: AtomicU32,
+    kcb_exec_handle: AtomicU32,
     irqs: AtomicU64,
     seen: [AtomicU64; SLOTS],
     posts: AtomicU64,
     busy: AtomicU64,
+    /// Consecutive level-triggered stall fires without hardware source ack; masks slot at 8 to prevent IRQ storms.
+    unhandled_gsp: AtomicU32,
+    unhandled_disp: AtomicU32,
 }
 
 const INTR: u32 = 0xb8_0000;
+/// `NV_PGSP_FALCON_IRQSCLR` (`0x110004`), `IRQSTAT` (`0x110008`), `INTR_RETRIGGER` (`0x1103e8`).
+/// Verified against `kgspService_TU102` (`0x2152e0`) and `kflcnIntrRetrigger_GA100` (`0x1bace0`).
+const GSP_IRQSCLR: u32 = 0x11_0004;
+const GSP_IRQSTAT: u32 = 0x11_0008;
+const GSP_INTR_RETRIGGER: u32 = 0x11_03e8;
+/// NVDisplay v04_01 low-latency interrupt registers (GA102, verified in 580.178.04 `nv-kernel.o_binary`):
+/// - `0x611800 + 4*head`: `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (W1C clear; `kheadResetPendingLastData_v03_00`,
+///   `kheadResetRgLineIntrMask_v03_00`, `kheadHandleRgSemIntr_v04_01`).
+/// - `0x611858`: `NV_PDISP_FE_EVT_STAT_AWAKEN_WIN` (read + W1C; `kdispReadAwakenChannelNumMask_v03_00`).
+/// - `0x61185c`: `NV_PDISP_FE_EVT_STAT_AWAKEN_OTHER` bit 0 = Core (read + W1C; `_kdispHandleAwakenChnMask`).
+/// - `0x611868`: `NV_PDISP_FE_EVT_STAT_WIN_SEM` (read + W1C; `kdispHandleWinSemEvt_v04_01`).
+/// - `0x611a00`: `NV_PDISP_FE_EVT_EN_OTHER` bit 26 (`0x0400_0000`) enables `WIN_SEM`.
+/// - `0x611c00 + 4*head`: `NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING(head)` (read-only masked status;
+///   bit 1 = `LAST_DATA` VBLANK, bit 2 = `RG_VBLANK`, bits 5..6 = `RG_LINE_A/B`, bits 16..21 = `RG_SEM[0..5]`).
+/// - `0x611c30`: `NV_PDISP_FE_EVT_DISPATCH` (bit 8 = `AWAKEN`, bit 9 = `WIN_SEM`).
+/// - `0x611d80 + 4*head`: `NV_PDISP_FE_EVT_EN_HEAD_TIMING(head)` (`kheadWriteVblankIntrEnable_KERNEL_v04_00`).
+const PDISP_HEAD_TIMING_EVT_STAT_BASE: u32 = 0x61_1800;
+const PDISP_EVT_STAT_AWAKEN_WIN: u32 = 0x61_1858;
+const PDISP_EVT_STAT_AWAKEN_OTHER: u32 = 0x61_185c;
+const PDISP_EVT_STAT_WIN_SEM: u32 = 0x61_1868;
+const PDISP_EVT_EN_OTHER: u32 = 0x61_1a00;
+const PDISP_EVT_EN_OTHER_WIN_SEM_BIT: u32 = 0x0400_0000;
+const PDISP_HEAD_TIMING_STAT_BASE: u32 = 0x61_1c00;
+const PDISP_EVT_DISPATCH: u32 = 0x61_1c30;
+const PDISP_EVT_DISPATCH_AWAKEN_BIT: u32 = 1 << 8;
+const PDISP_EVT_DISPATCH_WIN_SEM_BIT: u32 = 1 << 9;
+const PDISP_HEAD_TIMING_EN_BASE: u32 = 0x61_1d80;
+const PDISP_HEAD_TIMING_VBLANK_BIT: u32 = 0x2;
+const PDISP_HEAD_TIMING_RG_VBLANK_BIT: u32 = 0x4;
+const PDISP_HEAD_TIMING_RG_LINE_MASK: u32 = 0x60;
+const PDISP_HEAD_TIMING_RG_SEM_MASK: u32 = 0x003f_0000;
+const MAX_DISP_HEADS: u32 = 4;
 
 impl Events {
     fn leaf_bits(&self, leaf: u32) -> u32 {
@@ -124,6 +231,21 @@ impl Events {
             }
         }
         en
+    }
+
+    fn mask_slot(&self, slot: usize) {
+        let v = self.vec[slot];
+        if v != u32::MAX {
+            wr(self.pci, INTR + 0x1400 + 4 * (v / 32), 1 << (v % 32));
+        }
+    }
+
+    fn unmask_slot(&self, slot: usize) {
+        let v = self.vec[slot];
+        if v != u32::MAX {
+            wr(self.pci, INTR + 0x1000 + 4 * (v / 32), 1 << (v % 32));
+            wr(self.pci, INTR + 0x1200 + 4 * (v / 32), 1 << (v % 32));
+        }
     }
 
     /// Reads and clears the LEAF bits of our vectors; returns the slots found (hard IRQ).
@@ -148,6 +270,270 @@ impl Events {
         }
         got
     }
+
+    /// Queues display hotplug/unplug masks decoded from GSP `EVENT_POST_EVENT` (`0x1003`)
+    /// so they are dispatched outside `nv_rs_rmapi_lock`.
+    pub(crate) fn queue_hotplug(&self, plug_mask: u32, unplug_mask: u32) {
+        if plug_mask != 0 {
+            self.hotplug_plug_pending
+                .fetch_or(plug_mask, Ordering::AcqRel);
+        }
+        if unplug_mask != 0 {
+            self.hotplug_unplug_pending
+                .fetch_or(unplug_mask, Ordering::AcqRel);
+        }
+    }
+
+    /// Atomically steals pending modeset IRQ state for this GPU.
+    pub(crate) fn take_pending_modeset(&self) -> PendingModeset {
+        PendingModeset {
+            gpu_id: self.gpu.load(Ordering::Relaxed),
+            vblank_heads: self.vblank_pending.swap(0, Ordering::AcqRel),
+            plug_mask: self.hotplug_plug_pending.swap(0, Ordering::AcqRel),
+            unplug_mask: self.hotplug_unplug_pending.swap(0, Ordering::AcqRel),
+        }
+    }
+
+    pub(crate) fn take_awaken_win(&self) -> u32 {
+        self.awaken_win_pending.swap(0, Ordering::AcqRel)
+    }
+
+    pub(crate) fn requeue_awaken_win(&self, bits: u32) {
+        if bits != 0 {
+            self.awaken_win_pending.fetch_or(bits, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn take_awaken_core(&self) -> u32 {
+        self.awaken_core_pending.swap(0, Ordering::AcqRel)
+    }
+
+    pub(crate) fn requeue_awaken_core(&self, bits: u32) {
+        if bits != 0 {
+            self.awaken_core_pending.fetch_or(bits, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn take_win_sem(&self) -> u32 {
+        self.win_sem_pending.swap(0, Ordering::AcqRel)
+    }
+
+    pub(crate) fn requeue_win_sem(&self, bits: u32) {
+        if bits != 0 {
+            self.win_sem_pending.fetch_or(bits, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn take_rg_sem(&self, head: usize) -> u32 {
+        if head < self.rg_sem_pending.len() {
+            self.rg_sem_pending[head].swap(0, Ordering::AcqRel)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn requeue_rg_sem(&self, head: usize, bits: u32) {
+        if head < self.rg_sem_pending.len() && bits != 0 {
+            self.rg_sem_pending[head].fetch_or(bits, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn requeue_pending(&self, mask: u32) {
+        if mask != 0 {
+            self.pending.fetch_or(mask, Ordering::AcqRel);
+        }
+    }
+
+    #[inline(always)]
+    fn lock_kcb(&self) {
+        while self
+            .kcb_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline(always)]
+    fn unlock_kcb(&self) {
+        self.kcb_lock.store(false, Ordering::Release);
+    }
+
+    /// Remaining free slots in the deferred `0x78`/`0x7e` kernel callback ring.
+    pub(crate) fn kcb_free_slots(&self) -> usize {
+        if self.kcb_stopped.load(Ordering::Acquire) {
+            return 0;
+        }
+        let tail = self.kcb_tail.load(Ordering::Acquire);
+        let head = self.kcb_head.load(Ordering::Acquire);
+        let used = tail.wrapping_sub(head) as usize;
+        KERNEL_CB_RING.saturating_sub(used)
+    }
+
+    /// Queues a `0x78`/`0x7e` kernel callback from GSP `EVENT_POST_EVENT` for post-lock delivery.
+    pub(crate) fn queue_kernel_cb(&self, cb: PendingKernelCb) -> bool {
+        self.lock_kcb();
+        if self.kcb_stopped.load(Ordering::Acquire) {
+            self.unlock_kcb();
+            return false;
+        }
+        let tail = self.kcb_tail.load(Ordering::Relaxed);
+        let head = self.kcb_head.load(Ordering::Relaxed);
+        if tail.wrapping_sub(head) >= KERNEL_CB_RING as u32 {
+            self.unlock_kcb();
+            return false;
+        }
+        unsafe {
+            *self.kcb_ring[(tail as usize) % KERNEL_CB_RING].get() = cb;
+        }
+        self.kcb_tail.store(tail.wrapping_add(1), Ordering::Release);
+        self.unlock_kcb();
+        true
+    }
+
+    /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
+    /// `client` when `h_event == 0`) and waits until any currently executing matching callback
+    /// returns so the caller can safely free callback state.
+    #[inline(never)]
+    pub(crate) fn cancel_kernel_cb(&self, client: u32, h_event: u32) {
+        self.lock_kcb();
+        let head = self.kcb_head.load(Ordering::Relaxed);
+        let tail = self.kcb_tail.load(Ordering::Relaxed);
+        let mut idx = head;
+        while idx != tail {
+            let entry = unsafe { &mut *self.kcb_ring[(idx as usize) % KERNEL_CB_RING].get() };
+            if entry.client == client && (h_event == 0 || entry.h_event == h_event) {
+                entry.callback_fn = 0;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        let mut wait = self.kcb_exec_active.load(Ordering::Acquire)
+            && self.kcb_exec_client.load(Ordering::Relaxed) == client
+            && (h_event == 0 || self.kcb_exec_handle.load(Ordering::Relaxed) == h_event);
+        self.unlock_kcb();
+        while wait {
+            core::hint::spin_loop();
+            self.lock_kcb();
+            wait = self.kcb_exec_active.load(Ordering::Acquire)
+                && self.kcb_exec_client.load(Ordering::Relaxed) == client
+                && (h_event == 0 || self.kcb_exec_handle.load(Ordering::Relaxed) == h_event);
+            self.unlock_kcb();
+        }
+    }
+
+    pub(crate) fn has_pending_kcb(&self) -> bool {
+        !self.kcb_stopped.load(Ordering::Acquire)
+            && self.kcb_head.load(Ordering::Acquire) != self.kcb_tail.load(Ordering::Acquire)
+    }
+
+    /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
+    /// Matches `osEventNotificationWithInfo` (`0x10d130`) in 580.178.04 `nv-kernel.o_binary`.
+    #[inline(never)]
+    pub(crate) fn dispatch_kernel_cbs(&self) {
+        loop {
+            if self.kcb_stopped.load(Ordering::Acquire) {
+                return;
+            }
+            if self.kcb_draining.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            loop {
+                self.lock_kcb();
+                if self.kcb_stopped.load(Ordering::Acquire) {
+                    let tail = self.kcb_tail.load(Ordering::Relaxed);
+                    self.kcb_head.store(tail, Ordering::Release);
+                    self.unlock_kcb();
+                    break;
+                }
+                let head = self.kcb_head.load(Ordering::Relaxed);
+                let tail = self.kcb_tail.load(Ordering::Relaxed);
+                if head == tail {
+                    self.unlock_kcb();
+                    break;
+                }
+                let cb = unsafe { *self.kcb_ring[(head as usize) % KERNEL_CB_RING].get() };
+                self.kcb_head.store(head.wrapping_add(1), Ordering::Release);
+                if cb.callback_fn == 0 {
+                    self.unlock_kcb();
+                    continue;
+                }
+                self.kcb_exec_client.store(cb.client, Ordering::Relaxed);
+                self.kcb_exec_handle.store(cb.h_event, Ordering::Relaxed);
+                self.kcb_exec_active.store(true, Ordering::Release);
+                self.unlock_kcb();
+                unsafe {
+                    if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK {
+                        let f: extern "C" fn(*mut c_void) =
+                            core::mem::transmute(cb.callback_fn as usize);
+                        f(cb.callback_arg as usize as *mut c_void);
+                    } else if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX {
+                        let f: extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32) =
+                            core::mem::transmute(cb.callback_fn as usize);
+                        let mut ev_buf = cb.ev_data;
+                        let ev_ptr = if cb.ev_data_words != 0 {
+                            ev_buf.as_mut_ptr().cast::<c_void>()
+                        } else {
+                            core::ptr::null_mut()
+                        };
+                        f(
+                            cb.callback_arg as usize as *mut c_void,
+                            ev_ptr,
+                            cb.h_event,
+                            cb.data,
+                            cb.status,
+                        );
+                    }
+                }
+                self.kcb_exec_active.store(false, Ordering::Release);
+            }
+            self.kcb_draining.store(false, Ordering::Release);
+            // Re-check after releasing `kcb_draining` to eliminate the 2-CPU lost-wakeup race
+            // when a producer queues into `kcb_ring` right before `kcb_draining` clears.
+            if !self.has_pending_kcb() {
+                return;
+            }
+        }
+    }
+
+    /// Dispatches any pending VBLANK, hotplug, and kernel-callback events outside RM locks.
+    ///
+    /// # Safety
+    /// Caller MUST NOT hold `nv_rs_rmapi_lock` or `nv_rs_rm_api_lock` (strict lock order).
+    #[inline(never)]
+    pub(crate) fn dispatch_modeset_pending(&self) {
+        let pm = self.take_pending_modeset();
+        dispatch_one_modeset(pm);
+        self.dispatch_kernel_cbs();
+    }
+}
+
+/// Dispatches one GPU's snapshotted VBLANK and hotplug masks to `modeset_ffi` outside all RM locks,
+/// plus any queued `0x78`/`0x7e` kernel callbacks for that GPU.
+#[inline(never)]
+pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
+    if pm.vblank_heads != 0 {
+        for head in 0..MAX_DISP_HEADS {
+            if pm.vblank_heads & (1 << head) != 0 {
+                unsafe {
+                    crate::modeset_ffi::nv_rs_modeset_dispatch_irq(2, pm.gpu_id, head, 0);
+                }
+            }
+        }
+    }
+    if pm.plug_mask != 0 || pm.unplug_mask != 0 {
+        unsafe {
+            crate::modeset_ffi::nv_rs_modeset_dispatch_irq(
+                1,
+                pm.gpu_id,
+                pm.plug_mask,
+                pm.unplug_mask,
+            );
+        }
+    }
+    if let Some(g) = crate::ga10x::get(pm.gpu_id) {
+        g.ev.dispatch_kernel_cbs();
+    }
 }
 
 unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
@@ -158,11 +544,112 @@ unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
         if got == 0 {
             return NONE;
         }
-        e.pending.fetch_or(got, Ordering::AcqRel);
+        // Acknowledge GSP Falcon SWGEN0/HALT stall interrupt (`kgspService_TU102` + `kflcnIntrRetrigger_GA100`).
+        if got & (1 << SLOT_GSP) != 0 {
+            let stat = rd(e.pci, GSP_IRQSTAT);
+            if stat != u32::MAX {
+                let ack = stat & 0x50; // SWGEN0 (0x40) | HALT (0x10)
+                if ack != 0 {
+                    e.unhandled_gsp.store(0, Ordering::Relaxed);
+                    wr(e.pci, GSP_IRQSCLR, ack);
+                    wr(e.pci, GSP_INTR_RETRIGGER, 1);
+                } else if e.unhandled_gsp.fetch_add(1, Ordering::Relaxed) >= 7 {
+                    e.mask_slot(SLOT_GSP);
+                }
+            }
+        }
+        // Acknowledge NVDisplay low-latency interrupts (`kdispServiceLowLatencyIntrs_KERNEL`):
+        // AWAKEN (flip completion), WIN_SEM, RG_LINE, RG_SEM, and HEAD_TIMING VBLANK.
+        // Note: read masked status from `0x611c00 + 4*head`, W1C clear in `0x611800 + 4*head`.
+        let mut vblank_heads = 0u32;
+        let mut disp_rm_events = false;
+        if got & (1 << SLOT_DISP) != 0 {
+            let mut handled_disp = false;
+            let disp_evt = rd(e.pci, PDISP_EVT_DISPATCH);
+            if disp_evt != u32::MAX {
+                if (disp_evt & PDISP_EVT_DISPATCH_AWAKEN_BIT) != 0 {
+                    let win = rd(e.pci, PDISP_EVT_STAT_AWAKEN_WIN);
+                    if win != 0 && win != u32::MAX {
+                        wr(e.pci, PDISP_EVT_STAT_AWAKEN_WIN, win);
+                        e.awaken_win_pending.fetch_or(win, Ordering::AcqRel);
+                        handled_disp = true;
+                        disp_rm_events = true;
+                    }
+                    let other = rd(e.pci, PDISP_EVT_STAT_AWAKEN_OTHER);
+                    if other != u32::MAX && (other & 1) != 0 {
+                        wr(e.pci, PDISP_EVT_STAT_AWAKEN_OTHER, 1);
+                        e.awaken_core_pending.fetch_or(1, Ordering::AcqRel);
+                        handled_disp = true;
+                        disp_rm_events = true;
+                    }
+                }
+                if (disp_evt & PDISP_EVT_DISPATCH_WIN_SEM_BIT) != 0 {
+                    let en_other = rd(e.pci, PDISP_EVT_EN_OTHER);
+                    if en_other != u32::MAX && (en_other & PDISP_EVT_EN_OTHER_WIN_SEM_BIT) != 0 {
+                        let wsem = rd(e.pci, PDISP_EVT_STAT_WIN_SEM);
+                        if wsem != 0 && wsem != u32::MAX {
+                            wr(e.pci, PDISP_EVT_STAT_WIN_SEM, wsem);
+                            e.win_sem_pending.fetch_or(wsem, Ordering::AcqRel);
+                            handled_disp = true;
+                            disp_rm_events = true;
+                        }
+                    }
+                }
+            }
+            for head in 0..MAX_DISP_HEADS {
+                let s = rd(e.pci, PDISP_HEAD_TIMING_STAT_BASE + 4 * head);
+                if s == 0 || s == u32::MAX {
+                    continue;
+                }
+                let mut clr = 0u32;
+                let vb_last = s & PDISP_HEAD_TIMING_VBLANK_BIT;
+                if vb_last != 0 {
+                    clr |= vb_last;
+                    vblank_heads |= 1 << head;
+                }
+                let vb_rg = s & PDISP_HEAD_TIMING_RG_VBLANK_BIT;
+                if vb_rg != 0 {
+                    clr |= vb_rg;
+                }
+                let rgl = s & PDISP_HEAD_TIMING_RG_LINE_MASK;
+                if rgl != 0 {
+                    clr |= rgl;
+                }
+                let rgs = s & PDISP_HEAD_TIMING_RG_SEM_MASK;
+                if rgs != 0 {
+                    clr |= rgs;
+                    e.rg_sem_pending[head as usize].fetch_or((rgs >> 16) & 0x3f, Ordering::AcqRel);
+                    disp_rm_events = true;
+                }
+                if clr != 0 {
+                    wr(e.pci, PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head, clr);
+                    handled_disp = true;
+                }
+            }
+            if vblank_heads != 0 {
+                e.vblank_pending.fetch_or(vblank_heads, Ordering::AcqRel);
+            }
+            if handled_disp {
+                e.unhandled_disp.store(0, Ordering::Relaxed);
+            } else if e.unhandled_disp.fetch_add(1, Ordering::Relaxed) >= 7 {
+                // Unacknowledged level-triggered display vector: mask its leaf bit so it cannot storm.
+                e.mask_slot(SLOT_DISP);
+            }
+        }
+        // Queue non-DISP slots into `e.pending`, plus `SLOT_DISP` only when AWAKEN/WIN_SEM/RG_SEM
+        // needs RM event lookup (pure VBLANK bypasses `nv_rs_rmapi_lock` via `vblank_pending`).
+        let rm_slots = (got & !(1 << SLOT_DISP)) | if disp_rm_events { 1 << SLOT_DISP } else { 0 };
+        if rm_slots != 0 {
+            e.pending.fetch_or(rm_slots, Ordering::AcqRel);
+        }
         // TOP_EN_CLEAR, then TOP_EN_SET: whatever is still pending sends a new MSI
         wr(e.pci, INTR + 0x1610, e.top);
         wr(e.pci, INTR + 0x1608, e.top);
-        WAKE_THREAD
+        if rm_slots != 0 || vblank_heads != 0 {
+            WAKE_THREAD
+        } else {
+            HANDLED
+        }
     }
 }
 
@@ -177,6 +664,8 @@ unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, _vector: u32) {
                 &e.posts,
                 &e.busy,
             );
+            // `post()` has released `nv_rs_rmapi_lock`; safe to dispatch modeset VBLANK/hotplug callbacks.
+            e.dispatch_modeset_pending();
         }
     }
 }
@@ -220,6 +709,8 @@ static GA10X_OPS: IrqCallbacks = IrqCallbacks {
 pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     let e = &mut g.ev;
     e.pci = g.pci;
+    e.gpu.store(g.gpu_id, Ordering::Relaxed);
+    e.pending.store(0, Ordering::Release);
     for v in e.vec.iter_mut() {
         *v = u32::MAX;
     }
@@ -235,19 +726,85 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     let b = p.get();
     let e = &mut g.ev;
     let n = fw::rd32(b, 0).unwrap_or(0).min(128) as usize;
+    let mut disp_vec = u32::MAX;
+    let mut disp_low_vec = u32::MAX;
     for i in 0..n {
         let r = 4 + 16 * i;
         let idx = fw::rd16(b, r).unwrap_or(0);
+        let stall = fw::rd32(b, r + 8).unwrap_or(u32::MAX);
         let nonstall = fw::rd32(b, r + 12).unwrap_or(u32::MAX);
-        let slot = match idx {
-            84 => 0,
-            15..=24 => 1 + usize::from(idx - 15),
-            _ => continue,
-        };
-        if nonstall != u32::MAX && nonstall < 32 * 64 {
-            e.vec[slot] = nonstall;
+        match idx {
+            // GR0 & CE0..9 use non-stall vectors (+12).
+            84 => {
+                if nonstall != u32::MAX && nonstall < 32 * 64 {
+                    e.vec[0] = nonstall;
+                }
+            }
+            15..=24 => {
+                if nonstall != u32::MAX && nonstall < 32 * 64 {
+                    e.vec[1 + usize::from(idx - 15)] = nonstall;
+                }
+            }
+            // NVDEC0..7 (`MC_ENGINE_IDX_NVDEC0..7` 0x41..=0x48), NVENC0..3 (0x26..=0x29),
+            // NVJPG0 (0x33), OFA0 (0x51), SEC2 (0x2f) use non-stall vectors (+12).
+            0x41..=0x48 => {
+                if nonstall != u32::MAX && nonstall < 32 * 64 {
+                    e.vec[SLOT_NVDEC0 + usize::from(idx - 0x41)] = nonstall;
+                }
+            }
+            0x26..=0x29 => {
+                if nonstall != u32::MAX && nonstall < 32 * 64 {
+                    e.vec[SLOT_NVENC0 + usize::from(idx - 0x26)] = nonstall;
+                }
+            }
+            0x33 => {
+                if nonstall != u32::MAX && nonstall < 32 * 64 {
+                    e.vec[SLOT_NVJPG0] = nonstall;
+                }
+            }
+            0x51 => {
+                if nonstall != u32::MAX && nonstall < 32 * 64 {
+                    e.vec[SLOT_OFA0] = nonstall;
+                }
+            }
+            0x2f => {
+                if nonstall != u32::MAX && nonstall < 32 * 64 {
+                    e.vec[SLOT_SEC2] = nonstall;
+                }
+            }
+            // MC_ENGINE_IDX_FIFO (0x04) non-stall vector (`intrServiceNonStall_TU102` 0x22996c).
+            0x04 => {
+                if nonstall != u32::MAX && nonstall < 32 * 64 {
+                    e.vec[SLOT_FIFO] = nonstall;
+                }
+            }
+            // MC_ENGINE_IDX_GSP (0x32) uses stall vector (+8) for async MSGQ events.
+            0x32 => {
+                if stall != u32::MAX && stall < 32 * 64 {
+                    e.vec[SLOT_GSP] = stall;
+                }
+            }
+            // MC_ENGINE_IDX_DISP (0x02) on Ampere/Turing (v04_01) and MC_ENGINE_IDX_DISP_LOW (0xb1)
+            // on Ada/Hopper+ (`kdispRegisterIntrService_IMPL` `0x1ad840`). Prefer `0xb1` when present,
+            // falling back to `0x02`.
+            0x02 => {
+                if stall != u32::MAX && stall < 32 * 64 {
+                    disp_vec = stall;
+                }
+            }
+            0xb1 => {
+                if stall != u32::MAX && stall < 32 * 64 {
+                    disp_low_vec = stall;
+                }
+            }
+            _ => {}
         }
     }
+    e.vec[SLOT_DISP] = if disp_low_vec != u32::MAX {
+        disp_low_vec
+    } else {
+        disp_vec
+    };
     e.nleaf = 0;
     for slot in 0..SLOTS {
         let v = e.vec[slot];
@@ -271,6 +828,14 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
         u64::from(e.vec[4]),
         e.nleaf as u64,
     );
+    ga10x_gsp::note(
+        g.pci,
+        b"events: GSP, DISP_LOW stall vectors\0",
+        u64::from(e.vec[SLOT_GSP]),
+        u64::from(e.vec[SLOT_DISP]),
+        0,
+        0,
+    );
     if e.nleaf == 0 {
         return Err(ENODEV);
     }
@@ -293,6 +858,7 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
         return;
     }
     e.gpu.store(g.gpu_id, Ordering::Relaxed);
+    e.kcb_stopped.store(false, Ordering::Release);
     e.on.store(true, Ordering::Release);
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc == 0 {
@@ -315,6 +881,8 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 pub(crate) fn stop(g: &mut Ga10xGpu) {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
+    e.kcb_stopped.store(true, Ordering::Release);
+    e.pending.store(0, Ordering::Release);
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
         unsafe { nv_rs_irq_close(irq) };
@@ -326,21 +894,95 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
             e.posts.load(Ordering::Relaxed),
             e.busy.load(Ordering::Relaxed),
         );
+        ga10x_gsp::note(
+            g.pci,
+            b"events: stopped (GSP seen, DISP seen, unhandled GSP, unhandled DISP)\0",
+            e.seen[SLOT_GSP].load(Ordering::Relaxed),
+            e.seen[SLOT_DISP].load(Ordering::Relaxed),
+            u64::from(e.unhandled_gsp.load(Ordering::Relaxed)),
+            u64::from(e.unhandled_disp.load(Ordering::Relaxed)),
+        );
+    }
+    e.lock_kcb();
+    let tail = e.kcb_tail.load(Ordering::Relaxed);
+    e.kcb_head.store(tail, Ordering::Release);
+    e.unlock_kcb();
+    while e.kcb_draining.load(Ordering::Acquire) || e.kcb_exec_active.load(Ordering::Acquire) {
+        core::hint::spin_loop();
     }
     e.armed.store(false, Ordering::Release);
 }
 
+/// Enables or disables hardware head VBLANK timing interrupts (`NV_PDISP_FE_EVT_EN_HEAD_TIMING`,
+/// `kheadWriteVblankIntrEnable_KERNEL_v04_00`) for `head` (0..4) on a GA10x GPU.
+#[inline(never)]
+pub(crate) fn set_vblank_intr(g: &mut Ga10xGpu, head: u32, enable: bool) {
+    if head >= MAX_DISP_HEADS || g.ev.pci.is_null() {
+        return;
+    }
+    let en_reg = PDISP_HEAD_TIMING_EN_BASE + 4 * head;
+    let cur = rd(g.ev.pci, en_reg);
+    if cur == u32::MAX {
+        return;
+    }
+    if enable {
+        // Clear stale VBLANK status in W1C `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (`0x611800 + 4*head`,
+        // matching `kheadWriteVblankIntrEnable_KERNEL_v04_00` -> `kheadResetPendingLastData_v03_00`).
+        wr(
+            g.ev.pci,
+            PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head,
+            PDISP_HEAD_TIMING_VBLANK_BIT,
+        );
+        wr(g.ev.pci, en_reg, cur | PDISP_HEAD_TIMING_VBLANK_BIT);
+        g.ev.unhandled_disp.store(0, Ordering::Relaxed);
+        if g.ev.armed.load(Ordering::Acquire) {
+            g.ev.unmask_slot(SLOT_DISP);
+        }
+    } else {
+        wr(g.ev.pci, en_reg, cur & !PDISP_HEAD_TIMING_VBLANK_BIT);
+    }
+}
+
 /// The deferred retry (rmapi_node.c's work item, under the RM API node's lock): every slot still pending on a GA10x
-/// GPU or a V100 whose events are on is posted through `post_now(gpu, slots)`.
-pub(crate) fn retry(mut post_now: impl FnMut(u32, u32)) {
+/// GPU or a V100 whose events are on is posted through `post_now(gpu, slots)`. Returns the number of GA10x GPUs
+/// with snapshotted modeset IRQ work written into `modeset_out` for dispatch after `nv_rs_rmapi_lock` is released.
+pub(crate) fn retry(
+    mut post_now: impl FnMut(u32, u32),
+    modeset_out: &mut [PendingModeset],
+) -> usize {
+    let mut modeset_n = 0usize;
     crate::ga10x::each_active(|g| {
         let e = &g.ev;
         if e.on.load(Ordering::Acquire) {
-            let p = e.pending.swap(0, Ordering::AcqRel);
+            let mut p = e.pending.swap(0, Ordering::AcqRel);
+            if g.has_posted_events()
+                || g.has_pending_gsp_msgq()
+                || crate::gsp_route::has_deferred_kcbs(g.gpu_id)
+            {
+                p |= 1 << SLOT_GSP;
+            }
             if p != 0 {
                 post_now(e.gpu.load(Ordering::Relaxed), p);
                 e.posts.fetch_add(1, Ordering::Relaxed);
             }
+            let pm = e.take_pending_modeset();
+            if (pm.vblank_heads != 0
+                || pm.plug_mask != 0
+                || pm.unplug_mask != 0
+                || e.has_pending_kcb())
+                && modeset_n < modeset_out.len()
+            {
+                modeset_out[modeset_n] = pm;
+                modeset_n += 1;
+            }
+        } else if e.has_pending_kcb() && modeset_n < modeset_out.len() {
+            modeset_out[modeset_n] = PendingModeset {
+                gpu_id: g.gpu_id,
+                vblank_heads: 0,
+                plug_mask: 0,
+                unplug_mask: 0,
+            };
+            modeset_n += 1;
         }
     });
     for cell in GV100.0.iter() {
@@ -350,17 +992,25 @@ pub(crate) fn retry(mut post_now: impl FnMut(u32, u32)) {
         }
         let p = e.pending.swap(0, Ordering::AcqRel);
         if p != 0 {
-            post_now(e.gpu, p);
+            post_now(e.gpu.load(Ordering::Acquire), p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
     }
+    modeset_n
 }
 
 /// The non-stall notifier index of an event slot's engine (subdevice notifiers), or None.
+/// Matches `eventGetEngineTypeFromSubNotifyIndex` (`0x329820`) in 580.196.07 `nv-kernel.o_binary`.
 pub(crate) fn slot_of_notifier(index: u32) -> Option<u32> {
     match index {
-        12 => Some(0),
-        23..=32 => Some(1 + index - 23),
+        0x0c => Some(0),                                        // GR0
+        0x17..=0x20 => Some(1 + index - 0x17),                  // CE0..9
+        0x0e..=0x15 => Some(SLOT_NVDEC0 as u32 + index - 0x0e), // NVDEC0..7
+        0x26..=0x28 => Some(SLOT_NVENC0 as u32 + index - 0x26), // NVENC0..2
+        0xb7 => Some(SLOT_NVENC0 as u32 + 3),                   // NVENC3
+        0x7e => Some(SLOT_NVJPG0 as u32),                       // NVJPG0
+        0x99 => Some(SLOT_OFA0 as u32),                         // OFA0
+        0x73 => Some(SLOT_SEC2 as u32),                         // SEC2
         _ => None,
     }
 }
@@ -377,7 +1027,7 @@ struct Gv100 {
     inner: Option<IrqCallbacks>,
     inner_ctx: *mut c_void,
     inner_woke: AtomicBool,
-    gpu: u32,
+    gpu: AtomicU32,
     mask: AtomicU32,
     gr_bit: u32,
     ce_bit: [u32; 9],
@@ -399,7 +1049,7 @@ const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(G
     inner: None,
     inner_ctx: core::ptr::null_mut(),
     inner_woke: AtomicBool::new(false),
-    gpu: 0,
+    gpu: AtomicU32::new(0),
     mask: AtomicU32::new(0),
     gr_bit: u32::MAX,
     ce_bit: [u32::MAX; 9],
@@ -532,11 +1182,12 @@ impl Gv100 {
     /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 when the GPU is gone.
     fn stall_left(&self) -> u32 {
         let pci = self.pci.load(Ordering::Relaxed);
-        let left = rd(pci, 0x100) & rd(pci, 0x140);
-        if left == u32::MAX {
+        let raw = rd(pci, 0x100);
+        let en = rd(pci, 0x140);
+        if raw == u32::MAX || en == u32::MAX {
             0
         } else {
-            left
+            raw & en
         }
     }
 }
@@ -560,7 +1211,13 @@ unsafe extern "C" fn gv100_thread(ctx: *mut c_void, _vector: u32) {
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         if e.on.load(Ordering::Acquire) {
-            post(e.gpu, &e.pending, &e.on, &e.posts, &e.busy);
+            post(
+                e.gpu.load(Ordering::Acquire),
+                &e.pending,
+                &e.on,
+                &e.posts,
+                &e.busy,
+            );
         }
     }
 }
@@ -659,7 +1316,13 @@ unsafe extern "C" fn chain_thread(ctx: *mut c_void, vector: u32) {
             wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
         }
         if e.on.load(Ordering::Acquire) {
-            post(e.gpu, &e.pending, &e.on, &e.posts, &e.busy);
+            post(
+                e.gpu.load(Ordering::Acquire),
+                &e.pending,
+                &e.on,
+                &e.posts,
+                &e.busy,
+            );
         }
     }
 }
@@ -677,7 +1340,7 @@ fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
     for cell in GV100.0.iter() {
         let e = unsafe { &mut *cell.get() };
         if e.pci.load(Ordering::Acquire) == pci {
-            e.gpu = gpu;
+            e.gpu.store(gpu, Ordering::Release);
             e.ptop();
             return Some(e);
         }
@@ -693,7 +1356,7 @@ fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
             )
             .is_ok()
         {
-            e.gpu = gpu;
+            e.gpu.store(gpu, Ordering::Release);
             e.ptop();
             return Some(e);
         }
@@ -714,11 +1377,13 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
         if e.owner != owner || pci.is_null() {
             continue;
         }
+        e.on.store(false, Ordering::Release);
+        e.pending.store(0, Ordering::Release);
         // no device name: the PCI token may be gone with the owner's reference
         ga10x_gsp::note(
             core::ptr::null_mut(),
             b"gv100 events: entry freed, its IRQ owner closed (GPU, interrupts, posts, busy retries)\0",
-            u64::from(e.gpu),
+            u64::from(e.gpu.load(Ordering::Relaxed)),
             e.irqs.load(Ordering::Relaxed),
             e.posts.load(Ordering::Relaxed),
             e.busy.load(Ordering::Relaxed),
@@ -727,8 +1392,7 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
         e.inner = None;
         e.inner_ctx = core::ptr::null_mut();
         e.inner_woke.store(false, Ordering::Relaxed);
-        e.on.store(false, Ordering::Relaxed);
-        e.pending.store(0, Ordering::Relaxed);
+        e.gpu.store(0, Ordering::Relaxed);
         e.mask.store(0, Ordering::Relaxed);
         e.stuck.store(0, Ordering::Relaxed);
         e.irqs.store(0, Ordering::Relaxed);

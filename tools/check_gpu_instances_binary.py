@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Execute whole original031359 GPU-instance selection in private Unicorn RAM."""
 import argparse
+from _binary_path import resolve_580_binary
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--check", action="store_true")
 options = parser.parse_args()
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACT = Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary')
+ARTIFACT = resolve_580_binary(verify=True)
 TEXT, BSS, DATA, STACK, STOP = 0x10000000, 0x20000000, 0x30000000, 0x40000000, 0x50000000
 with ARTIFACT.open('rb') as stream:
     elf = ELFFile(stream)

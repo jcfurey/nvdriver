@@ -472,7 +472,8 @@ fn cold_boot(
                 return Err(EIO);
             }
         }
-        g.prepare_frts().inspect_err(failed(
+        g.bus_master = true;
+        g.prepare_frts().and_then(|()| g.hs_patch(3)).inspect_err(failed(
             pci,
             b"615 FWSEC-FRTS preparation failed (errno)\0",
             0,
@@ -544,7 +545,7 @@ fn cold_boot(
     } else if read_register(regs, 0).is_err() {
         (false, Err(EIO))
     } else {
-        let (reset, signed) = g.stop_falcons();
+        let (reset, signed) = g.stop_falcons_615();
         (reset && read_register(regs, 0x1f_a828) == Ok(0), signed)
     };
     g.release_os();

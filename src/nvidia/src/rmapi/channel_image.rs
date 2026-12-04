@@ -216,10 +216,10 @@ pub fn runlist_header(timeout: u8, scale: u8, length: u32, group: u32) -> [u32; 
     ]
 }
 
-/// Channel entry of a runlist (`fifo::single_channel_runlist`, words 4..8). USERD is in
-/// the client's video memory.
-pub fn runlist_entry(
+/// Channel entry of a runlist (`fifo::single_channel_runlist`, words 4..8) with explicit USERD aperture.
+pub fn runlist_entry_with_aperture(
     userd: u64,
+    userd_aperture: Aperture,
     instance: Instance,
     channel: u32,
     runqueue: u8,
@@ -231,12 +231,23 @@ pub fn runlist_entry(
         instance_address: instance.address,
         instance_aperture: instance.aperture,
         userd_address: userd,
-        userd_aperture: Aperture::Video,
+        userd_aperture,
         timeslice_scale: 0,
         timeslice_timeout: 0,
     })
     .ok()?;
     Some([words[4], words[5], words[6], words[7]])
+}
+
+/// Channel entry of a runlist (`fifo::single_channel_runlist`, words 4..8). USERD is in
+/// the client's video memory.
+pub fn runlist_entry(
+    userd: u64,
+    instance: Instance,
+    channel: u32,
+    runqueue: u8,
+) -> Option<[u32; 4]> {
+    runlist_entry_with_aperture(userd, Aperture::Video, instance, channel, runqueue)
 }
 
 /// The stores that fill one `NvNotification` at `base`, in the order

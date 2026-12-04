@@ -834,6 +834,9 @@ impl GrReloadState<'_> {
         let Ok(pmc) = RegisterIo::read32(registers, 0x200) else {
             return false;
         };
+        if pmc == u32::MAX {
+            return false;
+        }
         if RegisterIo::write32(registers, 0x200, pmc & !GR_RESET_MASK).is_err() {
             return false;
         }
@@ -846,7 +849,8 @@ impl GrReloadState<'_> {
         unsafe { nv_rs_os_busy_us(1000) };
         let _ = RegisterIo::write32(registers, 0x7_0000, 1);
         for _ in 0..10_000 {
-            if RegisterIo::read32(registers, 0x7_0000).unwrap_or(0) & 1 == 0 {
+            let v = RegisterIo::read32(registers, 0x7_0000).unwrap_or(u32::MAX);
+            if v == u32::MAX || v & 1 == 0 {
                 break;
             }
         }
@@ -944,6 +948,10 @@ pub(crate) fn run(
     let notes = Notes(guard.pci_token());
     let entry = guard.read(PMC_ENABLE)?;
     notes.note(NOTE_PMC_ENTRY, entry);
+    if entry == u32::MAX {
+        notes.note(NOTE_STAGE, STAGE_GRAPHICS_DISABLED);
+        return Err(-5);
+    }
     if entry & PMC_ENABLE_GRAPHICS == 0 {
         notes.note(NOTE_STAGE, STAGE_GRAPHICS_DISABLED);
         return Err(-95);
@@ -954,7 +962,10 @@ pub(crate) fn run(
     let stale_gr_st = guard.read(0x40_0700).unwrap_or(0);
     let stale_gr_intr = guard.read(0x40_0100).unwrap_or(0);
     let stale_eng = guard.read(0x2640).unwrap_or(0);
-    if stale_gr_st != 0 || stale_gr_intr != 0 || (stale_eng & 0x8000_0000) != 0 {
+    if (stale_gr_st != 0 && stale_gr_st != u32::MAX)
+        || (stale_gr_intr != 0 && stale_gr_intr != u32::MAX)
+        || (stale_eng != u32::MAX && (stale_eng & 0x8000_0000) != 0)
+    {
         let _ = guard.write(PMC_ENABLE, entry & !PMC_ENABLE_GRAPHICS);
         let _ = guard.read(PMC_ENABLE);
         unsafe { nv_rs_os_busy_us(1000) };
@@ -963,12 +974,14 @@ pub(crate) fn run(
         unsafe { nv_rs_os_busy_us(1000) };
         let _ = guard.write(0x7_0000, 1);
         for _ in 0..10_000 {
-            if guard.read(0x7_0000).unwrap_or(0) & 1 == 0 {
+            let v = guard.read(0x7_0000).unwrap_or(u32::MAX);
+            if v == u32::MAX || v & 1 == 0 {
                 break;
             }
         }
     }
-    if guard.read(0x10_0e60).unwrap_or(0) != 0 {
+    let fstat = guard.read(0x10_0e60).unwrap_or(0);
+    if fstat != 0 && fstat != u32::MAX {
         let _ = guard.write(0x10_0e60, 0x8000_0000);
     }
     let software = software(level.lease, guard)?;

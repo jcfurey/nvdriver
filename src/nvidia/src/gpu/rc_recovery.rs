@@ -328,18 +328,12 @@ impl RowRemapperTable {
         timestamp_sec: u32,
     ) -> RowRemapOutcome {
         let cause_u8 = cause as u8;
-        if self.count >= self.max_entries {
-            self.remapping_failure = true;
-            return RowRemapOutcome {
-                status: 0x1a,
-                xid_emitted: Some(xid::ROW_REMAPPER_FAILURE),
-                bank_used_rows: MAX_RESERVED_ROWS_PER_BANK,
-            };
-        }
+        let limit = self.count.min(self.entries.len());
+        let cap = self.max_entries.min(self.entries.len());
 
         let mut bank_used = 0u32;
         let mut i = 0usize;
-        while i < self.count {
+        while i < limit {
             let e = self.entries[i];
             if e.fbpa == fbpa && e.subpartition == subpartition && e.bank == bank {
                 bank_used += 1;
@@ -372,7 +366,7 @@ impl RowRemapperTable {
             i += 1;
         }
 
-        if bank_used >= MAX_RESERVED_ROWS_PER_BANK {
+        if limit >= cap || bank_used >= MAX_RESERVED_ROWS_PER_BANK {
             self.remapping_failure = true;
             return RowRemapOutcome {
                 status: 0x1a,
@@ -381,7 +375,7 @@ impl RowRemapperTable {
             };
         }
 
-        self.entries[self.count] = RowRemapEntry {
+        self.entries[limit] = RowRemapEntry {
             fbpa,
             subpartition,
             bank,
@@ -392,7 +386,7 @@ impl RowRemapperTable {
             is_reserved: false,
             timestamp_sec,
         };
-        self.count += 1;
+        self.count = limit + 1;
         self.remapping_pending = true;
         RowRemapOutcome {
             status: 0,
@@ -542,13 +536,15 @@ impl PcieAerTracker {
                 PcieAerSeverity::UncorrectableNonFatal,
                 PcieAerRecoveryState::NeedReset,
             )
-        } else {
+        } else if corr_status != 0 {
             self.correctable_count = self.correctable_count.saturating_add(1);
             self.recovery_state = 1; // CorrectableCleared
             (
                 PcieAerSeverity::Correctable,
                 PcieAerRecoveryState::CorrectableCleared,
             )
+        } else {
+            (PcieAerSeverity::Correctable, self.state())
         }
     }
 
@@ -723,16 +719,28 @@ impl KernelMigManager {
         if (self.used_mem_slices & slice_mask) != 0 {
             return Err(0x63); // NV_ERR_STATE_IN_USE (overlapping slice)
         }
+        let mut slot_idx = None;
+        let mut i = 0usize;
+        while i < self.instances.len() {
+            if !self.instances[i].valid {
+                slot_idx = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(idx) = slot_idx else {
+            return Err(0x1a);
+        };
         let gi = MigGpuInstance {
             swizzle_id,
-            gi_id: self.instance_count as u32,
+            gi_id: idx as u32,
             profile: profile as u8,
             gpc_mask,
             mem_slice_mask: slice_mask,
             compute_instance_mask: 0,
             valid: true,
         };
-        self.instances[self.instance_count] = gi;
+        self.instances[idx] = gi;
         self.instance_count += 1;
         self.used_mem_slices |= slice_mask;
         self.active_swizzle_mask |= 1u64 << swizzle_id;
@@ -749,7 +757,7 @@ impl KernelMigManager {
             return Err(0x40);
         }
         let mut i = 0usize;
-        while i < self.instance_count {
+        while i < self.instances.len() {
             if self.instances[i].valid && self.instances[i].swizzle_id == swizzle_id {
                 return Ok(self.instances[i]);
             }
@@ -764,24 +772,108 @@ impl KernelMigManager {
         gi_swizzle_id: u32,
         gpc_count: u8,
     ) -> Result<MigComputeInstance, u32> {
-        let gi = self.get_partition_by_swizzle_id(gi_swizzle_id)?;
-        if self.ci_count >= 8 || gpc_count == 0 {
+        if !self.static_info_ready {
+            return Err(0x40);
+        }
+        let mut gi_idx = None;
+        let mut i = 0usize;
+        while i < self.instances.len() {
+            if self.instances[i].valid && self.instances[i].swizzle_id == gi_swizzle_id {
+                gi_idx = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(gi_idx) = gi_idx else {
+            return Err(0x57);
+        };
+        if self.ci_count >= self.compute_instances.len() || gpc_count == 0 {
             return Err(0x1f);
         }
+        let gi = self.instances[gi_idx];
         let available_gpcs = gi.gpc_mask.count_ones() as u8;
-        if gpc_count > available_gpcs {
+        let mut used_gpcs = 0u8;
+        let mut slot_idx = None;
+        let mut j = 0usize;
+        while j < self.compute_instances.len() {
+            let c = self.compute_instances[j];
+            if c.valid && c.gi_swizzle_id == gi_swizzle_id {
+                used_gpcs = used_gpcs.saturating_add(c.gpc_count);
+            } else if !c.valid && slot_idx.is_none() {
+                slot_idx = Some(j);
+            }
+            j += 1;
+        }
+        if used_gpcs.saturating_add(gpc_count) > available_gpcs {
             return Err(0x1a);
         }
+        let Some(ci_slot) = slot_idx else {
+            return Err(0x1a);
+        };
         let ci = MigComputeInstance {
-            ci_id: self.ci_count as u32,
+            ci_id: ci_slot as u32,
             gi_swizzle_id,
             gpc_count,
             gpc_mask: gi.gpc_mask,
             valid: true,
         };
-        self.compute_instances[self.ci_count] = ci;
+        self.compute_instances[ci_slot] = ci;
         self.ci_count += 1;
+        self.instances[gi_idx].compute_instance_mask |= 1u8 << ci_slot;
         Ok(ci)
+    }
+
+    /// Destroys a Compute Instance belonging to `gi_swizzle_id`.
+    pub fn destroy_compute_instance(&mut self, gi_swizzle_id: u32, ci_id: u32) -> Result<(), u32> {
+        let mut found = None;
+        let mut i = 0usize;
+        while i < self.compute_instances.len() {
+            let c = self.compute_instances[i];
+            if c.valid && c.gi_swizzle_id == gi_swizzle_id && c.ci_id == ci_id {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(ci_slot) = found else {
+            return Err(0x57);
+        };
+        self.compute_instances[ci_slot].valid = false;
+        self.ci_count = self.ci_count.saturating_sub(1);
+        let mut g = 0usize;
+        while g < self.instances.len() {
+            if self.instances[g].valid && self.instances[g].swizzle_id == gi_swizzle_id {
+                self.instances[g].compute_instance_mask &= !(1u8 << ci_slot);
+                break;
+            }
+            g += 1;
+        }
+        Ok(())
+    }
+
+    /// Destroys a GPU Instance by `swizzle_id` once all of its Compute Instances are gone.
+    pub fn destroy_gpu_instance(&mut self, swizzle_id: u32) -> Result<(), u32> {
+        let mut gi_idx = None;
+        let mut i = 0usize;
+        while i < self.instances.len() {
+            if self.instances[i].valid && self.instances[i].swizzle_id == swizzle_id {
+                gi_idx = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(idx) = gi_idx else {
+            return Err(0x57);
+        };
+        if self.instances[idx].compute_instance_mask != 0 {
+            return Err(0x63); // NV_ERR_STATE_IN_USE
+        }
+        let slice_mask = self.instances[idx].mem_slice_mask;
+        self.instances[idx].valid = false;
+        self.instance_count = self.instance_count.saturating_sub(1);
+        self.used_mem_slices &= !slice_mask;
+        self.active_swizzle_mask &= !(1u64 << swizzle_id);
+        Ok(())
     }
 }
 
@@ -921,15 +1013,44 @@ impl GpuDirectRdmaRegistry {
             return Err(0x1f);
         }
         let sub_pages = t.page_size / os_page_size;
+        t.dma_mapped = false;
         let mut p = 0usize;
         while p < t.page_count {
             let base_phys = t.phys_pages[p];
-            let first_dma = map_os_page(base_phys)?;
+            let first_dma = match map_os_page(base_phys) {
+                Ok(v) => v,
+                Err(e) => {
+                    for slot in &mut t.dma_addrs[..p] {
+                        *slot = 0;
+                    }
+                    return Err(e);
+                }
+            };
             let mut prev_dma = first_dma;
             let mut s = 1u64;
             while s < sub_pages {
-                let next_dma = map_os_page(base_phys + s * os_page_size)?;
-                if next_dma != prev_dma + os_page_size {
+                let Some(phys) = s
+                    .checked_mul(os_page_size)
+                    .and_then(|off| base_phys.checked_add(off))
+                else {
+                    for slot in &mut t.dma_addrs[..p] {
+                        *slot = 0;
+                    }
+                    return Err(0x1f);
+                };
+                let next_dma = match map_os_page(phys) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        for slot in &mut t.dma_addrs[..p] {
+                            *slot = 0;
+                        }
+                        return Err(e);
+                    }
+                };
+                if prev_dma.checked_add(os_page_size) != Some(next_dma) {
+                    for slot in &mut t.dma_addrs[..p] {
+                        *slot = 0;
+                    }
                     return Err(0x40); // NV_ERR_INVALID_STATE (non-contiguous DMA range)
                 }
                 prev_dma = next_dma;
@@ -1126,5 +1247,46 @@ mod tests {
         assert_eq!(rdma.dma_map_pages(tok, 0x20000, Ok), Err(0x1f));
         assert_eq!(rdma.put_pages(tok), Ok(()));
         assert_eq!(rdma.put_pages(tok), Err(0x57));
+    }
+
+    #[test]
+    fn mig_lifecycle_gpc_budget_aer_noop_and_rdma_rollback_work() {
+        // AER zero/zero must not count as a correctable error or change state.
+        let mut aer = PcieAerTracker::new();
+        assert_eq!(
+            aer.on_error_detected(0, 0),
+            (PcieAerSeverity::Correctable, PcieAerRecoveryState::Normal)
+        );
+        assert_eq!(aer.correctable_count, 0);
+
+        // MIG cumulative GPC budget & GI/CI destruction lifecycle.
+        let mut mig = KernelMigManager::new(true);
+        assert_eq!(mig.set_mig_mode(true), Ok(()));
+        let _gi = mig.create_gpu_instance(3, MigGiProfile::Profile2g).unwrap(); // 2 GPCs
+        let ci0 = mig.create_compute_instance(3, 1).unwrap();
+        let ci1 = mig.create_compute_instance(3, 1).unwrap();
+        // 3rd GPC exceeds GI's 2-GPC budget -> INSUFFICIENT_RESOURCES (0x1a).
+        assert_eq!(mig.create_compute_instance(3, 1), Err(0x1a));
+        // GI cannot be destroyed while CIs exist -> STATE_IN_USE (0x63).
+        assert_eq!(mig.destroy_gpu_instance(3), Err(0x63));
+        assert_eq!(mig.destroy_compute_instance(3, ci0.ci_id), Ok(()));
+        assert_eq!(mig.destroy_compute_instance(3, ci1.ci_id), Ok(()));
+        assert_eq!(mig.destroy_gpu_instance(3), Ok(()));
+        assert_eq!(mig.set_mig_mode(false), Ok(()));
+
+        // RDMA dma_map_pages clears partial state on non-contiguous failure and rejects overflow.
+        let mut rdma = GpuDirectRdmaRegistry::new();
+        let tok = rdma
+            .get_pages(
+                1,
+                0x7f00_0000_0000,
+                0x10000,
+                &[0x1_0000_0000, u64::MAX - 0x1000],
+                false,
+            )
+            .unwrap();
+        assert_eq!(rdma.dma_map_pages(tok, 0x1000, Ok), Err(0x1f));
+        assert!(!rdma.tables[0].dma_mapped);
+        assert_eq!(rdma.tables[0].dma_addrs[0], 0);
     }
 }

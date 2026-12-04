@@ -4,6 +4,7 @@ No driver load, GPU MMIO or substituted timeout execution. Stop immediately at
 original CALL after emulating only its actual argument-setup instructions.
 """
 import argparse
+from _binary_path import resolve_580_binary
 import hashlib
 import json
 import warnings
@@ -17,7 +18,7 @@ from unicorn.x86_const import (
     UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_R9, UC_X86_REG_R10,
 )
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACT = Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary')
+ARTIFACT = resolve_580_binary()
 EXPECTED = '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b'
 parser = argparse.ArgumentParser()
 parser.add_argument('--check', action='store_true')

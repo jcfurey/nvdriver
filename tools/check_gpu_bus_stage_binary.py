@@ -10,6 +10,7 @@ methods, GPU-object slots and diagnostics are fixture-supplied. No hardware
 is involved.
 """
 import bisect
+from _binary_path import resolve_580_binary
 import collections
 import hashlib
 import itertools
@@ -24,7 +25,7 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R11, UC_
                                UC_X86_REG_RIP, UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TEXT, RODATA, DATA, STACK, STOP = 0x10000000, 0x20000000, 0x30000000, 0x40000000, 0x50000000
 GPU, BUS, CHIP, RM = DATA, DATA + 0x10000, DATA + 0x20000, DATA + 0x21000

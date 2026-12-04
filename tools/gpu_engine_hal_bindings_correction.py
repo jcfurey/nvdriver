@@ -7,6 +7,7 @@ index word left 0. reports/gv100-engine-hal-bindings-before-2026-11-19.json is
 that revision's output, kept unchanged. This lists every property and HAL slot
 whose recorded value differs, per class, with the cause.
 """
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ OLD = ROOT / "reports/gv100-engine-hal-bindings-before-2026-11-19.json"
 NEW = ROOT / "reports/gv100-engine-hal-bindings.json"
 # Hand-written: where the repository relied on a value that changed.
 AUDIT = ROOT / "reports/gv100-engine-hal-bindings-correction-audit.json"
-old, new = json.loads(OLD.read_text()), json.loads(NEW.read_text())
+OUT = ROOT / "reports/gv100-engine-hal-bindings-correction.json"
 
 
 def causes(routine, conventions, old_entry):
@@ -96,56 +97,72 @@ def compare(label, before, after):
     return result
 
 
-entries = [compare("OBJGPU", old["gpu_object"], new["gpu_object"])]
-old_other = {entry["class_label"]: entry for entry in old["other_objects"]}
-for entry in new["other_objects"]:
-    entries.append(compare(entry["class_label"], old_other[entry["class_label"]], entry))
-old_classes = {entry["class_vtable_rodata_offset"]: entry for entry in old["classes"]}
-for entry in new["classes"]:
-    label = entry["class_label"] or f"ordinal{entry['engine_ordinals0'][0]}"
-    entries.append(compare(label, old_classes[entry["class_vtable_rodata_offset"]], entry))
-wrappers = {}
-for entry in new["classes"]:
-    before = old_classes[entry["class_vtable_rodata_offset"]].get("stage_bodies_via_hal", {})
-    for stage, body in entry.get("stage_bodies_via_hal", {}).items():
-        if before.get(stage) != body:
-            wrappers.setdefault(entry["class_label"], {})[stage] = {
-                "old": before.get(stage), "new": body}
-totals = {kind: {change: sum(entry["counts"][kind][change] for entry in entries)
-                 for change in ("changed", "added", "removed")}
-          for kind in ("properties", "slots")}
-report = {
-    "date": "2026-11-19",
-    "old_report": {"path": str(OLD.relative_to(ROOT)),
-                   "sha256": hashlib.sha256(OLD.read_bytes()).hexdigest()},
-    "new_report": {"path": str(NEW.relative_to(ROOT)),
-                   "sha256": hashlib.sha256(NEW.read_bytes()).hexdigest()},
-    "defect": "The earlier revision ran every routine as (object, chip owner, RM owner), ran "
-              "binders of a parent class on the object instead of the sub-object their caller "
-              "passes, left the display IP index word 0, and missed routines that call "
-              "sibling binders.",
-    "meaning": {"properties": "compared byte by byte; offsets are single bytes",
-                "changed": "an offset recorded in both revisions with a different value",
-                "added": "an offset only the corrected revision records",
-                "removed": "an offset only the earlier revision recorded; `now` says what the "
-                           "corrected revision has there"},
-    "display_ip_index": "The earlier revision left the display IP index word (RM owner +0x12) 0; "
-                        "it is 20 at object creation. Only _nv005967rm (OBJDPAUX) reads it "
-                        "among the routines of this report, and isolated runs of that routine "
-                        "store the same values for index 0, 8, 9, 10 and 20, so no recorded "
-                        "difference is due to it.",
-    "totals": totals,
-    "classes_with_changed_values": [entry["class_label"] for entry in entries
-                                    if entry["counts"]["properties"]["changed"]
-                                    or entry["counts"]["slots"]["changed"]],
-    "stage_bodies_via_hal_changed": wrappers,
-    "impact_audit": json.loads(AUDIT.read_text()) if AUDIT.exists() else None,
-    "classes": entries,
-}
-(ROOT / "reports/gv100-engine-hal-bindings-correction.json").write_text(
-    json.dumps(report, indent=1) + "\n")
-for entry in entries:
-    counts = entry["counts"]
-    if any(counts[kind][change] for kind in counts for change in counts[kind]):
-        print(f"{entry['class_label']:20} properties {counts['properties']} slots {counts['slots']}")
-print(totals)
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true", help="fail if checked-in report differs")
+    args = parser.parse_args(argv)
+
+    old = json.loads(OLD.read_text(encoding="utf-8"))
+    new = json.loads(NEW.read_text(encoding="utf-8"))
+    entries = [compare("OBJGPU", old["gpu_object"], new["gpu_object"])]
+    old_other = {entry["class_label"]: entry for entry in old["other_objects"]}
+    for entry in new["other_objects"]:
+        entries.append(compare(entry["class_label"], old_other[entry["class_label"]], entry))
+    old_classes = {entry["class_vtable_rodata_offset"]: entry for entry in old["classes"]}
+    for entry in new["classes"]:
+        label = entry["class_label"] or f"ordinal{entry['engine_ordinals0'][0]}"
+        entries.append(compare(label, old_classes[entry["class_vtable_rodata_offset"]], entry))
+    wrappers = {}
+    for entry in new["classes"]:
+        before = old_classes[entry["class_vtable_rodata_offset"]].get("stage_bodies_via_hal", {})
+        for stage, body in entry.get("stage_bodies_via_hal", {}).items():
+            if before.get(stage) != body:
+                wrappers.setdefault(entry["class_label"], {})[stage] = {
+                    "old": before.get(stage), "new": body}
+    totals = {kind: {change: sum(entry["counts"][kind][change] for entry in entries)
+                     for change in ("changed", "added", "removed")}
+              for kind in ("properties", "slots")}
+    report = {
+        "date": "2026-11-19",
+        "old_report": {"path": str(OLD.relative_to(ROOT)),
+                       "sha256": hashlib.sha256(OLD.read_bytes()).hexdigest()},
+        "new_report": {"path": str(NEW.relative_to(ROOT)),
+                       "sha256": hashlib.sha256(NEW.read_bytes()).hexdigest()},
+        "defect": "The earlier revision ran every routine as (object, chip owner, RM owner), ran "
+                  "binders of a parent class on the object instead of the sub-object their caller "
+                  "passes, left the display IP index word 0, and missed routines that call "
+                  "sibling binders.",
+        "meaning": {"properties": "compared byte by byte; offsets are single bytes",
+                    "changed": "an offset recorded in both revisions with a different value",
+                    "added": "an offset only the corrected revision records",
+                    "removed": "an offset only the earlier revision recorded; `now` says what the "
+                               "corrected revision has there"},
+        "display_ip_index": "The earlier revision left the display IP index word (RM owner +0x12) 0; "
+                            "it is 20 at object creation. Only _nv005967rm (OBJDPAUX) reads it "
+                            "among the routines of this report, and isolated runs of that routine "
+                            "store the same values for index 0, 8, 9, 10 and 20, so no recorded "
+                            "difference is due to it.",
+        "totals": totals,
+        "classes_with_changed_values": [entry["class_label"] for entry in entries
+                                        if entry["counts"]["properties"]["changed"]
+                                        or entry["counts"]["slots"]["changed"]],
+        "stage_bodies_via_hal_changed": wrappers,
+        "impact_audit": json.loads(AUDIT.read_text(encoding="utf-8")) if AUDIT.exists() else None,
+        "classes": entries,
+    }
+    payload = json.dumps(report, indent=1) + "\n"
+    if args.check:
+        if not OUT.is_file() or OUT.read_text(encoding="utf-8") != payload:
+            raise SystemExit(f"stale {OUT}")
+    else:
+        OUT.parent.mkdir(parents=True, exist_ok=True)
+        OUT.write_text(payload, encoding="utf-8")
+    for entry in entries:
+        counts = entry["counts"]
+        if any(counts[kind][change] for kind in counts for change in counts[kind]):
+            print(f"{entry['class_label']:20} properties {counts['properties']} slots {counts['slots']}")
+    print(totals)
+
+
+if __name__ == "__main__":
+    main()

@@ -23,8 +23,20 @@
 
 static FILE *out;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t ioctl_once = PTHREAD_ONCE_INIT;
+static pthread_once_t out_once = PTHREAD_ONCE_INIT;
 static unsigned long seq;
 static int (*real_ioctl)(int, unsigned long, ...);
+
+static void resolve_real_ioctl(void) {
+    real_ioctl = dlsym(RTLD_NEXT, "ioctl");
+}
+
+static void open_capture_out(void) {
+    const char *path = getenv("NV_CAPTURE_OUT");
+    out = fopen(path ? path : "/dev/stderr", "a");
+    if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
+}
 
 static size_t safe_read(const void *p, void *dst, size_t n) {
     size_t done = 0;
@@ -43,32 +55,56 @@ static void hex(const unsigned char *b, size_t n) {
     for (size_t i = 0; i < n; i++) fprintf(out, "%02x", b[i]);
 }
 
+static void json_str(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            fputc('\\', out);
+            fputc(*p, out);
+        } else if (*p < 0x20) {
+            fprintf(out, "\\u%04x", *p);
+        } else {
+            fputc(*p, out);
+        }
+    }
+}
+
 int ioctl(int fd, unsigned long req, ...) {
+    int saved_errno = errno;
     va_list ap;
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    if (!real_ioctl) real_ioctl = dlsym(RTLD_NEXT, "ioctl");
+
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    if (!real_ioctl) {
+        errno = ENOSYS;
+        return -1;
+    }
 
     char link[64], dev[128];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    ssize_t dn = readlink(link, dev, sizeof dev - 1);
     int nv = 0;
-    if (dn > 0) {
-        dev[dn] = 0;
-        nv = strncmp(dev, "/dev/nvidia", 11) == 0;
+    if (fd >= 0) {
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        ssize_t dn = readlink(link, dev, sizeof dev - 1);
+        if (dn > 0) {
+            dev[dn] = 0;
+            nv = strncmp(dev, "/dev/nvidia", 11) == 0;
+            if (!nv && getenv("NV_CAPTURE_DRM") && strncmp(dev, "/dev/dri/", 9) == 0)
+                nv = 1;
+        }
     }
-    if (!nv) return real_ioctl(fd, req, arg);
+    if (!nv) {
+        errno = saved_errno;
+        return real_ioctl(fd, req, arg);
+    }
 
-    if (!out) {
-        const char *path = getenv("NV_CAPTURE_OUT");
-        out = fopen(path ? path : "/dev/stderr", "a");
-        if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
-    }
+    pthread_once(&out_once, open_capture_out);
     unsigned type = (req >> 8) & 0xff, nr = req & 0xff;
     size_t size = (req >> 16) & 0x3fff;
     int is_rm = type == 'F';
-    size_t cap = is_rm ? size : 512;
+    int is_drm = type == 'd';
+    int is_nvkms = type == 'm';
+    size_t cap = (is_rm || is_drm || is_nvkms) ? size : 512;
     if (cap > 1024) cap = 1024;
 
     static __thread unsigned char top_in[1024], top_out[1024], pin[1 << 16], pout[1 << 16];
@@ -76,17 +112,38 @@ int ioctl(int fd, unsigned long req, ...) {
     uint64_t pptr = 0;
     if (out) {
         top_in_n = safe_read(arg, top_in, cap);
-        if (is_rm && (nr == 0x2a || nr == 0x2b) && top_in_n >= 28) {
+        if (is_rm && (nr == 0x2a || nr == 0x2b)) {
             uint32_t l = 0;
-            memcpy(&pptr, top_in + 16, 8);
-            if (nr == 0x2a) memcpy(&l, top_in + 24, 4);
-            else if (size >= 48) memcpy(&l, top_in + 32, 4);
-            else memcpy(&l, top_in + 24, 4);
-            plen = l > sizeof pin ? sizeof pin : l;
+            if (nr == 0x2a && top_in_n >= 28) {
+                memcpy(&pptr, top_in + 16, 8);
+                memcpy(&l, top_in + 24, 4);
+            } else if (nr == 0x2b && size >= 48 && top_in_n >= 36) {
+                memcpy(&pptr, top_in + 16, 8);
+                memcpy(&l, top_in + 32, 4);
+            } else if (nr == 0x2b && size < 48 && top_in_n >= 28) {
+                memcpy(&pptr, top_in + 16, 8);
+                memcpy(&l, top_in + 24, 4);
+            }
+            if (pptr != 0) {
+                plen = l > sizeof pin ? sizeof pin : l;
+            }
+        } else if (is_nvkms && nr == 0 && top_in_n >= 16) {
+            uint32_t l = 0;
+            memcpy(&l, top_in + 4, 4);
+            memcpy(&pptr, top_in + 8, 8);
+            if (pptr != 0)
+                plen = l > sizeof pin ? sizeof pin : l;
+        } else if (is_drm && (nr == 0x41 || nr == 0x49 || nr == 0x4d || nr == 0x54) && top_in_n >= 24) {
+            uint64_t l = 0;
+            memcpy(&pptr, top_in + 8, 8);
+            memcpy(&l, top_in + 16, 8);
+            if (pptr != 0)
+                plen = l > sizeof pin ? sizeof pin : (size_t)l;
         }
     }
     size_t pin_n = plen ? safe_read((void *)(uintptr_t)pptr, pin, plen) : 0;
 
+    errno = saved_errno;
     int rc = real_ioctl(fd, req, arg);
     int err = errno;
 
@@ -94,8 +151,11 @@ int ioctl(int fd, unsigned long req, ...) {
         size_t top_out_n = safe_read(arg, top_out, cap);
         size_t pout_n = plen ? safe_read((void *)(uintptr_t)pptr, pout, plen) : 0;
         pthread_mutex_lock(&lock);
-        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"%s\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
-                seq++, (long)syscall(SYS_gettid), dev, req, nr, rc, rc < 0 ? err : 0);
+        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"",
+                seq++, (long)syscall(SYS_gettid));
+        json_str(dev);
+        fprintf(out, "\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
+                req, nr, rc, rc < 0 ? err : 0);
         hex(top_in, top_in_n);
         fprintf(out, "\",\"out\":\"");
         hex(top_out, top_out_n);

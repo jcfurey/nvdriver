@@ -102,9 +102,10 @@ pub fn release_channel(
     if locks.acquire(LockSet::ReadAll, client)? != status::OK {
         return Ok(());
     }
-    api.interface(Interface::GpuLockInternal)?;
     let mut body = || {
-        for descriptor in &channel.resources[..channel.resource_count as usize] {
+        api.interface(Interface::GpuLockInternal)?;
+        let count = (channel.resource_count as usize).min(MAX_RESOURCES);
+        for descriptor in &channel.resources[..count] {
             memory.release_descriptor(*descriptor)?;
         }
         for handle in [
@@ -163,22 +164,25 @@ pub fn bind_channel_resources(
     if result != status::OK {
         return Ok(Err(result));
     }
-    api.interface(Interface::GpuLockInternal)?;
-    let mut params = [0u8; 560];
-    params[0..4].copy_from_slice(&engine_type.to_le_bytes());
-    params[4..8].copy_from_slice(&client.to_le_bytes());
-    params[12..16].copy_from_slice(&client.to_le_bytes());
-    params[16..20].copy_from_slice(&channel_handle.to_le_bytes());
-    params[40..44].copy_from_slice(&(resources.len() as u32).to_le_bytes());
-    for (i, res) in resources.iter().enumerate() {
-        let base = 48 + 32 * i;
-        let desc = channel.resources.get(i).copied().unwrap_or(0);
-        params[base..base + 8].copy_from_slice(&desc.to_le_bytes());
-        params[base + 8..base + 16].copy_from_slice(&res.resource_va.to_le_bytes());
-        params[base + 28..base + 30].copy_from_slice(&(res.resource_id as u16).to_le_bytes());
-        params[base + 30] = u8::from(res.resource_id <= 2);
-    }
-    let ctrl = api.control(client, subdevice, 0x2080_012b, &mut params);
+    let mut body = || {
+        api.interface(Interface::GpuLockInternal)?;
+        let mut params = [0u8; 560];
+        params[0..4].copy_from_slice(&engine_type.to_le_bytes());
+        params[4..8].copy_from_slice(&client.to_le_bytes());
+        params[12..16].copy_from_slice(&client.to_le_bytes());
+        params[16..20].copy_from_slice(&channel_handle.to_le_bytes());
+        params[40..44].copy_from_slice(&(resources.len() as u32).to_le_bytes());
+        for (i, res) in resources.iter().enumerate() {
+            let base = 48 + 32 * i;
+            let desc = channel.resources.get(i).copied().unwrap_or(0);
+            params[base..base + 8].copy_from_slice(&desc.to_le_bytes());
+            params[base + 8..base + 16].copy_from_slice(&res.resource_va.to_le_bytes());
+            params[base + 28..base + 30].copy_from_slice(&(res.resource_id as u16).to_le_bytes());
+            params[base + 30] = u8::from(res.resource_id <= 2);
+        }
+        api.control(client, subdevice, 0x2080_012b, &mut params)
+    };
+    let ctrl = body();
     locks.release()?;
     match ctrl? {
         s if s == status::OK => Ok(Ok(())),
@@ -203,24 +207,239 @@ pub fn stop_channel(
     if result != status::OK {
         return Ok(Err(result));
     }
-    api.interface(Interface::GpuLockInternal)?;
-    let mut stop_params = [0u8; 4];
-    stop_params[0] = u8::from(immediate);
-    let stop_res = api.control(client, channel_handle, 0xa06f_0112, &mut stop_params)?;
-    let final_res = if stop_res == status::OK && engine_type == 1 {
-        let mut evict_params = [0u8; 20];
-        evict_params[0..4].copy_from_slice(&engine_type.to_le_bytes());
-        evict_params[4..8].copy_from_slice(&client.to_le_bytes());
-        evict_params[12..16].copy_from_slice(&client.to_le_bytes());
-        evict_params[16..20].copy_from_slice(&channel_handle.to_le_bytes());
-        api.control(client, subdevice, 0x2080_012c, &mut evict_params)?
-    } else {
-        stop_res
+    let mut body = || {
+        api.interface(Interface::GpuLockInternal)?;
+        let mut stop_params = [0u8; 4];
+        stop_params[0] = u8::from(immediate);
+        let stop_res = api.control(client, channel_handle, 0xa06f_0112, &mut stop_params)?;
+        if stop_res == status::OK && engine_type == 1 {
+            let mut evict_params = [0u8; 20];
+            evict_params[0..4].copy_from_slice(&engine_type.to_le_bytes());
+            evict_params[4..8].copy_from_slice(&client.to_le_bytes());
+            evict_params[12..16].copy_from_slice(&client.to_le_bytes());
+            evict_params[16..20].copy_from_slice(&channel_handle.to_le_bytes());
+            api.control(client, subdevice, 0x2080_012c, &mut evict_params)
+        } else {
+            Ok(stop_res)
+        }
     };
+    let final_res = body();
     locks.release()?;
-    if final_res == status::OK {
-        Ok(Ok(()))
-    } else {
-        Ok(Err(final_res))
+    match final_res? {
+        s if s == status::OK => Ok(Ok(())),
+        err => Ok(Err(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uvm::device::FbInfo;
+    use crate::uvm::external_ptes::MemoryView;
+    use crate::uvm::gpu_ops::{AllocParams, DeviceClasses, GpuInfo, Session};
+
+    struct FailingApi {
+        fail_interface: bool,
+        fail_control_call: u32,
+        controls: u32,
+    }
+    impl RmApi for FailingApi {
+        fn interface(&mut self, _which: Interface) -> Result<(), Unavailable> {
+            if self.fail_interface {
+                Err(Unavailable("interface unavailable"))
+            } else {
+                Ok(())
+            }
+        }
+        fn alloc(
+            &mut self,
+            _client: u32,
+            _parent: u32,
+            _handle: &mut u32,
+            _class: u32,
+            _params: AllocParams<'_>,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn dup_object(
+            &mut self,
+            _client: u32,
+            _parent: u32,
+            _handle: &mut u32,
+            _source_client: u32,
+            _source_handle: u32,
+            _flags: u32,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn control(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _command: u32,
+            _params: &mut [u8],
+        ) -> Result<NvStatus, Unavailable> {
+            self.controls += 1;
+            if self.controls == self.fail_control_call {
+                Err(Unavailable("control unavailable"))
+            } else {
+                Ok(status::OK)
+            }
+        }
+        fn class_list(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _count: &mut u32,
+            _classes: Option<&mut [u32]>,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn free(&mut self, _client: u32, _object: u32) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn share(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _policy: &[u8; 12],
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+    }
+
+    struct TrackLocks {
+        held: i32,
+    }
+    impl Locks for TrackLocks {
+        fn acquire(&mut self, _set: LockSet, _client: u32) -> Result<NvStatus, Unavailable> {
+            self.held += 1;
+            Ok(status::OK)
+        }
+        fn release(&mut self) -> Result<(), Unavailable> {
+            self.held -= 1;
+            Ok(())
+        }
+    }
+
+    struct DummyMem {
+        released: usize,
+    }
+    impl Memory for DummyMem {
+        fn memory(
+            &mut self,
+            _client: u32,
+            _handle: u32,
+        ) -> Result<Result<MemoryView, NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+        fn descriptor(&mut self, _descriptor: u64) -> Result<MemoryView, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+        fn release_descriptor(&mut self, _descriptor: u64) -> Result<(), Unavailable> {
+            self.released += 1;
+            Ok(())
+        }
+        fn page_addresses(
+            &mut self,
+            _descriptor: u64,
+            _offset: u64,
+            _page_size: u64,
+            _out: &mut [u64],
+        ) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn map_iommu(&mut self, _descriptor: u64) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn unmap_iommu(&mut self, _descriptor: u64) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn gpu_uuid(
+            &mut self,
+            _descriptor: u64,
+        ) -> Result<Result<[u8; 16], NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+        fn evict_l2_system_memory(&mut self) -> Result<(), Unavailable> {
+            Ok(())
+        }
+    }
+
+    fn test_device() -> Device {
+        Device {
+            at: (0, 0),
+            session: Session {
+                handle: 0xc1d0_0001,
+            },
+            handle: 0x1001,
+            subhandle: 0x2001,
+            device_instance: 0,
+            subdevice_instance: 0,
+            gpu_id: 0xb300,
+            classes: DeviceClasses::default(),
+            is_tcc_mode: false,
+            is_wddm_mode: false,
+            is_mig_device: false,
+            fb: FbInfo::default(),
+            info: GpuInfo([0; crate::uvm::gpu_ops::GPU_INFO_SIZE]),
+            paging_channel_mutex: false,
+        }
+    }
+
+    #[test]
+    fn stop_bind_and_release_never_leak_locks_or_panic_on_oob_resource_count() {
+        let dev = test_device();
+        let mut locks = TrackLocks { held: 0 };
+
+        // stop_channel releases locks even when EVICT_CTX control fails with Unavailable.
+        let mut api = FailingApi {
+            fail_interface: false,
+            fail_control_call: 2,
+            controls: 0,
+        };
+        assert!(stop_channel(&mut api, &mut locks, &dev, 0x2001, 0x3001, 1, false).is_err());
+        assert_eq!(locks.held, 0);
+
+        // bind_channel_resources releases locks even when api.interface fails.
+        let mut api_iface = FailingApi {
+            fail_interface: true,
+            fail_control_call: 0,
+            controls: 0,
+        };
+        let ch = RetainedChannel {
+            tsg_duplicate: 0,
+            context_share_duplicate: 0,
+            retainer: 0,
+            resources: [0; MAX_RESOURCES],
+            resource_count: 99, // intentionally > MAX_RESOURCES
+        };
+        let binds = [ChannelResourceBind {
+            resource_id: 0,
+            resource_va: 0x1000,
+        }];
+        assert!(bind_channel_resources(
+            &mut api_iface,
+            &mut locks,
+            &dev,
+            0x2001,
+            &ch,
+            0x3001,
+            1,
+            &binds
+        )
+        .is_err());
+        assert_eq!(locks.held, 0);
+
+        // release_channel clamps resource_count > MAX_RESOURCES without panicking.
+        let mut ok_api = FailingApi {
+            fail_interface: false,
+            fail_control_call: 0,
+            controls: 0,
+        };
+        let mut mem = DummyMem { released: 0 };
+        release_channel(&mut ok_api, &mut mem, &mut locks, &dev, ch).unwrap();
+        assert_eq!(mem.released, MAX_RESOURCES);
+        assert_eq!(locks.held, 0);
     }
 }

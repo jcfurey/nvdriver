@@ -4,8 +4,10 @@
 //!
 //! Layout and top-down WPR2 address math are verified directly against
 //! `nv-kernel.o_binary` (580.178.04):
-//! - `_nv041392rm` (`kgspInitWprMeta_TU102`: Turing / Ampere / Ada)
-//! - `_nv041391rm` (`kgspInitWprMeta_GH100`: Hopper / Blackwell)
+//! - `_nv041392rm` = `kgspPopulateWprMeta_TU102` (`arch/turing/kernel_gsp_tu102.c`),
+//!   Turing / Ampere / Ada
+//! - `_nv041391rm` = `kgspPopulateWprMeta_GH100` (`arch/hopper/kernel_gsp_gh100.c`),
+//!   Hopper / Blackwell
 
 use nv_rs_abi::NvStatus;
 
@@ -63,7 +65,7 @@ pub struct GspFwWprMeta {
     pub ls_ucode_version: u32,              // +0xec
     pub gsp_fw_heap_vf_partition_count: u8, // +0xf0
     pub flags: u8,                          // +0xf1
-    pub padding: [u8; 2],                   // +0xf2
+    pub paging_config: u16,                 // +0xf2 pagingConfig
     pub pmu_reserved_size: u32,             // +0xf4
     pub verified: u64,                      // +0xf8
 }
@@ -105,7 +107,7 @@ impl GspFwWprMeta {
             ls_ucode_version: 0,
             gsp_fw_heap_vf_partition_count: 0,
             flags: 0,
-            padding: [0; 2],
+            paging_config: 0,
             pmu_reserved_size: 0,
             verified: 0,
         }
@@ -115,16 +117,6 @@ impl GspFwWprMeta {
         self.magic == GSP_FW_WPR_META_MAGIC
             && self.revision == GSP_FW_WPR_META_REVISION
             && self.verified == GSP_FW_WPR_META_VERIFIED
-    }
-
-    /// Reads 620.70.06 `pagingConfig` (`+0xf2..+0xf4`, `NV_REG_STR_RM_GSP_PAGING_CONFIG`).
-    pub const fn paging_config(&self) -> u16 {
-        u16::from_le_bytes(self.padding)
-    }
-
-    /// Sets 620.70.06 `pagingConfig` (`+0xf2..+0xf4`, `NV_REG_STR_RM_GSP_PAGING_CONFIG`).
-    pub fn set_paging_config(&mut self, cfg: u16) {
-        self.padding = cfg.to_le_bytes();
     }
 
     /// Serializes this 256-byte `GspFwWprMeta` in little-endian wire layout into `out`.
@@ -173,8 +165,7 @@ impl GspFwWprMeta {
         put32(out, 0xec, self.ls_ucode_version);
         out[0xf0] = self.gsp_fw_heap_vf_partition_count;
         out[0xf1] = self.flags;
-        out[0xf2] = self.padding[0];
-        out[0xf3] = self.padding[1];
+        out[0xf2..0xf4].copy_from_slice(&self.paging_config.to_le_bytes());
         put32(out, 0xf4, self.pmu_reserved_size);
         put64(out, 0xf8, self.verified);
         Some(256)
@@ -224,8 +215,9 @@ pub(crate) fn init_wpr_meta_tu102_with_limit(
     m.fb_size = inp.fb_size;
 
     let (vga_off, vga_sz) = match inp.vga_workspace_offset {
+        Some(off) if off > inp.fb_size => return None,
         Some(off) if off >= inp.fb_size.saturating_sub(DEFAULT_VGA_WORKSPACE_SIZE) => {
-            (off, inp.fb_size.saturating_sub(off))
+            (off, inp.fb_size.checked_sub(off)?)
         }
         Some(_) => (
             inp.fb_size.checked_sub(GH100_VGA_WORKSPACE_SIZE)?,
@@ -436,6 +428,9 @@ pub struct GspFamilyWprParams {
     pub has_tu102_debug_fuse: bool,
 }
 
+/// `kpmuReservedMemorySizeGet` on GB202..GB207 (`PDB_PROP_KPMU_SELF_INIT`): 9 MiB + 16 MiB + 4 KiB, 128 KiB-aligned.
+pub const GB20X_PMU_RESERVED: u64 = 0x192_0000;
+
 /// Returns the exact stock 580.178.04 `_nv005920rm` WPR2 & boot parameters for `profile`.
 pub const fn wpr_params_for_profile(
     profile: &super::chip_arch::ChipProfile,
@@ -507,6 +502,21 @@ pub const fn wpr_params_for_profile(
             frts_size: 0,
             non_wpr_heap_size: if is_gb_tegra { 0 } else { 0x20_0000 },
             pmu_reserved_size: if is_gb_tegra { 0 } else { 0x40_0000 },
+            wpr2_size_cap: None,
+            needs_ad102_scrubber: false,
+            uses_legacy_hs_falcon: false,
+            has_tu102_debug_fuse: false,
+        },
+        // GB202..GB207 (open-gpu-kernel-modules 580.178.04): the bare-metal heap is the 22 MiB LibOS3 carveout plus
+        // the 14 MiB Hopper+ base (`fwHeapParamBaseSize`), `kgspGetFrtsSize_TU102` gives 1 MiB, and
+        // `kpmuReservedMemorySizeGet` reserves the self-init PMU's FRTS-side buffers.
+        ArchFamily::Blackwell2 if !is_gb_tegra => GspFamilyWprParams {
+            heap_min_mb: if vgpu_host { 581 } else { 88 },
+            heap_max_mb: if vgpu_host { 1093 } else { 280 },
+            heap_extra_bytes: 0x240_0000,
+            frts_size: 0x10_0000,
+            non_wpr_heap_size: 0x23_0000,
+            pmu_reserved_size: GB20X_PMU_RESERVED,
             wpr2_size_cap: None,
             needs_ad102_scrubber: false,
             uses_legacy_hs_falcon: false,
@@ -863,6 +873,9 @@ pub fn page_run_address(runs: &[PageRun], page: u64) -> Option<u64> {
     let byte = page.checked_mul(0x1000)?;
     let mut base = 0u64;
     for run in runs {
+        if (run.dma & 0xfff) != 0 || (run.bytes & 0xfff) != 0 {
+            return None;
+        }
         let end = base.checked_add(run.bytes)?;
         if byte < end {
             return run.dma.checked_add(byte - base);
@@ -1142,6 +1155,18 @@ mod tests {
         assert_eq!(m.gsp_fw_wpr_end, fb - 140 * mib);
         assert_eq!(m.gsp_fw_heap_size, 73 * mib);
         assert!(init_wpr_meta_tu102_with_limit(&capped, Some(180 * mib)).is_none());
+        // VGA workspace offset past fb_size must be rejected instead of placing WPR2 outside VRAM.
+        let mut oob = inp;
+        oob.vga_workspace_offset = Some(fb + 0x1000);
+        assert!(init_wpr_meta_tu102(&oob).is_none());
+
+        // Unaligned PageRun dma or bytes must be rejected by page_run_address.
+        assert_eq!(page_run_address(&[PageRun::new(0x1004, 0x1000)], 0), None);
+        assert_eq!(page_run_address(&[PageRun::new(0x1000, 0x1004)], 0), None);
+        assert_eq!(
+            page_run_address(&[PageRun::new(0x1000, 0x2000)], 1),
+            Some(0x2000)
+        );
     }
 
     #[test]
@@ -1562,6 +1587,22 @@ mod tests {
             wpr_params_for_profile(&gb202, false).non_wpr_heap_size,
             0x23_0000
         );
+        let p_gb202 = wpr_params_for_profile(&gb202, false);
+        assert_eq!(p_gb202.frts_size, 0x10_0000);
+        assert_eq!(p_gb202.pmu_reserved_size, 0x192_0000);
+        // RTX 5070 (12 GiB): 22 + 14 + align(12 * 96 KiB, 1 MiB) + 96 MiB
+        assert_eq!(
+            calculate_wpr_heap_size(
+                12 << 30,
+                0,
+                p_gb202.heap_min_mb,
+                p_gb202.heap_max_mb,
+                p_gb202.heap_max_mb,
+                p_gb202.heap_extra_bytes,
+                0
+            ),
+            134 << 20
+        );
 
         assert_eq!(gsp_classes_for_profile(&tu102).unwrap().compute, 0xc5c0);
         assert_eq!(gsp_classes_for_profile(&ga100).unwrap().compute, 0xc6c0);
@@ -1772,10 +1813,11 @@ impl GspFirmwareChipFamily {
     }
 }
 
-/// BAR0 registers used by `kgspBootstrapRiscvOSEarly` / `kgspBootstrap` across
-/// Turing (`TU10x`), Ampere (`GA100`/`GA10x`), Ada (`AD10x`), Hopper (`GH100`),
-/// and Blackwell (`GB10x`/`GB20x`), verified in `_nv041407rm`, `_nv041420rm`,
-/// `_nv041253rm`, `_nv041223rm`, `_nv041222rm`, and `_nv013979rm` `[A]`.
+/// BAR0 registers used by the GSP-RM bootstrap (`kgspBootstrap_HAL`, dispatching to
+/// `kgspBootstrap_TU102` / `kgspBootstrap_GH100`) across Turing (`TU10x`), Ampere
+/// (`GA100`/`GA10x`), Ada (`AD10x`), Hopper (`GH100`), and Blackwell (`GB10x`/`GB20x`),
+/// verified in `_nv041407rm`, `_nv041420rm`, `_nv041253rm`, `_nv041223rm`, `_nv041222rm`,
+/// and `_nv013979rm` `[A]`.
 pub mod riscv_reg {
     pub const NV_PGSP_FALCON_MAILBOX0: u32 = 0x0011_0040;
     pub const NV_PGSP_FALCON_MAILBOX1: u32 = 0x0011_0044;

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Original PCI-ROM getter/comparison and formatted reader in isolated RAM."""
 from pathlib import Path
+from _binary_path import resolve_580_binary
 import hashlib,itertools,json,struct,warnings
 warnings.filterwarnings('ignore',category=UserWarning,module='unicorn')
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE
 from unicorn.x86_const import *
 R=Path(__file__).resolve().parents[1]
-P=Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary')
+P=resolve_580_binary()
 SHA='5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b';assert hashlib.sha256(P.read_bytes()).hexdigest()==SHA
 TEXT=0x10000000;DATA=0x30000000;STACK=0x40000000;RODATA=0x50000000;STOP=0x60000000
 names=['_nv006252rm','_nv006631rm','_nv005718rm','_nv005958rm','_nv005815rm']

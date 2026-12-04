@@ -1,0 +1,68 @@
+diff --git a/src/nvidia/kernel/gp107_gr.rs b/src/nvidia/kernel/gp107_gr.rs
+index c1c95eb4..f50789fc 100644
+--- a/src/nvidia/kernel/gp107_gr.rs
++++ b/src/nvidia/kernel/gp107_gr.rs
+@@ -14,6 +14,8 @@ const FIFO_ENGINE_STATUS: u32 = nv_rs_core::fifo::load::ENGINE_STATUS;
+ const NOTE_GO_IDLE_INDEX: u32 = 0x4c47_0250;
+ const NOTE_GO_IDLE_BEFORE: u32 = 0x4c47_0251;
+ const NOTE_GO_IDLE_TIMEOUT: u32 = 0x4c47_0254;
++const NOTE_P104_BEFORE_GO_IDLE: u32 = 0x4c47_02e0;
++const NOTE_P104_AFTER_FIRST_BUNDLE: u32 = 0x4c47_02f0;
+ const HUB_MMU_CONTROL: u32 = 0x100c80;
+ const GPC_MMU_CONTROL: u32 = 0x418880;
+
+@@ -567,7 +569,7 @@ impl GoldenInit {
+                 let address = word(&record[..4]);
+                 let data = word(&record[4..]);
+                 if p104 && (index, address, data) == (0x11, 0x1e100, 1) {
+-                    wait_p104_before_go_idle(guard)?;
++                    wait_p104_bundle_drain(guard, NOTE_P104_BEFORE_GO_IDLE)?;
+                 }
+                 if previous != Some(data) {
+                     guard.write(0x400204, data)?;
+@@ -610,6 +612,11 @@ impl GoldenInit {
+                         trace.after_record(guard, index, address, data);
+                     }
+                 }
++                if p104 && (index, address, data) == (0, 0x1000, 2) {
++                    // The bundle port is ready. Test quiescence with only
++                    // this record submitted, before staging the next one.
++                    wait_p104_bundle_drain(guard, NOTE_P104_AFTER_FIRST_BUNDLE)?;
++                }
+             }
+             Ok(())
+         })();
+@@ -617,11 +624,11 @@ impl GoldenInit {
+     }
+ }
+
+-/// Diagnostic idle check before submitting the first GP104 GO_IDLE bundle.
++/// Diagnostic idle check at a P104 bundle boundary.
+ /// Refresh FIFO engine status through GR_ACTIVITY, as Nouveau v6.8 does
+ /// in gf100_gr_wait_idle, and use gk104_engn_chsw's BUSY && CHSW predicate.
+ #[inline(never)]
+-fn wait_p104_before_go_idle(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
++fn wait_p104_bundle_drain(guard: &mut LockedGpuRegisters, note: u32) -> Result<(), i32> {
+     let mut clock = LinuxClock;
+     let start = clock.monotonic_ns();
+     let mut seen = 0;
+@@ -658,14 +665,14 @@ fn wait_p104_before_go_idle(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+         for (index, value) in words.into_iter().enumerate() {
+             if let Some(value) = value {
+                 valid |= 1 << index;
+-                unsafe { nv_rs_bringup_note(pci, 0x4c47_02e3 + index as u32, value) };
++                unsafe { nv_rs_bringup_note(pci, note + 3 + index as u32, value) };
+             }
+         }
+         unsafe {
+-            nv_rs_bringup_note(pci, 0x4c47_02e0, disposition);
+-            nv_rs_bringup_note(pci, 0x4c47_02e1, (elapsed_ns / 1_000_000) as u32);
+-            nv_rs_bringup_note(pci, 0x4c47_02e2, valid);
+-            nv_rs_bringup_note(pci, 0x4c47_02e7, seen);
++            nv_rs_bringup_note(pci, note, disposition);
++            nv_rs_bringup_note(pci, note + 1, (elapsed_ns / 1_000_000) as u32);
++            nv_rs_bringup_note(pci, note + 2, valid);
++            nv_rs_bringup_note(pci, note + 7, seen);
+         }
+         return result;
+     }

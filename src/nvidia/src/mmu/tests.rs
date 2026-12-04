@@ -222,3 +222,100 @@ fn inherited_encoders() {
         .page_sizes
         .contains(&G256));
 }
+
+#[test]
+fn volta_integrated_sysmem_coherent_and_non_coherent_ptes() {
+    let cap = Architecture::VoltaIntegrated.capability();
+    assert_eq!(cap.va_bits, 49);
+    assert_eq!(cap.page_sizes, &[K4, K64, M2]);
+    assert_eq!(cap.format, 2);
+
+    // Both SystemCoherent (ap=2) and SystemNonCoherent (ap=3) must encode/decode
+    // cleanly up to the 40-bit SMMU/PA ceiling across 4K, 64K, and 2M pages.
+    for page in [K4, K64, M2] {
+        let addr = ((1u64 << 40) - page) & !(page - 1);
+        for aperture in [Aperture::SystemCoherent, Aperture::SystemNonCoherent] {
+            for (protection, cached) in [
+                (Protection::ReadOnly, false),
+                (Protection::ReadWrite, true),
+                (Protection::ReadWriteAtomic, true),
+            ] {
+                let pte = Pte {
+                    address: addr,
+                    aperture,
+                    protection,
+                    cached,
+                    access_counters_disabled: false,
+                };
+                let raw = encode_pte(Architecture::VoltaIntegrated, pte, page).unwrap();
+                let expected_ap = match aperture {
+                    Aperture::SystemCoherent => 2,
+                    Aperture::SystemNonCoherent => 3,
+                    _ => unreachable!(),
+                };
+                assert_eq!((raw >> 1) & 3, expected_ap);
+                assert_eq!(raw & 1, 1);
+                assert_eq!(
+                    decode_pte(Architecture::VoltaIntegrated, raw, page).unwrap(),
+                    pte
+                );
+            }
+        }
+        // Above 40-bit SMMU/physical width must fail AddressWidth.
+        assert_eq!(
+            encode_pte(
+                Architecture::VoltaIntegrated,
+                Pte {
+                    address: 1u64 << 40,
+                    aperture: Aperture::SystemNonCoherent,
+                    protection: Protection::ReadWrite,
+                    cached: false,
+                    access_counters_disabled: false,
+                },
+                page,
+            ),
+            Err(Error::AddressWidth)
+        );
+    }
+
+    // Discrete Volta must continue rejecting SystemNonCoherent and >47b Video.
+    let sys_ncoh = Pte {
+        address: 0x80_0000_0000,
+        aperture: Aperture::SystemNonCoherent,
+        protection: Protection::ReadWrite,
+        cached: false,
+        access_counters_disabled: false,
+    };
+    assert_eq!(
+        encode_pte(Architecture::Volta, sys_ncoh, K4),
+        Err(Error::UnsupportedFlags)
+    );
+    assert_eq!(
+        encode_pte(
+            Architecture::VoltaIntegrated,
+            Pte {
+                access_counters_disabled: true,
+                ..sys_ncoh
+            },
+            K4,
+        ),
+        Err(Error::UnsupportedFlags)
+    );
+    assert_eq!(
+        encode_pte(Architecture::VoltaIntegrated, sys_ncoh, M512),
+        Err(Error::UnsupportedPage)
+    );
+    for bad_ap in [Aperture::Video, Aperture::Peer(0)] {
+        assert_eq!(
+            encode_pte(
+                Architecture::VoltaIntegrated,
+                Pte {
+                    aperture: bad_ap,
+                    ..sys_ncoh
+                },
+                K4,
+            ),
+            Err(Error::InvalidAperture)
+        );
+    }
+}

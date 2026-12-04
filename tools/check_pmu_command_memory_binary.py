@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate a transcript from the original legacy PMU allocator instructions."""
 import hashlib
+from _binary_path import resolve_580_binary
 from pathlib import Path
 import random
 import struct
@@ -14,7 +15,7 @@ from unicorn.x86_const import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TEXT, DATA, STACK, STOP = 0x10000000, 0x30000000, 0x40000000, 0x50000000
 INDIRECT = STOP + 0x100

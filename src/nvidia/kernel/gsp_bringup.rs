@@ -9,7 +9,7 @@
 //! REA symbols wired from `nv-kernel.o_binary` (580.178.04):
 //! - `_nv054965rm` / `_nv054967rm`: `rpc_message_header_v` init
 //! - `_nv000343rm` / `_nv000342rm`: `GspMsgQueueSendCommand` / `ReceiveStatusMessage`
-//! - `_nv013893rm`: `CONTINUATION_RECORD` (`0x47`) fragmentation & reassembly
+//! - `_nv013893rm`: `CONTINUATION_RECORD` (`0x47`) fragmentation (send side only, #60)
 //! - `_nv041450rm`: `kgspWaitForRmInitDone` (`GSP_INIT_DONE` `0x1001`, `GSP_RUN_CPU_SEQUENCER` `0x1002`, `GSP_POST_NOCAT_RECORD` `0x1020`)
 //! - `_nv054434rm`: `ALLOC_ROOT` (`0x02`)
 //! - `_nv054866rm`: `rpcRmApiAlloc` (`GSP_RM_ALLOC` `0x67`)
@@ -29,8 +29,8 @@ use nv_rs_core::{
     gpu::{
         chip_arch::{ArchFamily, BootId},
         gsp_boot::{
-            reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta,
-            GspRadix3Layout, PageRun,
+            reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
+            PageRun,
         },
         gsp_image,
         gsp_rpc::{
@@ -74,6 +74,7 @@ const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
 const NOTE_GSP_FW_STATUS: u32 = 0x4753_0003;
 const NOTE_GSP_SEQ_CMDS: u32 = 0x4753_0004;
 const NOTE_GSP_UNLOAD: u32 = 0x4753_0005;
+const NOTE_GSP_GPU_NICE_ERR: u32 = 0x4753_0006;
 
 static mut GSP_ABI: GspAbiVersion = DEFAULT_GSP_ABI;
 
@@ -107,9 +108,14 @@ unsafe extern "C" {
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
+    fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8);
     fn nv_rs_dyn_bar1_p2p() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_capable_admin() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_capable_nice() -> bool;
 }
 
 #[inline]
@@ -250,6 +256,228 @@ impl Drop for LoadedGspFirmware {
     }
 }
 
+#[cfg(any(not(nv_rs_edu_guest), test))]
+const LEGACY_OBJECT_EMPTY: u8 = 0;
+#[cfg(any(not(nv_rs_edu_guest), test))]
+const LEGACY_OBJECT_LIVE: u8 = 1;
+#[cfg(any(not(nv_rs_edu_guest), test))]
+const LEGACY_OBJECT_REMOVING: u8 = 2;
+#[cfg(any(not(nv_rs_edu_guest), test))]
+const MAX_LEGACY_OBJECTS: usize = 2048;
+
+#[cfg(any(not(nv_rs_edu_guest), test))]
+#[derive(Clone, Copy)]
+struct LegacyObjectEntry {
+    state: u8,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+}
+
+#[cfg(any(not(nv_rs_edu_guest), test))]
+impl LegacyObjectEntry {
+    #[cfg(test)]
+    const fn empty() -> Self {
+        Self {
+            state: LEGACY_OBJECT_EMPTY,
+            client: 0,
+            parent: 0,
+            object: 0,
+            class: 0,
+        }
+    }
+}
+
+#[cfg(any(not(nv_rs_edu_guest), test))]
+struct LegacyObjectTable<const N: usize> {
+    entries: [LegacyObjectEntry; N],
+    remove_queue: [u32; N],
+}
+
+#[cfg(any(not(nv_rs_edu_guest), test))]
+impl<const N: usize> LegacyObjectTable<N> {
+    #[cfg(test)]
+    const fn new() -> Self {
+        Self {
+            entries: [const { LegacyObjectEntry::empty() }; N],
+            remove_queue: [0u32; N],
+        }
+    }
+
+    fn clear(&mut self) {
+        for e in self.entries.iter_mut() {
+            e.state = core::hint::black_box(LEGACY_OBJECT_EMPTY);
+            e.client = 0;
+            e.parent = 0;
+            e.object = 0;
+            e.class = 0;
+        }
+        for q in self.remove_queue.iter_mut() {
+            *q = core::hint::black_box(0);
+        }
+    }
+
+    fn has_slot_for(&self, client: u32, object: u32) -> bool {
+        if client == 0 || object == 0 || object == client {
+            return true;
+        }
+        for e in self.entries.iter() {
+            if (e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object)
+                || e.state == LEGACY_OBJECT_EMPTY
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record(&mut self, client: u32, parent: u32, object: u32, class: u32) -> bool {
+        if client == 0 || object == 0 || object == client {
+            return true;
+        }
+        let mut free_slot = None;
+        for (idx, e) in self.entries.iter_mut().enumerate() {
+            if e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object {
+                e.parent = parent;
+                e.class = class;
+                return true;
+            }
+            if e.state == LEGACY_OBJECT_EMPTY && free_slot.is_none() {
+                free_slot = Some(idx);
+            }
+        }
+        if let Some(slot) = free_slot {
+            self.entries[slot] = LegacyObjectEntry {
+                state: LEGACY_OBJECT_LIVE,
+                client,
+                parent,
+                object,
+                class,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_client(&mut self, client: u32) {
+        if client == 0 {
+            return;
+        }
+        for e in self.entries.iter_mut() {
+            if e.state != LEGACY_OBJECT_EMPTY && e.client == client {
+                e.state = core::hint::black_box(LEGACY_OBJECT_EMPTY);
+                e.client = 0;
+                e.parent = 0;
+                e.object = 0;
+                e.class = 0;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn mark_subtree_bfs(&mut self, client: u32, root_obj: u32) -> (bool, Option<usize>, usize) {
+        let mut root_found = false;
+        let mut root_slot = None;
+        let mut q_head = 0usize;
+        let mut q_tail = 0usize;
+        for (idx, e) in self.entries.iter_mut().enumerate() {
+            if e.state == LEGACY_OBJECT_LIVE && e.client == client {
+                if e.object == root_obj {
+                    e.state = LEGACY_OBJECT_REMOVING;
+                    root_found = true;
+                    root_slot = Some(idx);
+                } else if e.parent == root_obj {
+                    e.state = LEGACY_OBJECT_REMOVING;
+                    if q_tail < N {
+                        self.remove_queue[q_tail] = e.object;
+                        q_tail += 1;
+                    }
+                }
+            }
+        }
+        while q_head < q_tail {
+            let parent = self.remove_queue[q_head];
+            q_head += 1;
+            for e in self.entries.iter_mut() {
+                if e.state == LEGACY_OBJECT_LIVE && e.client == client && e.parent == parent {
+                    e.state = LEGACY_OBJECT_REMOVING;
+                    if q_tail < N {
+                        self.remove_queue[q_tail] = e.object;
+                        q_tail += 1;
+                    }
+                }
+            }
+        }
+        (root_found, root_slot, q_tail)
+    }
+
+    #[inline(never)]
+    fn remove_subtree(&mut self, client: u32, root_obj: u32, mut on_remove: impl FnMut(u32, u32)) {
+        if client == 0 || root_obj == 0 {
+            return;
+        }
+        let (root_found, root_slot, child_count) = self.mark_subtree_bfs(client, root_obj);
+        if child_count == 0 {
+            if let Some(idx) = root_slot {
+                let obj = self.entries[idx].object;
+                let cls = self.entries[idx].class;
+                self.entries[idx].state = core::hint::black_box(LEGACY_OBJECT_EMPTY);
+                self.entries[idx].client = 0;
+                self.entries[idx].parent = 0;
+                self.entries[idx].object = 0;
+                self.entries[idx].class = 0;
+                on_remove(obj, cls);
+            } else {
+                on_remove(root_obj, 0);
+            }
+            return;
+        }
+        for e in self.entries.iter_mut() {
+            if e.state == LEGACY_OBJECT_REMOVING && e.client == client {
+                let obj = e.object;
+                let cls = e.class;
+                e.state = core::hint::black_box(LEGACY_OBJECT_EMPTY);
+                e.client = 0;
+                e.parent = 0;
+                e.object = 0;
+                e.class = 0;
+                on_remove(obj, cls);
+            }
+        }
+        if !root_found {
+            on_remove(root_obj, 0);
+        }
+    }
+
+    #[inline(never)]
+    fn for_each_subtree(&mut self, client: u32, root_obj: u32, mut on_visit: impl FnMut(u32, u32)) {
+        if client == 0 || root_obj == 0 {
+            return;
+        }
+        let (root_found, root_slot, child_count) = self.mark_subtree_bfs(client, root_obj);
+        if child_count == 0 {
+            if let Some(idx) = root_slot {
+                self.entries[idx].state = LEGACY_OBJECT_LIVE;
+                on_visit(self.entries[idx].object, self.entries[idx].class);
+            } else {
+                on_visit(root_obj, 0);
+            }
+            return;
+        }
+        for e in self.entries.iter_mut() {
+            if e.state == LEGACY_OBJECT_REMOVING && e.client == client {
+                e.state = LEGACY_OBJECT_LIVE;
+                on_visit(e.object, e.class);
+            }
+        }
+        if !root_found {
+            on_visit(root_obj, 0);
+        }
+    }
+}
+
 /// Heap-allocated workspace keeping kernel stack frames well below 1,024 bytes.
 pub(crate) struct GspWorkspace {
     wpr_meta: GspFwWprMeta,
@@ -272,6 +500,10 @@ pub(crate) struct GspWorkspace {
     bootloader_bytes: u64,
     tx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
     rx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
+    /// Parent-child object tracking for legacy `forward_escape` allocations so freeing a
+    /// parent removes descendant TSG and subdevice tracking entries.
+    #[cfg(not(nv_rs_edu_guest))]
+    legacy_objects: LegacyObjectTable<MAX_LEGACY_OBJECTS>,
 }
 
 struct HeapWorkspace(NonNull<GspWorkspace>);
@@ -790,11 +1022,34 @@ impl SequencerHost for GspPciHost<'_> {
     }
 }
 
+const MAX_STALE_REQUESTS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct StaleRequest {
+    active: bool,
+    function: u32,
+    start_seq: u32,
+    next_cont_seq: u32,
+    awaiting_cont: bool,
+}
+
+impl StaleRequest {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            function: 0,
+            start_seq: 0,
+            next_cont_seq: 0,
+            awaiting_cont: false,
+        }
+    }
+}
+
 /// Pure, transport-agnostic GSP-RM RPC client engine operating on any `SequencerHost`
 /// (`GspPciHost` in live kernel mode, or a synthetic GSP-RM responder in unit tests).
 ///
 /// Mirrors the exact 580.178.04 RPC dispatch sequence (`_nv013008rm` / `_nv013890rm` /
-/// `_nv013893rm` `CONTINUATION_RECORD` fragmentation & reassembly) and handles async
+/// `_nv013893rm` `CONTINUATION_RECORD` fragmentation, send side only) and handles async
 /// `GSP_RUN_CPU_SEQUENCER` (`0x1002`) and `GSP_POST_NOCAT_RECORD` (`0x1020`) events
 /// arriving on the status queue while waiting for a synchronous RPC reply.
 pub struct GspRpcEngine {
@@ -803,6 +1058,9 @@ pub struct GspRpcEngine {
     pub sequencer_cmds_executed: u32,
     pub nocat_records_seen: u32,
     pub last_nocat: Option<GspPostNocatRecord>,
+    stale_requests: [StaleRequest; MAX_STALE_REQUESTS],
+    stale_next: usize,
+    evicted_cont_seq: Option<u32>,
 }
 
 impl GspRpcEngine {
@@ -813,7 +1071,77 @@ impl GspRpcEngine {
             sequencer_cmds_executed: 0,
             nocat_records_seen: 0,
             last_nocat: None,
+            stale_requests: [const { StaleRequest::empty() }; MAX_STALE_REQUESTS],
+            stale_next: 0,
+            evicted_cont_seq: None,
         }
+    }
+
+    fn reset(&mut self, indices: RingIndices, max_poll_iters: u32) {
+        self.indices = indices;
+        self.max_poll_iters = max_poll_iters;
+        self.sequencer_cmds_executed = 0;
+        self.nocat_records_seen = 0;
+        self.last_nocat = None;
+        self.stale_next = 0;
+        self.evicted_cont_seq = None;
+        let mut i = 0usize;
+        while i < MAX_STALE_REQUESTS {
+            self.stale_requests[i].active = core::hint::black_box(false);
+            self.stale_requests[i].function = 0;
+            self.stale_requests[i].start_seq = 0;
+            self.stale_requests[i].next_cont_seq = 0;
+            self.stale_requests[i].awaiting_cont = false;
+            i += 1;
+        }
+    }
+
+    fn record_stale_request(
+        &mut self,
+        function: u32,
+        start_seq: u32,
+        next_cont_seq: u32,
+        awaiting_cont: bool,
+    ) {
+        let idx = self.stale_next % MAX_STALE_REQUESTS;
+        self.stale_requests[idx] = StaleRequest {
+            active: true,
+            function,
+            start_seq,
+            next_cont_seq,
+            awaiting_cont,
+        };
+        self.stale_next = self.stale_next.wrapping_add(1);
+    }
+
+    fn consume_stale_reply(&mut self, rpc: &nv_rs_core::gpu::gsp_rpc::RpcHeader) -> bool {
+        if rpc.function == func::CONTINUATION_RECORD {
+            for s in self.stale_requests.iter_mut() {
+                if s.active && s.awaiting_cont && rpc.sequence == s.next_cont_seq {
+                    s.next_cont_seq = s.next_cont_seq.wrapping_add(1);
+                    return true;
+                }
+            }
+            return false;
+        }
+        for s in self.stale_requests.iter_mut() {
+            if s.active && s.awaiting_cont {
+                s.active = false;
+            }
+        }
+        for s in self.stale_requests.iter_mut() {
+            if s.active
+                && !s.awaiting_cont
+                && s.function == rpc.function
+                && s.start_seq == rpc.sequence
+            {
+                s.awaiting_cont = true;
+                s.next_cont_seq = s.start_seq.wrapping_add(1);
+                self.evicted_cont_seq = None;
+                return true;
+            }
+        }
+        false
     }
 
     /// Sends `(function, tx_payload)` with automatic `CONTINUATION_RECORD` (`0x47`)
@@ -859,7 +1187,35 @@ impl GspRpcEngine {
         expected_rx_len: usize,
         abi: GspAbiVersion,
     ) -> Result<(NvStatus, usize), NvStatus> {
-        let (start_seq, _packets) = match abi {
+        self.rpc_call_with_abi_staged(
+            host,
+            cmdq,
+            msgq,
+            scratch,
+            function,
+            tx_payload,
+            rx_out,
+            expected_rx_len,
+            abi,
+        )
+        .map_err(|(st, _)| st)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rpc_call_with_abi_staged<H: SequencerHost>(
+        &mut self,
+        host: &mut H,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        function: u32,
+        tx_payload: &[u8],
+        rx_out: &mut [u8],
+        expected_rx_len: usize,
+        abi: GspAbiVersion,
+    ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
+        let initial_seq = self.indices.next_seq;
+        let send_res = match abi {
             GspAbiVersion::R620 => gsp_transport::send_rpc_fragmented_620(
                 host,
                 &mut self.indices,
@@ -870,7 +1226,7 @@ impl GspRpcEngine {
                 tx_payload,
                 0,
                 MSG_PAGE_BYTES - MSG_ELEM_HDR_620_NO_ENC,
-            )?,
+            ),
             GspAbiVersion::R580 => gsp_transport::send_rpc_fragmented(
                 host,
                 &mut self.indices,
@@ -881,7 +1237,11 @@ impl GspRpcEngine {
                 tx_payload,
                 0,
                 GSP_PACKET_MAX_RPC_BYTES,
-            )?,
+            ),
+        };
+        let (start_seq, _packets) = match send_res {
+            Ok(v) => v,
+            Err(st) => return Err((st, self.indices.next_seq != initial_seq)),
         };
         let cap = expected_rx_len.min(rx_out.len());
         let mut asm = ContinuationAssembler::new(function, start_seq, cap);
@@ -890,7 +1250,10 @@ impl GspRpcEngine {
             GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES,
             GspAbiVersion::R580 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
         };
-        for _ in 0..polls {
+        let mut empty_polls = 0u32;
+        let mut msg_reads = 0u32;
+        let max_msgs = polls.saturating_add(64);
+        while empty_polls < polls && msg_reads < max_msgs {
             let received = match abi {
                 GspAbiVersion::R620 => gsp_transport::recv_rpc_620(
                     host,
@@ -898,7 +1261,8 @@ impl GspRpcEngine {
                     PRIMARY_QUEUE_ID,
                     msgq,
                     scratch,
-                )?
+                )
+                .map_err(|st| (st, true))?
                 .map(|(_, rpc, plen)| (rpc, plen)),
                 GspAbiVersion::R580 => gsp_transport::recv_rpc(
                     host,
@@ -906,17 +1270,20 @@ impl GspRpcEngine {
                     PRIMARY_QUEUE_ID,
                     msgq,
                     scratch,
-                )?
+                )
+                .map_err(|st| (st, true))?
                 .map(|(_, rpc, plen)| (rpc, plen)),
             };
             match received {
                 Some((rpc, plen)) => {
+                    msg_reads += 1;
                     if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
                         let ran = gsp_transport::dispatch_sequencer_event(
                             host,
                             &rpc,
                             &scratch[pstart..pstart + plen],
-                        )?;
+                        )
+                        .map_err(|st| (st, true))?;
                         self.sequencer_cmds_executed =
                             self.sequencer_cmds_executed.saturating_add(ran);
                         continue;
@@ -933,17 +1300,46 @@ impl GspRpcEngine {
                         // Other async GSP notification events (e.g. POST_EVENT, UCODE_LIBOS_PRINT)
                         continue;
                     }
+                    if !asm.received_primary() && self.consume_stale_reply(&rpc) {
+                        continue;
+                    }
+                    if !asm.received_primary() {
+                        if rpc.function == func::CONTINUATION_RECORD
+                            && self.evicted_cont_seq == Some(rpc.sequence)
+                        {
+                            self.evicted_cont_seq = Some(rpc.sequence.wrapping_add(1));
+                            continue;
+                        }
+                        if rpc.function != func::CONTINUATION_RECORD
+                            && (start_seq.wrapping_sub(rpc.sequence) as i32) > 0
+                        {
+                            self.evicted_cont_seq = Some(rpc.sequence.wrapping_add(1));
+                            continue;
+                        }
+                        if rpc.function != func::CONTINUATION_RECORD {
+                            self.evicted_cont_seq = None;
+                        }
+                    }
                     let done = asm
                         .push(&rpc, &scratch[pstart..pstart + plen], &mut rx_out[..cap])
-                        .map_err(|_| NvStatus(0x25))?;
+                        .map_err(|_| (NvStatus(0x25), true))?;
                     if done {
                         return Ok((asm.primary_status(), asm.received_bytes()));
                     }
                 }
-                None => host.delay_us(10),
+                None => {
+                    empty_polls += 1;
+                    host.delay_us(10);
+                }
             }
         }
-        Err(NvStatus(0x65)) // NV_ERR_TIMEOUT
+        self.record_stale_request(
+            function,
+            start_seq,
+            asm.expected_seq(),
+            asm.received_primary(),
+        );
+        Err((NvStatus(0x65), true)) // NV_ERR_TIMEOUT after publish
     }
 
     /// `_nv054434rm`: `ALLOC_ROOT` (`0x02`, 108-byte payload).
@@ -982,6 +1378,56 @@ impl GspRpcEngine {
         Ok(st)
     }
 
+    /// `_nv054869rm`: `rpcRmApiControl` (`GSP_RM_CONTROL` `0x4c`), returning `Err((status, published))`
+    /// so callers can distinguish pre-publication validation/ring-full errors from post-publication
+    /// receive/reply failures.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rm_control_staged<H: SequencerHost>(
+        &mut self,
+        host: &mut H,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, (NvStatus, bool)> {
+        let total = RM_CONTROL_HEADER_BYTES
+            .checked_add(params.len())
+            .ok_or((NvStatus::INVALID_ARGUMENT, false))?;
+        if total > tx_buf.len() || total > rx_buf.len() {
+            return Err((NvStatus::INVALID_ARGUMENT, false));
+        }
+        zero_bytes_novec(&mut tx_buf[..RM_CONTROL_HEADER_BYTES]);
+        wr_u32_le(tx_buf, 0x00, client);
+        wr_u32_le(tx_buf, 0x04, object);
+        wr_u32_le(tx_buf, 0x08, cmd);
+        wr_u32_le(tx_buf, 0x0c, 0);
+        wr_u32_le(tx_buf, 0x10, params.len() as u32);
+        copy_bytes_novec(&mut tx_buf[RM_CONTROL_HEADER_BYTES..total], params);
+        let (st, rx_len) = self.rpc_call_with_abi_staged(
+            host,
+            cmdq,
+            msgq,
+            scratch,
+            func::GSP_RM_CONTROL,
+            &tx_buf[..total],
+            rx_buf,
+            total,
+            gsp_abi(),
+        )?;
+        if rx_len >= RM_CONTROL_HEADER_BYTES {
+            if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&rx_buf[..rx_len]) {
+                copy_bytes_novec(params, out_params);
+            }
+        }
+        Ok(st)
+    }
+
     /// `_nv054869rm`: `rpcRmApiControl` (`GSP_RM_CONTROL` `0x4c`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -998,35 +1444,10 @@ impl GspRpcEngine {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if total > tx_buf.len() || total > rx_buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        zero_bytes_novec(&mut tx_buf[..RM_CONTROL_HEADER_BYTES]);
-        wr_u32_le(tx_buf, 0x00, client);
-        wr_u32_le(tx_buf, 0x04, object);
-        wr_u32_le(tx_buf, 0x08, cmd);
-        wr_u32_le(tx_buf, 0x0c, 0);
-        wr_u32_le(tx_buf, 0x10, params.len() as u32);
-        copy_bytes_novec(&mut tx_buf[RM_CONTROL_HEADER_BYTES..total], params);
-        let (st, rx_len) = self.rpc_call(
-            host,
-            cmdq,
-            msgq,
-            scratch,
-            func::GSP_RM_CONTROL,
-            &tx_buf[..total],
-            rx_buf,
-            total,
-        )?;
-        if rx_len >= RM_CONTROL_HEADER_BYTES {
-            if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&rx_buf[..rx_len]) {
-                copy_bytes_novec(params, out_params);
-            }
-        }
-        Ok(st)
+        self.rm_control_staged(
+            host, cmdq, msgq, scratch, tx_buf, rx_buf, client, object, cmd, params,
+        )
+        .map_err(|(st, _)| st)
     }
 
     /// `_nv054866rm`: `rpcRmApiAlloc` (`GSP_RM_ALLOC` `0x67`).
@@ -1078,9 +1499,48 @@ impl GspRpcEngine {
         Ok(st)
     }
 
-    /// `_nv054889rm`: `rpcRmApiFree` (`FREE` `0x0a`).
+    /// `_nv054889rm`: `rpcRmApiFree` (`FREE` `0x0a`), returning `Err((status, published))`
+    /// so callers can distinguish pre-publication errors from unknown post-publication timeouts.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    pub fn rm_free_staged<H: SequencerHost>(
+        &mut self,
+        host: &mut H,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        object: u32,
+    ) -> Result<NvStatus, (NvStatus, bool)> {
+        let payload = FreePayload {
+            client,
+            parent: 0,
+            object,
+            status: 0,
+        };
+        let n = payload
+            .encode(tx_buf)
+            .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
+        let (st, _) = self.rpc_call_with_abi_staged(
+            host,
+            cmdq,
+            msgq,
+            scratch,
+            func::FREE,
+            &tx_buf[..n],
+            rx_buf,
+            FREE_PAYLOAD_BYTES,
+            gsp_abi(),
+        )?;
+        Ok(st)
+    }
+
+    /// `_nv054889rm`: `rpcRmApiFree` (`FREE` `0x0a`).
+    #[cfg(test)]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn rm_free<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1092,26 +1552,8 @@ impl GspRpcEngine {
         client: u32,
         object: u32,
     ) -> Result<NvStatus, NvStatus> {
-        let payload = FreePayload {
-            client,
-            parent: 0,
-            object,
-            status: 0,
-        };
-        let n = payload
-            .encode(tx_buf)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let (st, _) = self.rpc_call(
-            host,
-            cmdq,
-            msgq,
-            scratch,
-            func::FREE,
-            &tx_buf[..n],
-            rx_buf,
-            FREE_PAYLOAD_BYTES,
-        )?;
-        Ok(st)
+        self.rm_free_staged(host, cmdq, msgq, scratch, tx_buf, rx_buf, client, object)
+            .map_err(|(st, _)| st)
     }
 
     /// `_nv054887rm`: `rpcRmApiDupObject` (`DUP_OBJECT` `0x15`).
@@ -1235,6 +1677,9 @@ struct LiveGspSession {
     /// CrashCat sysmem queue handed to GSP-RM as `sysmemAddrOfCrashReportQueue`.
     crash_report_dma: Option<DmaBuffer>,
     bootloader_dma: Option<DmaBuffer>,
+    /// Tracked `(client, 0x2080 subdevice)` allocations forwarded through `forward_escape`.
+    #[cfg(not(nv_rs_edu_guest))]
+    subdevices: [(u32, u32); 32],
 }
 
 impl LiveGspSession {
@@ -1255,7 +1700,81 @@ impl LiveGspSession {
             signature_dma: None,
             crash_report_dma: None,
             bootloader_dma: None,
+            #[cfg(not(nv_rs_edu_guest))]
+            subdevices: [(0, 0); 32],
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn clear_subdevices(&mut self) {
+        for slot in self.subdevices.iter_mut() {
+            slot.0 = core::hint::black_box(0);
+            slot.1 = core::hint::black_box(0);
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn record_subdevice(&mut self, client: u32, handle: u32) {
+        if client == 0 || handle == 0 {
+            return;
+        }
+        let mut free_slot = None;
+        for (i, &(c, h)) in self.subdevices.iter().enumerate() {
+            if c == client && h == handle {
+                return;
+            }
+            if c == 0 && free_slot.is_none() {
+                free_slot = Some(i);
+            }
+        }
+        if let Some(i) = free_slot {
+            self.subdevices[i] = (client, handle);
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn remove_subdevice(&mut self, client: u32, handle: u32) {
+        if client == 0 || handle == 0 {
+            return;
+        }
+        for slot in self.subdevices.iter_mut() {
+            if *slot == (client, handle) {
+                *slot = (0, 0);
+            }
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn remove_client_subdevices(&mut self, client: u32) {
+        if client == 0 {
+            return;
+        }
+        for slot in self.subdevices.iter_mut() {
+            if slot.0 == client {
+                *slot = (0, 0);
+            }
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn subdevice_of(&self, client: u32) -> Option<u32> {
+        if client == 0 {
+            return None;
+        }
+        self.subdevices
+            .iter()
+            .find(|&&(c, h)| c == client && h != 0)
+            .map(|&(_, h)| h)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn has_subdevice(&self, client: u32, handle: u32) -> bool {
+        client != 0
+            && handle != 0
+            && self
+                .subdevices
+                .iter()
+                .any(|&(c, h)| c == client && h == handle)
     }
 
     #[inline(never)]
@@ -1340,6 +1859,13 @@ impl LiveGspSession {
             self.workspace = ptr::null_mut();
             let _ = unsafe { nv_rs_clock_store_free(raw.cast()) };
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if self.active {
+                unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id) };
+            }
+            self.clear_subdevices();
+        }
         self.active = false;
         self.gpu_id = 0;
         self.pci = ptr::null_mut();
@@ -1358,13 +1884,9 @@ impl GspSessionPool {
     }
 
     fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveGspSession> {
-        if gpu_id == 0 {
-            self.sessions.iter_mut().find(|s| s.active)
-        } else {
-            self.sessions
-                .iter_mut()
-                .find(|s| s.active && s.gpu_id == gpu_id)
-        }
+        self.sessions
+            .iter_mut()
+            .find(|s| s.active && s.gpu_id == gpu_id)
     }
 
     fn any_active(&self) -> bool {
@@ -1382,6 +1904,7 @@ impl GspSessionPool {
         self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
     }
 
+    /// Caller must hold `nv_rs_rmapi_node_lock`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn install(
@@ -1440,13 +1963,16 @@ impl GspSessionPool {
             }
             return Err(-12);
         };
-        slot.active = true;
         slot.gpu_id = gpu_id;
         slot.pci = pci;
         slot.family = family;
-        slot.engine = GspRpcEngine::new(indices, GSP_RPC_POLL_ITERS);
+        slot.engine.reset(indices, GSP_RPC_POLL_ITERS);
+        #[cfg(not(nv_rs_edu_guest))]
+        slot.clear_subdevices();
         {
             let state = workspace.as_mut();
+            #[cfg(not(nv_rs_edu_guest))]
+            state.legacy_objects.clear();
             slot.radix3_dma = state.radix3_dma.take();
             for (dst, src) in slot
                 .radix3_data
@@ -1464,7 +1990,34 @@ impl GspSessionPool {
         slot.wpr_dma = Some(wpr_dma);
         slot.cmdq_dma = Some(cmdq_dma);
         slot.msgq_dma = Some(msgq_dma);
+        slot.active = true;
         Ok(())
+    }
+}
+
+#[cfg(not(test))]
+struct NodeLockGuard;
+
+#[cfg(not(test))]
+impl NodeLockGuard {
+    #[inline]
+    fn acquire() -> Self {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+        }
+        unsafe { nv_rs_rmapi_node_lock() };
+        Self
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for NodeLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_unlock();
+        }
+        unsafe { nv_rs_rmapi_node_unlock() };
     }
 }
 
@@ -1480,6 +2033,94 @@ pub fn has_active_session(gpu_id: u32) -> bool {
 /// second time for a GPU that already owns one.
 pub fn has_session_for(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_session(gpu_id) }
+}
+
+/// Returns the first `0x2080` subdevice handle tracked on an active legacy GSP session for
+/// `(client, gpu_id)`, if any.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn subdevice_of_for_gpu(client: u32, gpu_id: u32) -> Option<u32> {
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    pool.sessions
+        .iter()
+        .find(|s| s.active && s.gpu_id == gpu_id)
+        .and_then(|s| s.subdevice_of(client))
+}
+
+/// Returns `true` when `handle` is still a live `0x2080` subdevice tracked on an active legacy
+/// GSP session for `(client, gpu_id)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn is_live_subdevice(client: u32, gpu_id: u32, handle: u32) -> bool {
+    let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+    pool.sessions
+        .iter()
+        .any(|s| s.active && s.gpu_id == gpu_id && s.has_subdevice(client, handle))
+}
+
+/// Removes all legacy subdevice and object tracking entries owned by `client` across active
+/// GSP sessions when the owning RMAPI file closes.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn remove_client_tracking(client: u32) {
+    if client == 0 {
+        return;
+    }
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    for session in pool.sessions.iter_mut() {
+        if !session.active {
+            continue;
+        }
+        session.remove_client_subdevices(client);
+        if !session.workspace.is_null() {
+            let ws = unsafe { &mut *session.workspace };
+            ws.legacy_objects.remove_client(client);
+        }
+    }
+}
+
+/// Legacy GSP-RM channel (GPFIFO) class check for `forward_escape`.
+///
+/// Intentional superset of `gsp_route::is_gsp_channel_class`: includes Turing–Blackwell
+/// (`0xc46f..=0xcb6f`) as well as Volta/pre-Turing GPFIFO classes (`0xb06f..=0xc36f`) so any
+/// legacy escape-forwarded channel is registered with `gpu_nice`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn is_legacy_gsp_channel_class(class: u32) -> bool {
+    matches!(
+        class,
+        0xb06f | 0xc06f | 0xc36f | 0xc46f | 0xc56f | 0xc76f | 0xc86f | 0xc96f | 0xca6f | 0xcb6f
+    )
+}
+
+/// Legacy GSP-RM GR compute / 3D / 2D / I2M class check for `forward_escape`.
+///
+/// Covers all classes in `gsp_route::is_gsp_gr_class` plus Volta/Turing `0xc3c0`, `0xc4c0`,
+/// `0xc397`, `0xc497` so both graphics and compute channels receive `0x2080_1210` preemption
+/// policy updates on the legacy `forward_escape` path.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn is_legacy_gsp_gr_class(class: u32) -> bool {
+    matches!(
+        class,
+        0x902d
+            | 0xa140
+            | 0xc3c0
+            | 0xc4c0
+            | 0xc5c0
+            | 0xc6c0
+            | 0xc7c0
+            | 0xc9c0
+            | 0xcbc0
+            | 0xcdc0
+            | 0xcec0
+            | 0xc397
+            | 0xc497
+            | 0xc597
+            | 0xc697
+            | 0xc797
+            | 0xc997
+            | 0xcb97
+            | 0xcd97
+            | 0xce97
+    )
 }
 
 /// Returns `true` if any Turing–Blackwell GPU has an active live GSP-RM RPC session.
@@ -1507,6 +2148,586 @@ pub fn teardown_all_gsp_sessions() {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn is_ambiguous_rm_control_result(res: &Result<NvStatus, (NvStatus, bool)>) -> bool {
+    matches!(res, Ok(st) if *st == NvStatus(0x65)) || matches!(res, Err((_, true)))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(clippy::too_many_arguments)]
+fn apply_tsg_policy_with_host<H: SequencerHost>(
+    engine: &mut GspRpcEngine,
+    host: &mut H,
+    cmdq: &mut [u8],
+    msgq: &mut [u8],
+    scratch: &mut [u8],
+    tx_payload: &mut [u8],
+    rx_payload: &mut [u8],
+    client: u32,
+    tsg_handle: u32,
+    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    sched_now: bool,
+    preempt_now: bool,
+    preempt_wait: bool,
+    mut note_err: impl FnMut(u32),
+) -> (
+    nv_rs_core::gpu_nice::SchedSyncOutcome,
+    nv_rs_core::gpu_nice::PreemptSyncOutcome,
+    bool,
+) {
+    use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+    let mut sched_outcome = SchedSyncOutcome::Applied;
+    if sched_now {
+        let mut il = (policy.interleave as u32).to_le_bytes();
+        let r_il = engine.rm_control_staged(
+            host,
+            cmdq,
+            msgq,
+            scratch,
+            tx_payload,
+            rx_payload,
+            client,
+            tsg_handle,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_INTERLEAVE_LEVEL,
+            &mut il,
+        );
+        match r_il {
+            Ok(NvStatus::OK) => {}
+            Ok(st) => {
+                note_err(st.0);
+                if st == NvStatus(0x65) {
+                    return (
+                        SchedSyncOutcome::PartialUnknown,
+                        if preempt_now {
+                            PreemptSyncOutcome::Rejected
+                        } else {
+                            PreemptSyncOutcome::Applied
+                        },
+                        true,
+                    );
+                }
+                sched_outcome = SchedSyncOutcome::UnchangedFailed;
+            }
+            Err((st, published)) => {
+                note_err(0x8000_0000 | st.0);
+                if st == NvStatus(0x65) {
+                    return (
+                        SchedSyncOutcome::PartialUnknown,
+                        if preempt_now {
+                            PreemptSyncOutcome::Rejected
+                        } else {
+                            PreemptSyncOutcome::Applied
+                        },
+                        true,
+                    );
+                }
+                // Only pre-publication errors guarantee the RPC was not published.
+                sched_outcome = if !published {
+                    SchedSyncOutcome::UnchangedFailed
+                } else {
+                    SchedSyncOutcome::PartialUnknown
+                };
+            }
+        }
+
+        if sched_outcome == SchedSyncOutcome::Applied {
+            let mut ts = policy.timeslice_us.to_le_bytes();
+            let r_ts = engine.rm_control(
+                host,
+                cmdq,
+                msgq,
+                scratch,
+                tx_payload,
+                rx_payload,
+                client,
+                tsg_handle,
+                nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+                &mut ts,
+            );
+            match r_ts {
+                Ok(NvStatus::OK) => {}
+                Ok(st) => {
+                    note_err(st.0);
+                    if st == NvStatus(0x65) {
+                        return (
+                            SchedSyncOutcome::PartialUnknown,
+                            if preempt_now {
+                                PreemptSyncOutcome::Rejected
+                            } else {
+                                PreemptSyncOutcome::Applied
+                            },
+                            true,
+                        );
+                    }
+                    sched_outcome = SchedSyncOutcome::PartialUnknown;
+                }
+                Err(st) => {
+                    note_err(0x8000_0000 | st.0);
+                    if st == NvStatus(0x65) {
+                        return (
+                            SchedSyncOutcome::PartialUnknown,
+                            if preempt_now {
+                                PreemptSyncOutcome::Rejected
+                            } else {
+                                PreemptSyncOutcome::Applied
+                            },
+                            true,
+                        );
+                    }
+                    sched_outcome = SchedSyncOutcome::PartialUnknown;
+                }
+            }
+        }
+    }
+
+    let mut preempt_outcome = PreemptSyncOutcome::Applied;
+    if preempt_now {
+        if sched_outcome != SchedSyncOutcome::Applied {
+            preempt_outcome = PreemptSyncOutcome::Rejected;
+        } else {
+            let mut pr = [0u8; 8];
+            if preempt_wait {
+                pr[0] = 1; // bWait = NV_TRUE
+                pr[1] = 1; // bManualTimeout = NV_TRUE
+                wr_u32_le(&mut pr, 4, 5_000);
+            }
+            let r_pr = engine.rm_control_staged(
+                host,
+                cmdq,
+                msgq,
+                scratch,
+                tx_payload,
+                rx_payload,
+                client,
+                tsg_handle,
+                nv_rs_core::gpu_nice::CMD_TSG_PREEMPT,
+                &mut pr,
+            );
+            match r_pr {
+                Ok(NvStatus::OK) => {}
+                Ok(st) => {
+                    note_err(st.0);
+                    if st == NvStatus(0x65) {
+                        return (sched_outcome, PreemptSyncOutcome::AmbiguousTimeout, true);
+                    }
+                    preempt_outcome = PreemptSyncOutcome::Rejected;
+                }
+                Err((st, published)) => {
+                    note_err(0x8000_0000 | st.0);
+                    if st == NvStatus(0x65) || published {
+                        return (sched_outcome, PreemptSyncOutcome::AmbiguousTimeout, true);
+                    }
+                    preempt_outcome = PreemptSyncOutcome::Rejected;
+                }
+            }
+        }
+    }
+    (sched_outcome, preempt_outcome, false)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn apply_tsg_policy_gsp_session(
+    engine: &mut GspRpcEngine,
+    host: &mut GspPciHost,
+    ws: &mut GspWorkspace,
+    client: u32,
+    tsg_handle: u32,
+    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    sched_now: bool,
+    preempt_now: bool,
+    preempt_wait: bool,
+) -> (
+    nv_rs_core::gpu_nice::SchedSyncOutcome,
+    nv_rs_core::gpu_nice::PreemptSyncOutcome,
+    bool,
+) {
+    let pci = host.pci;
+    apply_tsg_policy_with_host(
+        engine,
+        host,
+        &mut ws.cmdq,
+        &mut ws.msgq,
+        &mut ws.scratch,
+        &mut ws.tx_payload,
+        &mut ws.rx_payload,
+        client,
+        tsg_handle,
+        policy,
+        sched_now,
+        preempt_now,
+        preempt_wait,
+        |code| unsafe { nv_rs_bringup_note(pci, NOTE_GSP_GPU_NICE_ERR, code) },
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(clippy::too_many_arguments)]
+fn apply_channel_preempt_mode_with_host<H: SequencerHost>(
+    engine: &mut GspRpcEngine,
+    host: &mut H,
+    cmdq: &mut [u8],
+    msgq: &mut [u8],
+    scratch: &mut [u8],
+    tx_payload: &mut [u8],
+    rx_payload: &mut [u8],
+    client: u32,
+    subdevice_handle: u32,
+    channel_handle: u32,
+    applied_gfx: Option<nv_rs_core::gpu_nice::GfxPreemptMode>,
+    applied_compute: Option<nv_rs_core::gpu_nice::ComputePreemptMode>,
+    applied_gfx_unknown: bool,
+    applied_compute_unknown: bool,
+    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    mut note_err: impl FnMut(u32),
+) -> (
+    Option<nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::GfxPreemptMode>>,
+    Option<nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::ComputePreemptMode>>,
+    bool,
+) {
+    use nv_rs_core::gpu_nice::ChannelModeWriteResult;
+    if subdevice_handle == 0 || channel_handle == 0 {
+        return (None, None, false);
+    }
+    let mut compute_res = None;
+    if applied_compute_unknown
+        || nv_rs_core::gpu_nice::needs_compute_preempt_write(
+            applied_compute,
+            policy.compute_preempt_mode,
+        )
+    {
+        let mut p = [0u8; 32];
+        wr_u32_le(&mut p, 0, 1); // CILP_SET
+        wr_u32_le(&mut p, 4, channel_handle);
+        wr_u32_le(&mut p, 12, policy.compute_preempt_mode as u32);
+        let r = engine.rm_control_staged(
+            host,
+            cmdq,
+            msgq,
+            scratch,
+            tx_payload,
+            rx_payload,
+            client,
+            subdevice_handle,
+            nv_rs_core::gpu_nice::CMD_GR_SET_CTXSW_PREEMPTION_MODE,
+            &mut p,
+        );
+        match r {
+            Ok(NvStatus::OK) => {
+                compute_res = Some(ChannelModeWriteResult::Applied(policy.compute_preempt_mode));
+            }
+            Ok(st) => {
+                note_err(st.0);
+                if st == NvStatus(0x65) {
+                    compute_res = Some(ChannelModeWriteResult::Unknown);
+                    return (None, compute_res, true);
+                }
+                compute_res = Some(ChannelModeWriteResult::Rejected);
+            }
+            Err((st, published)) => {
+                note_err(0x8000_0000 | st.0);
+                compute_res = Some(if !published {
+                    ChannelModeWriteResult::Rejected
+                } else {
+                    ChannelModeWriteResult::Unknown
+                });
+                if st == NvStatus(0x65) {
+                    return (None, compute_res, true);
+                }
+            }
+        }
+    } else if applied_compute.is_none() {
+        compute_res = Some(ChannelModeWriteResult::Applied(
+            nv_rs_core::gpu_nice::ComputePreemptMode::Wfi,
+        ));
+    }
+
+    let mut gfx_res = None;
+    if applied_gfx_unknown
+        || nv_rs_core::gpu_nice::needs_gfx_preempt_write(applied_gfx, policy.gfx_preempt_mode)
+    {
+        let mut p = [0u8; 32];
+        wr_u32_le(&mut p, 0, 2); // GFXP_SET
+        wr_u32_le(&mut p, 4, channel_handle);
+        wr_u32_le(&mut p, 8, policy.gfx_preempt_mode as u32);
+        let r = engine.rm_control_staged(
+            host,
+            cmdq,
+            msgq,
+            scratch,
+            tx_payload,
+            rx_payload,
+            client,
+            subdevice_handle,
+            nv_rs_core::gpu_nice::CMD_GR_SET_CTXSW_PREEMPTION_MODE,
+            &mut p,
+        );
+        match r {
+            Ok(NvStatus::OK) => {
+                gfx_res = Some(ChannelModeWriteResult::Applied(policy.gfx_preempt_mode));
+            }
+            Ok(st) => {
+                note_err(st.0);
+                if st == NvStatus(0x65) {
+                    gfx_res = Some(ChannelModeWriteResult::Unknown);
+                    return (gfx_res, compute_res, true);
+                }
+                gfx_res = Some(ChannelModeWriteResult::Rejected);
+            }
+            Err((st, published)) => {
+                note_err(0x8000_0000 | st.0);
+                gfx_res = Some(if !published {
+                    ChannelModeWriteResult::Rejected
+                } else {
+                    ChannelModeWriteResult::Unknown
+                });
+                if st == NvStatus(0x65) {
+                    return (gfx_res, compute_res, true);
+                }
+            }
+        }
+    } else if applied_gfx.is_none() {
+        gfx_res = Some(ChannelModeWriteResult::Applied(
+            nv_rs_core::gpu_nice::GfxPreemptMode::Wfi,
+        ));
+    }
+
+    (gfx_res, compute_res, false)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn apply_channel_preempt_mode_gsp_session(
+    engine: &mut GspRpcEngine,
+    host: &mut GspPciHost,
+    ws: &mut GspWorkspace,
+    client: u32,
+    subdevice_handle: u32,
+    channel_handle: u32,
+    applied_gfx: Option<nv_rs_core::gpu_nice::GfxPreemptMode>,
+    applied_compute: Option<nv_rs_core::gpu_nice::ComputePreemptMode>,
+    applied_gfx_unknown: bool,
+    applied_compute_unknown: bool,
+    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+) -> (
+    Option<nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::GfxPreemptMode>>,
+    Option<nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::ComputePreemptMode>>,
+    bool,
+) {
+    let pci = host.pci;
+    apply_channel_preempt_mode_with_host(
+        engine,
+        host,
+        &mut ws.cmdq,
+        &mut ws.msgq,
+        &mut ws.scratch,
+        &mut ws.tx_payload,
+        &mut ws.rx_payload,
+        client,
+        subdevice_handle,
+        channel_handle,
+        applied_gfx,
+        applied_compute,
+        applied_gfx_unknown,
+        applied_compute_unknown,
+        policy,
+        |code| unsafe { nv_rs_bringup_note(pci, NOTE_GSP_GPU_NICE_ERR, code) },
+    )
+}
+
+/// Applies a pending `gpu_nice` TSG scheduling update onto an active legacy `GspRpcSession`.
+/// Caller holds `nv_rs_rmapi_lock`. Returns `(sched_outcome, preempt_outcome, channels_ok, timed_out)`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn apply_gpu_nice_sync(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    action: &nv_rs_core::gpu_nice::TsgSyncAction,
+) -> (
+    nv_rs_core::gpu_nice::SchedSyncOutcome,
+    nv_rs_core::gpu_nice::PreemptSyncOutcome,
+    bool,
+    bool,
+) {
+    use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let Some(session) = pool.by_gpu_mut(action.gpu_id) else {
+        return (
+            SchedSyncOutcome::Applied,
+            PreemptSyncOutcome::Applied,
+            true,
+            false,
+        );
+    };
+    if !session.active || session.pci.is_null() || session.workspace.is_null() {
+        return (
+            SchedSyncOutcome::Applied,
+            PreemptSyncOutcome::Applied,
+            true,
+            false,
+        );
+    }
+    let queue = match (
+        session.dma.as_mut(),
+        session.cmdq_dma.as_ref(),
+        session.msgq_dma.as_ref(),
+    ) {
+        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
+        _ => None,
+    };
+    let mut host = GspPciHost {
+        pci: session.pci,
+        reg_save_area: [0; 8],
+        queue,
+    };
+    let ws = unsafe { &mut *session.workspace };
+    if action.free_pending {
+        let mut probe = [0u8; 8];
+        let probe_res = session.engine.rm_control_staged(
+            &mut host,
+            &mut ws.cmdq,
+            &mut ws.msgq,
+            &mut ws.scratch,
+            &mut ws.tx_payload,
+            &mut ws.rx_payload,
+            action.client,
+            action.handle,
+            nv_rs_core::gpu_nice::CMD_TSG_GET_TIMESLICE,
+            &mut probe,
+        );
+        match probe_res {
+            Ok(NvStatus::OK) => {
+                gpu_nice.clear_tsg_free_pending(action.client, action.handle);
+            }
+            Ok(st) if st != NvStatus(0x65) => {
+                ws.legacy_objects
+                    .remove_subtree(action.client, action.handle, |obj, _| {
+                        session.remove_subdevice(action.client, obj);
+                        gpu_nice.remove_object(action.client, obj);
+                        unsafe { crate::rmapi_node::on_gsp_object_free(action.client, obj) };
+                    });
+                return (
+                    SchedSyncOutcome::Applied,
+                    PreemptSyncOutcome::Applied,
+                    true,
+                    false,
+                );
+            }
+            Ok(_) => {
+                return (
+                    SchedSyncOutcome::UnchangedFailed,
+                    PreemptSyncOutcome::Rejected,
+                    true,
+                    true,
+                );
+            }
+            Err((st, published)) => {
+                return (
+                    SchedSyncOutcome::UnchangedFailed,
+                    PreemptSyncOutcome::Rejected,
+                    true,
+                    st == NvStatus(0x65) || published,
+                );
+            }
+        }
+    }
+    let (sched_outcome, preempt_outcome, timed_out) = if action.sched_now || action.preempt_now {
+        apply_tsg_policy_gsp_session(
+            &mut session.engine,
+            &mut host,
+            ws,
+            action.client,
+            action.handle,
+            &action.policy,
+            action.sched_now,
+            action.preempt_now,
+            action.preempt_wait,
+        )
+    } else {
+        (
+            SchedSyncOutcome::Applied,
+            PreemptSyncOutcome::Applied,
+            false,
+        )
+    };
+    if timed_out {
+        return (
+            sched_outcome,
+            preempt_outcome,
+            !action.channel_preempt_now,
+            true,
+        );
+    }
+    let mut channels_ok = true;
+    if action.channel_preempt_now {
+        if action.subdevice_handle == 0 {
+            channels_ok = false;
+        } else {
+            let mut chans = [nv_rs_core::gpu_nice::ChannelPreemptState::empty(); 16];
+            let mut ch_cursor = 0usize;
+            loop {
+                let (n, next_cursor) = gpu_nice.tsg_channel_states_from(
+                    action.client,
+                    action.handle,
+                    ch_cursor,
+                    &mut chans,
+                );
+                if n == 0 {
+                    break;
+                }
+                ch_cursor = next_cursor;
+                for ch in &chans[..n] {
+                    let needs_ch = ch.preempt_needs_sync
+                        || ch.gfx_unknown
+                        || ch.compute_unknown
+                        || ((action.engine_kind == nv_rs_core::gpu_nice::EngineKind::Graphics
+                            || ch.has_gr_object)
+                            && (nv_rs_core::gpu_nice::needs_gfx_preempt_write(
+                                ch.applied_gfx,
+                                action.policy.gfx_preempt_mode,
+                            ) || nv_rs_core::gpu_nice::needs_compute_preempt_write(
+                                ch.applied_compute,
+                                action.policy.compute_preempt_mode,
+                            )));
+                    if needs_ch {
+                        let (gfx_res, compute_res, ch_timed_out) =
+                            apply_channel_preempt_mode_gsp_session(
+                                &mut session.engine,
+                                &mut host,
+                                ws,
+                                action.client,
+                                action.subdevice_handle,
+                                ch.channel_handle,
+                                ch.applied_gfx,
+                                ch.applied_compute,
+                                ch.gfx_unknown,
+                                ch.compute_unknown,
+                                &action.policy,
+                            );
+                        gpu_nice.record_channel_preempt_result(
+                            action.client,
+                            ch.channel_handle,
+                            gfx_res,
+                            compute_res,
+                        );
+                        if gfx_res.is_some_and(|r| r.is_failed())
+                            || compute_res.is_some_and(|r| r.is_failed())
+                        {
+                            channels_ok = false;
+                        }
+                        if ch_timed_out {
+                            return (sched_outcome, preempt_outcome, false, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (sched_outcome, preempt_outcome, channels_ok, false)
+}
+
 /// Forwards an RM ioctl escape (`ALLOC` `0x2b`, `CONTROL` `0x2a`, `FREE` `0x29`,
 /// `DUP_OBJECT` `0x34`, `MAP_MEMORY_DMA` `0x57`) over the live GSP-RM RPC command queue
 /// for `gpu_id`.
@@ -1521,6 +2742,14 @@ pub fn forward_escape(
     top: &mut [u8],
     params: &mut [u8],
 ) -> Option<NvStatus> {
+    // A control whose parameters hold a user pointer does not go to GSP-RM as a flat block, on
+    // either ABI: stock copies the buffer in and serializes it, sends a dedicated RPC or answers it
+    // on the CPU side, and nvdriver's own server answers it (`gsp_pointer_controls`). The three
+    // ROUTE_TO_PHYSICAL controls FINN does not serialize (DEFERRED_API, DEFERRED_API_INTERNAL,
+    // MIGRATE_ENGINE_CTX_DATA) still go flat, as they do in stock.
+    if !nv_rs_core::gpu::gsp_pointer_controls::escape_forwards_flat(gsp_abi(), escape, top) {
+        return None;
+    }
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let session = pool.by_gpu_mut(gpu_id)?;
     if !session.active || session.pci.is_null() || session.workspace.is_null() {
@@ -1540,24 +2769,49 @@ pub fn forward_escape(
         queue,
     };
     let ws = unsafe { &mut *session.workspace };
+    #[cfg_attr(nv_rs_edu_guest, allow(unused_mut))]
+    let mut needs_nice_drain = false;
     let status = match escape {
         // NV_ESC_RM_FREE (0x29, 0x10 bytes: hRoot, hObjectParent, hObjectOld, status)
         0x29 if top.len() >= 0x10 => {
             let client = rd_u32_le(top, 0);
             let object = rd_u32_le(top, 8);
-            let st = session
-                .engine
-                .rm_free(
-                    &mut host,
-                    &mut ws.cmdq,
-                    &mut ws.msgq,
-                    &mut ws.scratch,
-                    &mut ws.tx_payload,
-                    &mut ws.rx_payload,
-                    client,
-                    object,
-                )
-                .unwrap_or_else(|e| e);
+            let rpc_res = session.engine.rm_free_staged(
+                &mut host,
+                &mut ws.cmdq,
+                &mut ws.msgq,
+                &mut ws.scratch,
+                &mut ws.tx_payload,
+                &mut ws.rx_payload,
+                client,
+                object,
+            );
+            #[cfg(not(nv_rs_edu_guest))]
+            match &rpc_res {
+                Ok(NvStatus::OK) => {
+                    if object == client {
+                        session.remove_client_subdevices(client);
+                        ws.legacy_objects.remove_client(client);
+                        unsafe { crate::rmapi_node::on_gsp_client_free(client) };
+                    } else {
+                        ws.legacy_objects.remove_subtree(client, object, |obj, _cls| {
+                            session.remove_subdevice(client, obj);
+                            unsafe { crate::rmapi_node::on_gsp_object_free(client, obj) };
+                        });
+                    }
+                }
+                res if is_ambiguous_rm_control_result(res) => {
+                    if object == client {
+                        unsafe { crate::rmapi_node::on_gsp_client_free_pending(client) };
+                    } else {
+                        ws.legacy_objects.for_each_subtree(client, object, |obj, _cls| {
+                            unsafe { crate::rmapi_node::on_gsp_object_free_pending(client, obj) };
+                        });
+                    }
+                }
+                _ => {}
+            }
+            let st = rpc_res.unwrap_or_else(|(e, _)| e);
             wr_u32_le(top, 12, st.0);
             Some(st)
         }
@@ -1566,21 +2820,212 @@ pub fn forward_escape(
             let client = rd_u32_le(top, 0);
             let object = rd_u32_le(top, 4);
             let cmd = rd_u32_le(top, 8);
-            let st = session
-                .engine
-                .rm_control(
-                    &mut host,
-                    &mut ws.cmdq,
-                    &mut ws.msgq,
-                    &mut ws.scratch,
-                    &mut ws.tx_payload,
-                    &mut ws.rx_payload,
-                    client,
-                    object,
-                    cmd,
-                    params,
-                )
-                .unwrap_or_else(|e| e);
+            let st = if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
+                let req_level = rd_u32_le(params, 0);
+                if req_level > 2 {
+                    NvStatus::INVALID_ARGUMENT
+                } else {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let (has_nice_cap, can_unpriv_high, eff_level) = unsafe {
+                        let cap = nv_rs_os_capable_admin() || nv_rs_os_capable_nice();
+                        let unpriv_ok = crate::rmapi_node::on_gsp_can_unpriv_high_interleave();
+                        let eff = crate::rmapi_node::on_gsp_interleave_request(
+                            client, object, req_level, cap,
+                        )
+                        .unwrap_or(req_level);
+                        (cap, unpriv_ok, eff)
+                    };
+                    #[cfg(nv_rs_edu_guest)]
+                    let (has_nice_cap, can_unpriv_high, eff_level) = (true, true, req_level);
+                    if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+                        nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
+                    } else {
+                        let mut p = eff_level.to_le_bytes();
+                        #[cfg(not(nv_rs_edu_guest))]
+                        let st = {
+                            let rpc_res = session.engine.rm_control_staged(
+                                &mut host,
+                                &mut ws.cmdq,
+                                &mut ws.msgq,
+                                &mut ws.scratch,
+                                &mut ws.tx_payload,
+                                &mut ws.rx_payload,
+                                client,
+                                object,
+                                cmd,
+                                &mut p,
+                            );
+                            match &rpc_res {
+                                Ok(NvStatus::OK) => {
+                                    unsafe {
+                                        crate::rmapi_node::on_gsp_direct_interleave_write(
+                                            client, object, eff_level,
+                                        );
+                                    }
+                                    needs_nice_drain = true;
+                                }
+                                res if is_ambiguous_rm_control_result(res) => unsafe {
+                                    crate::rmapi_node::on_gsp_direct_interleave_unknown(
+                                        client, object, eff_level,
+                                    );
+                                },
+                                _ => {}
+                            }
+                            rpc_res.unwrap_or_else(|(e, _)| e)
+                        };
+                        #[cfg(nv_rs_edu_guest)]
+                        let st = session
+                            .engine
+                            .rm_control(
+                                &mut host,
+                                &mut ws.cmdq,
+                                &mut ws.msgq,
+                                &mut ws.scratch,
+                                &mut ws.tx_payload,
+                                &mut ws.rx_payload,
+                                client,
+                                object,
+                                cmd,
+                                &mut p,
+                            )
+                            .unwrap_or_else(|e| e);
+                        st
+                    }
+                }
+            } else if cmd == 0xa06c_0103 && params.len() >= 8 {
+                let written_us =
+                    u64::from(rd_u32_le(params, 0)) | (u64::from(rd_u32_le(params, 4)) << 32);
+                #[cfg(not(nv_rs_edu_guest))]
+                let st = {
+                    let rpc_res = session.engine.rm_control_staged(
+                        &mut host,
+                        &mut ws.cmdq,
+                        &mut ws.msgq,
+                        &mut ws.scratch,
+                        &mut ws.tx_payload,
+                        &mut ws.rx_payload,
+                        client,
+                        object,
+                        cmd,
+                        params,
+                    );
+                    match &rpc_res {
+                        Ok(NvStatus::OK) => {
+                            unsafe {
+                                crate::rmapi_node::on_gsp_direct_timeslice_write(
+                                    client, object, written_us,
+                                );
+                            }
+                            needs_nice_drain = true;
+                        }
+                        res if is_ambiguous_rm_control_result(res) => unsafe {
+                            crate::rmapi_node::on_gsp_direct_timeslice_unknown(
+                                client, object, written_us,
+                            );
+                        },
+                        _ => {}
+                    }
+                    rpc_res.unwrap_or_else(|(e, _)| e)
+                };
+                #[cfg(nv_rs_edu_guest)]
+                let st = session
+                    .engine
+                    .rm_control(
+                        &mut host,
+                        &mut ws.cmdq,
+                        &mut ws.msgq,
+                        &mut ws.scratch,
+                        &mut ws.tx_payload,
+                        &mut ws.rx_payload,
+                        client,
+                        object,
+                        cmd,
+                        params,
+                    )
+                    .unwrap_or_else(|e| e);
+                st
+            } else if cmd == 0x2080_1210 && params.len() >= 32 {
+                #[cfg(not(nv_rs_edu_guest))]
+                let st = {
+                    let flags = rd_u32_le(params, 0);
+                    let h_channel = rd_u32_le(params, 4);
+                    let gfxp_mode = rd_u32_le(params, 8);
+                    let cilp_mode = rd_u32_le(params, 12);
+                    let rpc_res = session.engine.rm_control_staged(
+                        &mut host,
+                        &mut ws.cmdq,
+                        &mut ws.msgq,
+                        &mut ws.scratch,
+                        &mut ws.tx_payload,
+                        &mut ws.rx_payload,
+                        client,
+                        object,
+                        cmd,
+                        params,
+                    );
+                    if matches!(rpc_res, Ok(NvStatus::OK)) {
+                        let (obs_gfx, obs_compute) =
+                            nv_rs_core::gpu_nice::direct_ctxsw_preempt_observation(
+                                flags, gfxp_mode, cilp_mode,
+                            );
+                        unsafe {
+                            crate::rmapi_node::on_gsp_observe_channel_preempt_ioctl(
+                                client,
+                                h_channel,
+                                obs_gfx,
+                                obs_compute,
+                            );
+                        }
+                    } else if is_ambiguous_rm_control_result(&rpc_res) {
+                        use nv_rs_core::gpu_nice::ChannelModeWriteResult;
+                        let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
+                        let compute_res =
+                            ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
+                        unsafe {
+                            crate::rmapi_node::on_gsp_channel_preempt_result(
+                                client,
+                                h_channel,
+                                gfx_res,
+                                compute_res,
+                            );
+                        }
+                    }
+                    rpc_res.unwrap_or_else(|(e, _)| e)
+                };
+                #[cfg(nv_rs_edu_guest)]
+                let st = session
+                    .engine
+                    .rm_control(
+                        &mut host,
+                        &mut ws.cmdq,
+                        &mut ws.msgq,
+                        &mut ws.scratch,
+                        &mut ws.tx_payload,
+                        &mut ws.rx_payload,
+                        client,
+                        object,
+                        cmd,
+                        params,
+                    )
+                    .unwrap_or_else(|e| e);
+                st
+            } else {
+                session
+                    .engine
+                    .rm_control(
+                        &mut host,
+                        &mut ws.cmdq,
+                        &mut ws.msgq,
+                        &mut ws.scratch,
+                        &mut ws.tx_payload,
+                        &mut ws.rx_payload,
+                        client,
+                        object,
+                        cmd,
+                        params,
+                    )
+                    .unwrap_or_else(|e| e)
+            };
             wr_u32_le(top, 28, st.0);
             Some(st)
         }
@@ -1607,7 +3052,13 @@ pub fn forward_escape(
                     )
                     .unwrap_or_else(|e| e)
             } else {
-                session
+                #[cfg(not(nv_rs_edu_guest))]
+                if !ws.legacy_objects.has_slot_for(client, object) {
+                    let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+                    wr_u32_le(top, status_off, st.0);
+                    return Some(st);
+                }
+                let st = session
                     .engine
                     .rm_alloc(
                         &mut host,
@@ -1622,7 +3073,107 @@ pub fn forward_escape(
                         class,
                         params,
                     )
-                    .unwrap_or_else(|e| e)
+                    .unwrap_or_else(|e| e);
+                #[cfg(not(nv_rs_edu_guest))]
+                if st == NvStatus::OK {
+                    let _ = ws.legacy_objects.record(client, parent, object, class);
+                    unsafe {
+                        crate::rmapi_node::on_gsp_legacy_object_alloc(
+                            session.gpu_id,
+                            client,
+                            parent,
+                            object,
+                            class,
+                        );
+                    }
+                    if class == 0x2080 {
+                        session.record_subdevice(client, object);
+                    } else if class == 0xa06c {
+                        let eng_type = if params.len() >= 16 {
+                            rd_u32_le(params, 12)
+                        } else {
+                            1
+                        };
+                        if let Some(policy) = unsafe {
+                            crate::rmapi_node::on_gsp_tsg_alloc(
+                                session.gpu_id,
+                                client,
+                                object,
+                                eng_type,
+                                Some(&session.subdevices),
+                            )
+                        } {
+                            let (sched_outcome, _, _) = apply_tsg_policy_gsp_session(
+                                &mut session.engine,
+                                &mut host,
+                                ws,
+                                client,
+                                object,
+                                &policy,
+                                true,
+                                false,
+                                false,
+                            );
+                            unsafe {
+                                if sched_outcome == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied
+                                {
+                                    crate::rmapi_node::on_gsp_tsg_confirmed(client, object, policy);
+                                } else if sched_outcome
+                                    == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
+                                {
+                                    crate::rmapi_node::on_gsp_sync_partial_unknown(
+                                        client, object, policy,
+                                    );
+                                } else {
+                                    crate::rmapi_node::on_gsp_sync_failed(client, object);
+                                }
+                            }
+                        }
+                    } else if is_legacy_gsp_channel_class(class) {
+                        let _ = unsafe {
+                            crate::rmapi_node::on_gsp_channel_alloc(client, parent, object, false)
+                        };
+                    } else if is_legacy_gsp_gr_class(class) {
+                        let is_compute = (class & 0xff) == 0xc0;
+                        if let Some((subdev, chan, pol)) = unsafe {
+                            crate::rmapi_node::on_gsp_gr_object_alloc(
+                                client,
+                                parent,
+                                is_compute,
+                                Some(&session.subdevices),
+                            )
+                        } {
+                            if subdev != 0 && chan == parent {
+                                let cur = unsafe {
+                                    crate::rmapi_node::on_gsp_channel_preempt_state(client, chan)
+                                };
+                                let (gfx_res, compute_res, _) =
+                                    apply_channel_preempt_mode_gsp_session(
+                                        &mut session.engine,
+                                        &mut host,
+                                        ws,
+                                        client,
+                                        subdev,
+                                        chan,
+                                        cur.and_then(|c| c.applied_gfx),
+                                        cur.and_then(|c| c.applied_compute),
+                                        cur.is_some_and(|c| c.gfx_unknown),
+                                        cur.is_some_and(|c| c.compute_unknown),
+                                        &pol,
+                                    );
+                                unsafe {
+                                    crate::rmapi_node::on_gsp_channel_preempt_result(
+                                        client,
+                                        chan,
+                                        gfx_res,
+                                        compute_res,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                st
             };
             wr_u32_le(top, status_off, st.0);
             Some(st)
@@ -1638,6 +3189,12 @@ pub fn forward_escape(
                 flags: rd_u32_le(top, 20),
                 status: 0,
             };
+            #[cfg(not(nv_rs_edu_guest))]
+            if !ws.legacy_objects.has_slot_for(payload.client, payload.object) {
+                let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+                wr_u32_le(top, 24, st.0);
+                return Some(st);
+            }
             let st = session
                 .engine
                 .rm_dup_object(
@@ -1650,6 +3207,21 @@ pub fn forward_escape(
                     payload,
                 )
                 .unwrap_or_else(|e| e);
+            #[cfg(not(nv_rs_edu_guest))]
+            if st == NvStatus::OK {
+                let _ = ws
+                    .legacy_objects
+                    .record(payload.client, payload.parent, payload.object, 0);
+                unsafe {
+                    crate::rmapi_node::on_gsp_legacy_object_alloc(
+                        session.gpu_id,
+                        payload.client,
+                        payload.parent,
+                        payload.object,
+                        0,
+                    );
+                }
+            }
             wr_u32_le(top, 24, st.0);
             Some(st)
         }
@@ -1685,6 +3257,12 @@ pub fn forward_escape(
         }
         _ => None,
     };
+    #[cfg(not(nv_rs_edu_guest))]
+    if needs_nice_drain {
+        unsafe { crate::rmapi_node::drain_pending_gpu_nice_sync() };
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = needs_nice_drain;
     status
 }
 
@@ -1747,7 +3325,14 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // it. Booting again would hand GSP a second set of payload addresses, and
     // `GspSessionPool::install` would then tear down (reset included) the session it had
     // just created, publishing a session whose engine is stopped.
-    if level >= 9 && has_session_for(unsafe { nv_rs_pci_gpu_id(pci) }) {
+    #[cfg(not(test))]
+    let already_live = {
+        let _node_guard = NodeLockGuard::acquire();
+        level >= 9 && has_session_for(unsafe { nv_rs_pci_gpu_id(pci) })
+    };
+    #[cfg(test)]
+    let already_live = level >= 9 && has_session_for(unsafe { nv_rs_pci_gpu_id(pci) });
+    if already_live {
         return Ok(());
     }
 
@@ -1823,29 +3408,48 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     let outcome_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
         bootstrap_begun = true;
-        if unsafe { nv_rs_unlock_ada_tensor() } {
-            use nv_rs_core::gpu::ada_tensor_unlock::{try_unlock_ada_tensor, AdaUnlockStatus};
+        {
+            use nv_rs_core::gpu::ada_tensor_unlock::{
+                probe_tensor_speed_select, try_unlock_tensor_fp32_acc, AdaUnlockStatus,
+                TensorFp32Rate,
+            };
             let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-            match try_unlock_ada_tensor(&mut guard) {
-                AdaUnlockStatus::Unlocked {
-                    ss0_after,
-                    ss1_after,
-                    ..
-                } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 1, 0, ss0_after, ss1_after);
-                },
-                AdaUnlockStatus::AlreadyUnlocked => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 2, 0, 0, 0);
-                },
-                AdaUnlockStatus::PlmLocked { plm } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, 0, 0);
-                },
-                AdaUnlockStatus::UnsupportedArch { arch } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0);
-                },
-                AdaUnlockStatus::BusError => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 5, 0, 0, 0);
-                },
+            let probe = probe_tensor_speed_select(&mut guard);
+            let mut final_rate = probe.rate;
+            if unsafe { nv_rs_unlock_ada_tensor() } {
+                match try_unlock_tensor_fp32_acc(&mut guard) {
+                    AdaUnlockStatus::Unlocked {
+                        ss0_after,
+                        ss1_after,
+                        ..
+                    } => {
+                        final_rate = TensorFp32Rate::Full;
+                        unsafe {
+                            nv_rs_ada_tensor_unlock_log(gpu_id, 1, probe.plm, ss0_after, ss1_after);
+                        }
+                    }
+                    AdaUnlockStatus::AlreadyUnlocked => {
+                        final_rate = TensorFp32Rate::Full;
+                        unsafe {
+                            nv_rs_ada_tensor_unlock_log(gpu_id, 2, probe.plm, probe.ss0, probe.ss1);
+                        }
+                    }
+                    AdaUnlockStatus::PlmLocked { plm } => unsafe {
+                        nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, probe.ss0, probe.ss1);
+                    },
+                    AdaUnlockStatus::UnsupportedArch { arch } => unsafe {
+                        nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0);
+                    },
+                    AdaUnlockStatus::BusError => {
+                        final_rate = TensorFp32Rate::Unknown;
+                        unsafe {
+                            nv_rs_ada_tensor_unlock_log(gpu_id, 5, 0, 0, 0);
+                        }
+                    }
+                }
+            }
+            unsafe {
+                nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, final_rate as u8);
             }
         }
         unsafe {
@@ -1854,6 +3458,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             }
             let _ = nv_rs_pci_bus_master(pci, true);
         }
+        // Firmware WPR2/FRTS/VGA workspace layout must always use the physical VRAM
+        // size; `vram_limit_mb` / `vram_limit_mb_map` clamps only the client heap
+        // ceiling in `ga10x_mem.rs` (#174).
         let fb_size = boot_id
             .arch_family()
             .and_then(|fam| {
@@ -1931,6 +3538,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     match outcome_res {
         Ok(outcome) if level >= 9 => {
             let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+            #[cfg(not(test))]
+            let _node_guard = NodeLockGuard::acquire();
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
             if let Err(e) = pool.install(
                 gpu_id,
@@ -2031,8 +3640,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 mod tests {
     use super::*;
     use nv_rs_core::gpu::gsp_rpc::{
-        cmdq_head_reg, msgq_head_reg, pack_message, unpack_message, AllocRootPayload,
-        ContinuationSplitter, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
+        cmdq_head_reg, msgq_head_reg, pack_message, pack_message_620, unpack_message,
+        unpack_message_620, AllocRootPayload, ContinuationSplitter, NVDM_TYPE_RM_RPC,
+        NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
     };
 
     /// Pure mock BAR0 + sequencer host for unit-testing `GspRpcEngine` round-trips.
@@ -2084,16 +3694,25 @@ mod tests {
         status: u32,
         payload: &[u8],
     ) {
-        let mut split =
-            ContinuationSplitter::new(func_id, payload, start_seq, 0, GSP_PACKET_MAX_RPC_BYTES)
-                .unwrap();
+        let abi = gsp_abi();
+        let max_body = match abi {
+            GspAbiVersion::R620 => MSG_PAGE_BYTES - MSG_ELEM_HDR_620_NO_ENC,
+            GspAbiVersion::R580 => GSP_PACKET_MAX_RPC_BYTES,
+        };
+        let mut split = ContinuationSplitter::new(func_id, payload, start_seq, 0, max_body).unwrap();
         let mut frame = [0u8; MSG_PAGE_BYTES];
         let mut first = true;
         while let Some((mut hdr, chunk)) = split.next_chunk() {
             hdr.rpc_result = if first { status } else { 0 };
             hdr.rpc_result_private = 0;
             first = false;
-            let (len, _) = pack_message(&mut frame, hdr.sequence, &hdr, chunk).unwrap();
+            let (len, _) = match abi {
+                GspAbiVersion::R620 => {
+                    pack_message_620(&mut frame, NVDM_TYPE_RM_RPC, &hdr, chunk, false, None)
+                        .unwrap()
+                }
+                GspAbiVersion::R580 => pack_message(&mut frame, hdr.sequence, &hdr, chunk).unwrap(),
+            };
             *msgq_head =
                 gsp_transport::write_ring_pages(msgq, GSP_RING_PAGES, *msgq_head, &frame[..len])
                     .unwrap();
@@ -2127,7 +3746,7 @@ mod tests {
             .alloc_root(
                 &mut host,
                 &mut cmdq,
-                &msgq,
+                &mut msgq,
                 &mut scratch,
                 &mut tx_buf,
                 &mut rx_buf,
@@ -2141,7 +3760,16 @@ mod tests {
         host.set_reg(NV_PGSP_CMDQ_TAIL_0, 1);
 
         // Verify TX frame in cmdq[0..MSG_PAGE_BYTES]
-        let (_seq, tx_rpc, tx_body) = unpack_message(&cmdq[..MSG_PAGE_BYTES]).unwrap();
+        let (tx_rpc, tx_body) = match gsp_abi() {
+            GspAbiVersion::R620 => {
+                let (_, rpc, body) = unpack_message_620(&cmdq[..MSG_PAGE_BYTES], false).unwrap();
+                (rpc, body)
+            }
+            GspAbiVersion::R580 => {
+                let (_, rpc, body) = unpack_message(&cmdq[..MSG_PAGE_BYTES]).unwrap();
+                (rpc, body)
+            }
+        };
         assert_eq!(tx_rpc.function, func::ALLOC_ROOT);
         assert_eq!(
             AllocRootPayload::decode(tx_body).unwrap().client,
@@ -2176,7 +3804,7 @@ mod tests {
             .map_memory_dma(
                 &mut host,
                 &mut cmdq,
-                &msgq,
+                &mut msgq,
                 &mut scratch,
                 &mut tx_buf,
                 &mut rx_buf,
@@ -2216,7 +3844,7 @@ mod tests {
             .rm_control(
                 &mut host,
                 &mut cmdq,
-                &msgq,
+                &mut msgq,
                 &mut scratch,
                 &mut tx_buf,
                 &mut rx_buf,
@@ -2246,7 +3874,7 @@ mod tests {
             .unloading_guest_driver(
                 &mut host,
                 &mut cmdq,
-                &msgq,
+                &mut msgq,
                 &mut scratch,
                 &mut tx_buf,
                 &mut rx_buf,
@@ -2257,5 +3885,756 @@ mod tests {
             .unwrap();
         assert_eq!(st, NvStatus::OK);
         let _ = NV_PGSP_MSGQ_TAIL_0;
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gpu_nice_first_control_timeout_is_partial_unknown_and_channel_fw_timeout_stops() {
+        use nv_rs_core::gpu_nice::{
+            ChannelModeWriteResult, ComputePreemptMode, GfxPreemptMode, SchedSyncOutcome,
+            TsgSchedulePolicy,
+        };
+
+        let mut host = MockGspHost::new();
+        let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 2);
+        let mut cmdq = [0u8; GSP_RING_BYTES];
+        let mut msgq = [0u8; GSP_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut tx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let pol = TsgSchedulePolicy::default_normal();
+
+        // 1. Reply timeout on SET_INTERLEAVE_LEVEL -> PartialUnknown + timed_out = true.
+        let mut errs = [0u32; 4];
+        let mut err_n = 0usize;
+        let (outcome, preempt_outcome, timed_out) = apply_tsg_policy_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            &pol,
+            true,
+            true,
+            false,
+            |c| {
+                errs[err_n] = c;
+                err_n += 1;
+            },
+        );
+        assert_eq!(outcome, SchedSyncOutcome::PartialUnknown);
+        assert_eq!(
+            preempt_outcome,
+            nv_rs_core::gpu_nice::PreemptSyncOutcome::Rejected
+        );
+        assert!(timed_out);
+        assert_eq!(errs[0], 0x8000_0065);
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        // 2. Confirmed firmware rejection on SET_INTERLEAVE_LEVEL -> UnchangedFailed + timed_out = false.
+        let mut msgq_head = 0u32;
+        let seq_rej = eng.indices.next_seq;
+        let mut rej_reply = [0u8; RM_CONTROL_HEADER_BYTES + 4];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x10,
+            cmd: nv_rs_core::gpu_nice::CMD_TSG_SET_INTERLEAVE_LEVEL,
+            status: NvStatus::NOT_SUPPORTED.0,
+            params_size: 4,
+        }
+        .encode(&[0u8; 4], &mut rej_reply)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            seq_rej,
+            NvStatus::NOT_SUPPORTED.0,
+            &rej_reply,
+        );
+        let (outcome_rej, _, timed_out_rej) = apply_tsg_policy_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            &pol,
+            true,
+            false,
+            false,
+            |_| {},
+        );
+        assert_eq!(outcome_rej, SchedSyncOutcome::UnchangedFailed);
+        assert!(!timed_out_rej);
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        // 3. Firmware timeout status Ok(NvStatus(0x65)) on compute mode write -> Unknown + stops before gfx!
+        let seq_ch = eng.indices.next_seq;
+        let mut to_reply = [0u8; RM_CONTROL_HEADER_BYTES + 32];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x20,
+            cmd: nv_rs_core::gpu_nice::CMD_GR_SET_CTXSW_PREEMPTION_MODE,
+            status: 0x65,
+            params_size: 32,
+        }
+        .encode(&[0u8; 32], &mut to_reply)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            seq_ch,
+            0x65,
+            &to_reply,
+        );
+        let tx_before = eng.indices.next_seq;
+        let (gfx_res, compute_res, ch_timed_out) = apply_channel_preempt_mode_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x20,
+            0x30,
+            None,
+            None,
+            false,
+            false,
+            &pol,
+            |_| {},
+        );
+        assert!(ch_timed_out);
+        assert_eq!(gfx_res, None);
+        assert_eq!(compute_res, Some(ChannelModeWriteResult::Unknown));
+        // Only 1 RPC sent (CILP_SET), GFXP_SET was not sent after firmware timeout.
+        assert_eq!(eng.indices.next_seq, tx_before + 1);
+        let _ = (GfxPreemptMode::Wfi, ComputePreemptMode::Wfi);
+
+        // 4. Pre-publication ring-full (0x1a) -> UnchangedFailed / Rejected (not PartialUnknown).
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+        // Make ring appear full by setting cmdq_tail ahead of tx_head by 1 page.
+        let full_tail = (eng.indices.tx_head + 1) % eng.indices.ring_pages;
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, full_tail);
+        let (outcome_full, _, timed_out_full) = apply_tsg_policy_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            &pol,
+            true,
+            false,
+            false,
+            |_| {},
+        );
+        assert_eq!(outcome_full, SchedSyncOutcome::UnchangedFailed);
+        assert!(!timed_out_full);
+        let (gfx_full, comp_full, _) = apply_channel_preempt_mode_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x20,
+            0x30,
+            None,
+            None,
+            false,
+            false,
+            &pol,
+            |_| {},
+        );
+        assert_eq!(gfx_full, Some(ChannelModeWriteResult::Rejected));
+        assert_eq!(comp_full, Some(ChannelModeWriteResult::Rejected));
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        // 5. Post-publication reply-side INVALID_ARGUMENT (e.g. corrupt/out-of-range msgq frame
+        // read after cmdq publish) must map to PartialUnknown / Unknown, NOT UnchangedFailed.
+        msgq_head = (eng.indices.rx_tail + 1) % eng.indices.ring_pages;
+        // Write elem_count = 0x1000 (> ring_pages) in the next msgq page so recv_rpc_620/recv_rpc
+        // fails after command publication with INVALID_ARGUMENT or 0x2f.
+        let bad_base = (eng.indices.rx_tail as usize) * MSG_PAGE_BYTES;
+        msgq[bad_base + 4..bad_base + 8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        msgq[bad_base + 0x28..bad_base + 0x2c].copy_from_slice(&0x1000u32.to_le_bytes());
+        host.set_reg(msgq_head_reg(0).unwrap(), msgq_head);
+        let (outcome_rx, _, _) = apply_tsg_policy_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            &pol,
+            true,
+            false,
+            false,
+            |_| {},
+        );
+        assert_eq!(outcome_rx, SchedSyncOutcome::PartialUnknown);
+        let (gfx_rx, comp_rx, _) = apply_channel_preempt_mode_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x20,
+            0x30,
+            None,
+            None,
+            false,
+            false,
+            &pol,
+            |_| {},
+        );
+        assert_eq!(gfx_rx, Some(ChannelModeWriteResult::Unknown));
+        assert_eq!(comp_rx, Some(ChannelModeWriteResult::Unknown));
+    }
+
+    #[test]
+    fn late_reply_from_timed_out_rpc_is_skipped_while_malformed_current_reply_fails() {
+        let mut host = MockGspHost::new();
+        let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 2);
+        let mut cmdq = [0u8; GSP_RING_BYTES];
+        let mut msgq = [0u8; GSP_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut tx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut msgq_head = 0u32;
+
+        // 1. Call 1 (SET_INTERLEAVE_LEVEL, seq 0) times out with no reply yet.
+        let mut p1 = [0u8; 4];
+        let r1 = eng.rm_control_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_INTERLEAVE_LEVEL,
+            &mut p1,
+        );
+        assert_eq!(r1, Err((NvStatus(0x65), true)));
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        // Firmware later posts Call 1's late reply (seq 0) followed by Call 2's reply (seq 1).
+        let mut late_params = [0u8; RM_CONTROL_HEADER_BYTES + 4];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x10,
+            cmd: nv_rs_core::gpu_nice::CMD_TSG_SET_INTERLEAVE_LEVEL,
+            status: 0,
+            params_size: 4,
+        }
+        .encode(&[0u8; 4], &mut late_params)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            0,
+            0,
+            &late_params,
+        );
+        let mut cur_params = [0u8; RM_CONTROL_HEADER_BYTES + 8];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x10,
+            cmd: nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            status: 0,
+            params_size: 8,
+        }
+        .encode(&1024u64.to_le_bytes(), &mut cur_params)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            1,
+            0,
+            &cur_params,
+        );
+
+        let mut p2 = [0u8; 8];
+        let r2 = eng.rm_control_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            &mut p2,
+        );
+        assert_eq!(r2, Ok(NvStatus::OK));
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        // 2. Call 3 (seq 2) times out, and its multi-page late reply (primary @ seq 2 +
+        // CONTINUATION_RECORD @ seq 3) arrives before Call 4's valid reply (seq 3).
+        let mut p3 = [0u8; 4];
+        let r3 = eng.rm_control_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            nv_rs_core::gpu_nice::CMD_TSG_PREEMPT,
+            &mut p3,
+        );
+        assert_eq!(r3, Err((NvStatus(0x65), true)));
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        let big_late = [0x5au8; 4500];
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            2,
+            0,
+            &big_late,
+        );
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            3,
+            0,
+            &cur_params,
+        );
+        let mut p4 = [0u8; 8];
+        let r4 = eng.rm_control_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            &mut p4,
+        );
+        assert_eq!(r4, Ok(NvStatus::OK));
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        // 3. A malformed reply / continuation belonging to the current request (wrong function
+        // or wrong sequence with no prior timeout) must still be rejected with 0x25.
+        let bad_seq = eng.indices.next_seq;
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::ALLOC_ROOT,
+            bad_seq,
+            0,
+            &[0u8; ALLOC_ROOT_PAYLOAD_BYTES],
+        );
+        let mut p5 = [0u8; 8];
+        let r5 = eng.rm_control_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            &mut p5,
+        );
+        assert_eq!(r5, Err((NvStatus(0x25), true)));
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        // 4. Multi-packet current reply: primary matches, malformed continuation (wrong func) fails.
+        let seq6 = eng.indices.next_seq;
+        let big_hdr = RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x10,
+            cmd: 0x2080_0102,
+            status: 0,
+            params_size: 4500,
+        };
+        let mut big_reply = [0u8; RM_CONTROL_HEADER_BYTES + 4500];
+        let _ = big_hdr.encode(&[0x11u8; 4500], &mut big_reply).unwrap();
+        // Push only primary packet at seq6, then wrong-function packet at seq6 + 1.
+        let chunk_len = GSP_PACKET_MAX_RPC_BYTES - RPC_HEADER_BYTES;
+        let mut frame = [0u8; MSG_PAGE_BYTES];
+        let mut first_hdr = nv_rs_core::gpu::gsp_rpc::RpcHeader::request(
+            func::GSP_RM_CONTROL,
+            chunk_len as u32,
+            seq6,
+            0,
+        );
+        first_hdr.rpc_result = 0;
+        first_hdr.rpc_result_private = 0;
+        let (flen, _) = match gsp_abi() {
+            GspAbiVersion::R620 => pack_message_620(
+                &mut frame,
+                NVDM_TYPE_RM_RPC,
+                &first_hdr,
+                &big_reply[..chunk_len],
+                false,
+                None,
+            )
+            .unwrap(),
+            GspAbiVersion::R580 => {
+                pack_message(&mut frame, seq6, &first_hdr, &big_reply[..chunk_len]).unwrap()
+            }
+        };
+        msgq_head =
+            gsp_transport::write_ring_pages(&mut msgq, GSP_RING_PAGES, msgq_head, &frame[..flen])
+                .unwrap();
+        host.set_reg(msgq_head_reg(0).unwrap(), msgq_head);
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            seq6 + 1,
+            0,
+            &cur_params,
+        );
+        let mut p6 = [0u8; 4500];
+        let r6 = eng.rm_control_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            0x2080_0102,
+            &mut p6,
+        );
+        assert_eq!(r6, Err((NvStatus(0x25), true)));
+    }
+
+    #[test]
+    fn late_reply_evicted_from_stale_ring_is_skipped_by_older_sequence() {
+        let mut host = MockGspHost::new();
+        let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 2);
+        let mut cmdq = [0u8; GSP_RING_BYTES];
+        let mut msgq = [0u8; GSP_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut tx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut msgq_head = 0u32;
+
+        // 9 consecutive timeouts (seq 0..=8) evict seq 0 from the 8-slot stale_requests ring.
+        for _ in 0..9 {
+            let mut p = [0u8; 4];
+            let r = eng.rm_control_staged(
+                &mut host,
+                &mut cmdq,
+                &mut msgq,
+                &mut scratch,
+                &mut tx_buf,
+                &mut rx_buf,
+                0xc1d0_0001,
+                0x10,
+                nv_rs_core::gpu_nice::CMD_TSG_SET_INTERLEAVE_LEVEL,
+                &mut p,
+            );
+            assert_eq!(r, Err((NvStatus(0x65), true)));
+            host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+        }
+
+        let mut late_params = [0u8; RM_CONTROL_HEADER_BYTES + 4];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x10,
+            cmd: nv_rs_core::gpu_nice::CMD_TSG_SET_INTERLEAVE_LEVEL,
+            status: 0,
+            params_size: 4,
+        }
+        .encode(&[0u8; 4], &mut late_params)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            0,
+            0,
+            &late_params,
+        );
+
+        let mut cur_params = [0u8; RM_CONTROL_HEADER_BYTES + 8];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x10,
+            cmd: nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            status: 0,
+            params_size: 8,
+        }
+        .encode(&1024u64.to_le_bytes(), &mut cur_params)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            9,
+            0,
+            &cur_params,
+        );
+
+        let mut p_cur = [0u8; 8];
+        let r_cur = eng.rm_control_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            &mut p_cur,
+        );
+        assert_eq!(r_cur, Ok(NvStatus::OK));
+    }
+
+    #[test]
+    fn legacy_object_table_removes_descendant_tsg_and_subdevice_on_parent_free() {
+        let mut tbl = LegacyObjectTable::<32>::new();
+        let client_a = 0xc1d0_0001;
+        let client_b = 0xc1d0_0002;
+
+        // Client A: device 0x8001 -> subdevice 0x2080, TSG 0xa001 -> channel 0xc501 -> GR 0xc5c1.
+        tbl.record(client_a, client_a, 0x8001, 0x0080);
+        tbl.record(client_a, 0x8001, 0x2080, 0x2080);
+        tbl.record(client_a, 0x8001, 0xa001, 0xa06c);
+        tbl.record(client_a, 0xa001, 0xc501, 0xc56f);
+        tbl.record(client_a, 0xc501, 0xc5c1, 0xc5c0);
+
+        // Client A sibling device 0x8002 -> TSG 0xa002; Client B same handle 0x2080.
+        tbl.record(client_a, client_a, 0x8002, 0x0080);
+        tbl.record(client_a, 0x8002, 0xa002, 0xa06c);
+        tbl.record(client_b, client_b, 0x8001, 0x0080);
+        tbl.record(client_b, 0x8001, 0x2080, 0x2080);
+
+        let mut removed = [0u32; 8];
+        let mut n = 0usize;
+        tbl.remove_subtree(client_a, 0x8001, |obj, _| {
+            removed[n] = obj;
+            n += 1;
+        });
+        assert_eq!(n, 5);
+        for expected in [0x8001, 0x2080, 0xa001, 0xc501, 0xc5c1] {
+            assert!(removed[..n].contains(&expected));
+        }
+
+        // Sibling device's TSG and Client B's subdevice remain tracked.
+        let mut sib_removed = [0u32; 4];
+        let mut sn = 0usize;
+        tbl.remove_subtree(client_a, 0x8002, |obj, _| {
+            sib_removed[sn] = obj;
+            sn += 1;
+        });
+        assert_eq!(&sib_removed[..sn], &[0x8002, 0xa002]);
+
+        let mut b_removed = [0u32; 4];
+        let mut bn = 0usize;
+        tbl.remove_subtree(client_b, 0x2080, |obj, _| {
+            b_removed[bn] = obj;
+            bn += 1;
+        });
+        assert_eq!(&b_removed[..bn], &[0x2080]);
+    }
+
+    #[test]
+    fn evicted_multipart_late_reply_and_continuations_are_discarded() {
+        let mut host = MockGspHost::new();
+        let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 2);
+        let mut cmdq = [0u8; GSP_RING_BYTES];
+        let mut msgq = [0u8; GSP_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut tx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut msgq_head = 0u32;
+
+        // 9 consecutive timeouts (seq 0..=8) evict seq 0 from the 8-slot stale_requests ring.
+        for _ in 0..9 {
+            let mut p = [0u8; 4];
+            let r = eng.rm_control_staged(
+                &mut host,
+                &mut cmdq,
+                &mut msgq,
+                &mut scratch,
+                &mut tx_buf,
+                &mut rx_buf,
+                0xc1d0_0001,
+                0x10,
+                nv_rs_core::gpu_nice::CMD_TSG_SET_INTERLEAVE_LEVEL,
+                &mut p,
+            );
+            assert_eq!(r, Err((NvStatus(0x65), true)));
+            host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+        }
+
+        // Request 0's late reply arrives as a 2-packet multipart reply (primary @ seq 0 +
+        // CONTINUATION_RECORD @ seq 1), followed by Request 9's valid reply @ seq 9.
+        let big_late = [0x5au8; 4500];
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            0,
+            0,
+            &big_late,
+        );
+        let mut cur_params = [0u8; RM_CONTROL_HEADER_BYTES + 8];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x10,
+            cmd: nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            status: 0,
+            params_size: 8,
+        }
+        .encode(&1024u64.to_le_bytes(), &mut cur_params)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            9,
+            0,
+            &cur_params,
+        );
+
+        let mut p_cur = [0u8; 8];
+        let r_cur = eng.rm_control_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x10,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            &mut p_cur,
+        );
+        assert_eq!(r_cur, Ok(NvStatus::OK));
+        assert_eq!(u64::from_le_bytes(p_cur), 1024);
+    }
+
+    #[test]
+    fn legacy_object_table_capacity_and_for_each_subtree() {
+        let mut tbl = LegacyObjectTable::<4>::new();
+        let client = 0xc1d0_0010;
+        assert!(tbl.has_slot_for(client, 0x8001));
+        assert!(tbl.record(client, client, 0x8001, 0x0080));
+        assert!(tbl.record(client, 0x8001, 0xa001, 0xa06c));
+        assert!(tbl.record(client, 0xa001, 0xc501, 0xc56f));
+        assert!(tbl.record(client, 0xc501, 0xc5c1, 0xc5c0));
+        // Table is now full: new object has no slot, existing object update still allowed.
+        assert!(!tbl.has_slot_for(client, 0x9999));
+        assert!(!tbl.record(client, 0x8001, 0x9999, 0xa06c));
+        assert!(tbl.has_slot_for(client, 0xa001));
+        assert!(tbl.record(client, 0x8001, 0xa001, 0xa06c));
+
+        // Non-destructive subtree traversal visits all 4 objects while keeping them live.
+        let mut visited = [0u32; 4];
+        let mut vn = 0usize;
+        tbl.for_each_subtree(client, 0x8001, |obj, _| {
+            visited[vn] = obj;
+            vn += 1;
+        });
+        assert_eq!(vn, 4);
+        for expected in [0x8001, 0xa001, 0xc501, 0xc5c1] {
+            assert!(visited[..vn].contains(&expected));
+        }
+
+        // Leaf removal frees one slot without touching ancestors.
+        let mut leaf_removed = [0u32; 4];
+        let mut ln = 0usize;
+        tbl.remove_subtree(client, 0xc5c1, |obj, _| {
+            leaf_removed[ln] = obj;
+            ln += 1;
+        });
+        assert_eq!(&leaf_removed[..ln], &[0xc5c1]);
+        assert!(tbl.has_slot_for(client, 0x9999));
+    }
+
+    #[test]
+    fn rm_free_staged_distinguishes_unpublished_vs_published_timeout() {
+        let mut host = MockGspHost::new();
+        let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 2);
+        let mut cmdq = [0u8; GSP_RING_BYTES];
+        let mut msgq = [0u8; GSP_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut tx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+
+        // Ring full -> pre-publication failure (published == false).
+        let full_tail = (eng.indices.tx_head + 1) % eng.indices.ring_pages;
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, full_tail);
+        let res_unpub = eng.rm_free_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x8001,
+        );
+        assert_eq!(res_unpub, Err((NvStatus(0x1a), false)));
+
+        // Ring open, no reply -> post-publication timeout (published == true, 0x65).
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+        let res_pub_to = eng.rm_free_staged(
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_0001,
+            0x8001,
+        );
+        assert_eq!(res_pub_to, Err((NvStatus(0x65), true)));
     }
 }

@@ -34,6 +34,7 @@ pub mod gpu;
 pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
+pub mod pid_info;
 pub mod providers;
 pub mod server;
 pub mod slab;
@@ -45,6 +46,8 @@ pub mod vaspace;
 mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_tests;
+#[cfg(test)]
+mod fuzz_tests;
 #[cfg(test)]
 mod gpu_tests;
 #[cfg(test)]

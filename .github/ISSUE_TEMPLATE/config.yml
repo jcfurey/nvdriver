@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GPU Support Matrix & Verified Parity
+    url: https://github.com/nvdriver/nvdriver/blob/master/docs/PARITY_AND_UNLOCKS.md
+    about: Check current architecture status and verified workloads before opening an issue.
+  - name: Kernel Compatibility Notes
+    url: https://github.com/nvdriver/nvdriver/blob/master/docs/KERNEL_COMPAT.md
+    about: Check kernel version guards and build requirements.

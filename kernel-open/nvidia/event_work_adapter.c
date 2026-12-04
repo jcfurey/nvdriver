@@ -66,7 +66,7 @@ int nv_rs_event_work_enqueue(struct nv_rs_event_work *owner)
 int nv_rs_event_work_close(struct nv_rs_event_work *owner)
 {
  unsigned long flags;
- if(!owner)return -EINVAL;
+ if(!owner||!event_queue)return -EINVAL;
  if(!process_context())return -EWOULDBLOCK;
  /* Joining this ordered domain from one of its own callbacks deadlocks, even
   * when closing a different event whose message is queued behind that callback. */

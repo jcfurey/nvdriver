@@ -57,13 +57,17 @@ import json
 from pathlib import Path
 import sys
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_pmu_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
 from unicorn import UcError
 
 HERE = Path(__file__).resolve()
 FBQ = HERE.with_name("check_gpu_pmu_fbq_binary.py")
 _text = FBQ.read_text()
 _end = "# ------------------------------------------------------------------- INIT"
-assert _end in _text
+require(_end in _text)
 __file__ = str(FBQ)
 exec(compile(_text[:_text.index(_end)], str(FBQ), "exec"), globals())  # noqa: S102
 __file__ = str(HERE)
@@ -130,7 +134,7 @@ def reset_sequence(a, low):
     """The reset a failed detach ends with.  With the Falcon running it is the
     hold and release sequence tools/check_gpu_acr_unload_binary.py executes
     (halt request, engine reset); here only the call is recorded."""
-    assert a[1] == PMU + 0xa00
+    require(a[1] == PMU + 0xa00)
     emit("rst")
     return 0
 
@@ -322,8 +326,8 @@ def init_through_service(label, raw, tail=0):
         # the message queue's functions (queue table +1a0) are bound by the
         # INIT handler only: the call through +1a8 goes to address 0
         table = pointer(pointer(F_PMU + 0x610) + 0x48)
-        assert pointer(table + 0x1a8) == 0 and cpu.reg_read(UC_X86_REG_RIP) == 0, hex(table)
-        assert trace[-1] == "w:10a004:40", trace
+        require(pointer(table + 0x1a8) == 0 and cpu.reg_read(UC_X86_REG_RIP) == 0, hex(table))
+        require(trace[-1] == "w:10a004:40", trace)
         status = "fault"
     finish("I", f"{label} tail={tail:x} head={(tail + 1) % 16:x} msgs="
            + (f"{MSGQ:x}={raw.hex()}" if raw else "-"), status,
@@ -331,7 +335,7 @@ def init_through_service(label, raw, tail=0):
     return status
 
 
-assert init_through_service("init", init_message()) == 0x40
+require(init_through_service("init", init_message()) == 0x40)
 for changes in (dict(status=3), dict(unit=0xe), dict(kind=1), dict(offset=0x400, size=0x1000)):
     init_through_service("init", init_message(**changes))
 init_through_service("init-tail", None, tail=1)
@@ -393,11 +397,11 @@ def sweep():
             handlers = [token for token in trace if token.startswith("h:")]
             name = handlers[0].split(":")[1] if handlers else "-"
             expected = EVENT_FUNCTIONS.get(unit << 8 | kind)
-            assert (expected[3:9] if expected else "-") == name, (unit, kind, name)
+            require((expected[3:9] if expected else "-") == name, (unit, kind, name))
             seen[unit << 8 | kind] = name
             finish("K", f"unit={unit:x} type={kind:x} msg={raw.hex()}", status,
                    f"handler={name} " + snapshot_fields().split()[3])
-    assert sum(1 for name in seen.values() if name != "-") == len(EVENT_FUNCTIONS)
+    require(sum(1 for name in seen.values() if name != "-") == len(EVENT_FUNCTIONS))
 
 
 sweep()
@@ -437,8 +441,8 @@ def rpc_case(prefix, payload, queue, plan, checks=(), fresh=True, limit=False):
 
 
 RPC = bytes([0, 0x0a, 2, 0]) + bytes(range(0x14))
-assert rpc_case("reply", RPC, 1, [(1, [reply(1, 1)])], checks=(0,) * 4) == 0
-assert rpc_case("reply-high", RPC, 0, [(1, [reply(0, 1)])], checks=(0,) * 4) == 0
+require(rpc_case("reply", RPC, 1, [(1, [reply(1, 1)])], checks=(0,) * 4) == 0)
+require(rpc_case("reply-high", RPC, 0, [(1, [reply(0, 1)])], checks=(0,) * 4) == 0)
 rpc_case("reply-pass-3", RPC, 1, [(3, [reply(1, 1)])], checks=(0,) * 6)
 rpc_case("event-then-reply", RPC, 1, [(1, [event(), reply(1, 2)])], checks=(0,) * 4)
 rpc_case("reply-then-event", RPC, 1, [(1, [reply(1, 1), event(number=2)])], checks=(0,) * 4)
@@ -464,8 +468,8 @@ start()
 number = 1
 for index in range(18):
     queue = index % 3 == 0
-    assert rpc_case("mixed", RPC, int(queue), [(1, [reply(int(queue), number)])],
-                    checks=(0,) * 4, fresh=False) == 0
+    require(rpc_case("mixed", RPC, int(queue), [(1, [reply(int(queue), number)])],
+                    checks=(0,) * 4, fresh=False) == 0)
     number += 1
 
 
@@ -489,11 +493,11 @@ def falcon_case(prefix, falcon, plan, checks=(), fresh=True):
 
 
 # first open: region and SEC2, FECS, GPCCS, with an event before and between
-assert falcon_case("first-open", 7, [(1, [event(), reply(1, 2)]), (2, [reply(1, 3)])],
-                   checks=(0,) * 8) == 0
-assert falcon_case("first-open", 2, [(1, [reply(1, 4), event(number=5, b5=0x13, b6=4)])],
-                   checks=(0,) * 8, fresh=False) == 0
-assert falcon_case("first-open", 3, [(1, [reply(1, 6)])], checks=(0,) * 8, fresh=False) == 0
+require(falcon_case("first-open", 7, [(1, [event(), reply(1, 2)]), (2, [reply(1, 3)])],
+                   checks=(0,) * 8) == 0)
+require(falcon_case("first-open", 2, [(1, [reply(1, 4), event(number=5, b5=0x13, b6=4)])],
+                   checks=(0,) * 8, fresh=False) == 0)
+require(falcon_case("first-open", 3, [(1, [reply(1, 6)])], checks=(0,) * 8, fresh=False) == 0)
 falcon_case("plain", 7, [(1, [reply(1, 1)]), (2, [reply(1, 2)])], checks=(0,) * 8)
 
 
@@ -531,7 +535,7 @@ def unload_case(label, plan, checks=(), state_word=4, flags=0, gpu=(), pmu=(), l
 
 
 DETACHED = dict(unit=0xf, b5=0xf, b6=1)
-assert unload_case("ready", [(1, [reply(0, 1)])], checks=(0,) * 4) == 0
+require(unload_case("ready", [(1, [reply(0, 1)])], checks=(0,) * 4) == 0)
 unload_case("ready-flags", [(1, [reply(0, 1)])], checks=(0,) * 4, flags=1)
 unload_case("ready-late-reply", [(3, [reply(0, 1)])], checks=(0,) * 6)
 unload_case("ready-event-first", [(1, [event(), reply(0, 2)])], checks=(0,) * 4)
@@ -550,9 +554,10 @@ unload_case("not-initialised", [], state_word=2,
             checks=(0,) * 4)
 unload_case("pmu-9a2", [], pmu=((0x9a2, 1),))
 
+CHECK_MODE = "--check" in sys.argv
 out = ROOT / "target/gpu-stage"
 oracle = "\n".join(rows) + "\n"
-(out / "original-pmu-service.txt").write_text(oracle)
+write_or_check_text(out / "original-pmu-service.txt", oracle, check=CHECK_MODE)
 report = {
     "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,
     "environment": "tools/check_gpu_pmu_fbq_binary.py setup; interrupt passes enter _nv052477rm",
@@ -563,5 +568,5 @@ report = {
     "scope": "Original GV100 PMU interrupt service entry, message reader checks, event "
              "dispatch, requests on both command queues with the service in the wait, and "
              "the class's Unload. The firmware side is a fixture; no hardware executed."}
-(ROOT / "reports/gpu-pmu-service-original.json").write_text(json.dumps(report, indent=2) + "\n")
+write_or_check_json(ROOT / "reports/gpu-pmu-service-original.json", report, check=CHECK_MODE)
 print(f"{len(rows)} original PMU service cases {counts}; oracle sha256 {report['oracle_sha256']}")

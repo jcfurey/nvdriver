@@ -5,6 +5,7 @@ pub enum Architecture {
     Maxwell,
     Pascal,
     Volta,
+    VoltaIntegrated,
     Turing,
     Ampere,
     Hopper,
@@ -31,7 +32,7 @@ impl Architecture {
                 page_sizes: &[K4, K64, K128],
                 format: 1,
             },
-            Self::Pascal | Self::Volta | Self::Turing => Capability {
+            Self::Pascal | Self::Volta | Self::VoltaIntegrated | Self::Turing => Capability {
                 va_bits: 49,
                 page_sizes: &[K4, K64, M2],
                 format: 2,
@@ -108,6 +109,7 @@ fn address_bits(arch: Architecture, ap: Aperture) -> u8 {
             Architecture::Volta | Architecture::Turing | Architecture::Ampere,
             Aperture::Video | Aperture::Peer(_),
         ) => 47,
+        (Architecture::VoltaIntegrated, _) => 40,
         (
             Architecture::Hopper | Architecture::Blackwell | Architecture::BlackwellIntegrated,
             Aperture::Video,
@@ -128,11 +130,18 @@ pub fn encode_pte(arch: Architecture, p: Pte, page: u64) -> Result<u64, Error> {
     if p.address > mask(address_bits(arch, p.aperture)) {
         return Err(Error::AddressWidth);
     }
-    if matches!(p.aperture,Aperture::Peer(n) if n>7) {
+    if matches!(p.aperture,Aperture::Peer(n) if n>7)
+        || (arch == Architecture::VoltaIntegrated
+            && !matches!(
+                p.aperture,
+                Aperture::SystemCoherent | Aperture::SystemNonCoherent
+            ))
+    {
         return Err(Error::InvalidAperture);
     }
     if arch.capability().format != 3
-        && (p.access_counters_disabled || p.aperture == Aperture::SystemNonCoherent)
+        && (p.access_counters_disabled
+            || (p.aperture == Aperture::SystemNonCoherent && arch != Architecture::VoltaIntegrated))
     {
         return Err(Error::UnsupportedFlags);
     }
@@ -158,7 +167,7 @@ pub fn encode_pte(arch: Architecture, p: Pte, page: u64) -> Result<u64, Error> {
                 | ((ro as u64) << 63)
         }
         2 => {
-            let address = if ap == 2 {
+            let address = if ap >= 2 {
                 a << 8
             } else {
                 ((a & mask(25)) << 8) | ((a >> 25) << 36) | (peer << 33)
@@ -583,6 +592,11 @@ pub mod bar2;
 
 pub mod bar1_setup;
 pub mod bar2_setup;
+pub mod gp106;
+pub mod gp106_bar2_tables;
+pub mod gp106_bootstrap;
+pub mod gp106_sec2;
+pub mod gp106_sec2_remove;
 pub mod placement;
 
 pub mod rm_tlb;

@@ -5,6 +5,8 @@ mod clock;
 mod dma;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
+#[path = "../../src/nvidia/kernel/pci.rs"]
+mod pci;
 #[path = "../../src/nvidia/kernel/timer.rs"]
 mod timer;
 use core::{
@@ -43,18 +45,14 @@ unsafe extern "C" fn destroy(raw: *mut c_void) {
     }
 }
 unsafe extern "C" fn retry(_: *mut c_void) {
-    unsafe { panic!("unexpected retry") }
+    panic!("unexpected retry")
 }
 unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
-    unsafe {
-        assert_eq!(LOCKED.swap(1, Ordering::SeqCst), 0);
-        0
-    }
+    assert_eq!(LOCKED.swap(1, Ordering::SeqCst), 0);
+    0
 }
 unsafe extern "C" fn unlock(_: *mut c_void) {
-    unsafe {
-        assert_eq!(LOCKED.swap(0, Ordering::SeqCst), 1);
-    }
+    assert_eq!(LOCKED.swap(0, Ordering::SeqCst), 1);
 }
 unsafe fn prepare() -> (*mut gpu::KernelGpu, gpu::GpuLease) {
     unsafe {

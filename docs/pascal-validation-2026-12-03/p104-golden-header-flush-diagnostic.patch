@@ -1,0 +1,44 @@
+diff --git a/src/nvidia/kernel/gp107_firmware.rs b/src/nvidia/kernel/gp107_firmware.rs
+index 3c84d92e..ff0b8887 100644
+--- a/src/nvidia/kernel/gp107_firmware.rs
++++ b/src/nvidia/kernel/gp107_firmware.rs
+@@ -1540,6 +1540,9 @@ fn verify_context_transfer(
+         if aperture.read(channel.data + 0x1c)? != 1 {
+             return Err(-5);
+         }
++        if direct {
++            flush_p104_golden_header(aperture.guard)?;
++        }
+         graphics.initialize_context(
+             aperture.guard, GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64, trace.as_mut(),
+         )?;
+@@ -1567,6 +1570,29 @@ fn verify_context_transfer(
+     result
+ }
+
++/// Nouveau finishes the signed golden header with nvkm_done(): GP104's
++/// nv50 instmem release flushes BAR before grctx->main replays sw_ctx.
++#[inline(never)]
++fn flush_p104_golden_header(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
++    use crate::gp107_gr::valid_trace_word;
++
++    const BAR_FLUSH: u32 = 0x070000;
++    guard.write(BAR_FLUSH, 1)?;
++    let status = Cell::new(0);
++    wait_register(guard, BAR_FLUSH, |value| {
++        status.set(value);
++        !valid_trace_word(value) || value & 2 == 0
++    })?;
++    let status = status.get();
++    let pci = guard.pci_token();
++    if !valid_trace_word(status) {
++        unsafe { nv_rs_bringup_note(pci, 0x4c47_0328, status) };
++        return Err(-5);
++    }
++    unsafe { nv_rs_bringup_note(pci, 0x4c47_0327, 1) };
++    Ok(())
++}
++
+ /// Exercise a real GR operation using a private copy of the saved MAIN image.
+ /// The second instance reuses the scratch VMM, keeping its global buffer VAs
+ /// unchanged. The transaction owns both instances and preempts their shared

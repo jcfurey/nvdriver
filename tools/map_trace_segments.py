@@ -29,6 +29,7 @@ import argparse
 from collections import Counter, OrderedDict
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -43,8 +44,10 @@ FULL_TRACE = ROOT / "reports/original-mmiotrace-b3-first/mmiotrace.txt"
 REPORT = ROOT / "reports/original-trace-b3-segment-map.json"
 RUST = ROOT / "src/nvidia/src"
 PACK = ROOT / "reports/gv100-firmware-pack.json"
-SYMBOLS = Path("/home/geodd/nvidia-driver/analysis-580.178.04/decompiled/kernel-rm-all/"
-               "original-symbol-export-map.jsonl")
+SYMBOLS = (
+    Path(os.environ.get("NV_RS_ANALYSIS_ROOT", "/home/geodd/nvidia-driver/analysis-580.178.04"))
+    / "decompiled/kernel-rm-all/original-symbol-export-map.jsonl"
+)
 FIRST_LINE = 198   # the brief says 199; line 198 is the read half of the same rewrite
 BAR1 = (0x39a000000000, 0x39a7ffffffff)
 BAR2 = (0x39a800000000, 0x39a801ffffff)   # PCI resource 3
@@ -1017,7 +1020,11 @@ def main():
         if not REPORT.exists():
             print("report is missing", file=sys.stderr)
             return 1
-        stored = json.loads(REPORT.read_text())
+        try:
+            stored = json.loads(REPORT.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            print(f"failed to read stored report: {error}", file=sys.stderr)
+            return 1
         fresh = json.loads(text)
         if stored != fresh:
             # Core sources change independently of the transcript: a moved citation is
@@ -1031,7 +1038,8 @@ def main():
             print("note: symbol citations in src/nvidia/src changed since the report was written")
         print(f"{REPORT.relative_to(ROOT)}: {len(report['segments'])} segments, up to date")
     else:
-        REPORT.write_text(text)
+        REPORT.parent.mkdir(parents=True, exist_ok=True)
+        REPORT.write_text(text, encoding="utf-8")
         print(f"wrote {REPORT.relative_to(ROOT)}: {len(report['segments'])} segments")
     return 0
 

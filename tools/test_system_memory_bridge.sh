@@ -4,7 +4,15 @@ TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$TASK_ROOT"
 TASK_OUT="$TASK_ROOT/target/system-memory-bridge"
 mkdir -p "$TASK_OUT"
-RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
+if [ -z "${RUSTC:-}" ]; then
+    if RUSTC=$(command -v rustc 2>/dev/null); then
+        :
+    elif [ -n "${CARGO_HOME:-}" ] && [ -x "$CARGO_HOME/bin/rustc" ]; then
+        RUSTC="$CARGO_HOME/bin/rustc"
+    else
+        RUSTC="$HOME/.cargo/bin/rustc"
+    fi
+fi
 cc -std=c11 -Wall -Wextra -Werror -DNV_RS_COPY_HOST_FIXTURE -Itests/dma-mock -c kernel-open/nvidia/memory_copy.c -o "$TASK_OUT/c-owner-copy.o"
 cc -std=c11 -Wall -Wextra -Werror -pthread -Itests/dma-mock -c tests/dma-mock/system_memory_ffi.c -o "$TASK_OUT/c-adapter.o"
 "$RUSTC" --edition=2024 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"

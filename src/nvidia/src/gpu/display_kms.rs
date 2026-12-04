@@ -18,9 +18,12 @@ pub const NV_PDISP_FE_EVT_EN_HEAD_TIMING_BASE: u32 = 0x0061_1a00;
 pub const HEAD_TIMING_LAST_DATA_BIT: u32 = 1 << 0; // vblank / end-of-active-scanout
 pub const HEAD_TIMING_RG_LINE_A_BIT: u32 = 1 << 1;
 
-/// `NVDisplay` Core channel pushbuffer PUT register (`NV_UDISP_FE_CHN_ASSY_BASEADR_CORE`).
-pub const NV_PDISP_CORE_PUT: u32 = 0x0064_0000;
-pub const NV_PDISP_CORE_GET: u32 = 0x0064_0004;
+/// `NVDisplay` Core channel pushbuffer PUT/GET registers (`_nv040100rm`: `0x0068_0000`).
+pub const NV_PDISP_CORE_PUT: u32 = 0x0068_0000;
+pub const NV_PDISP_CORE_GET: u32 = 0x0068_0004;
+/// Legacy EVO (Maxwell/Pascal) Core channel pushbuffer PUT/GET (`_nv040098rm`: `0x0064_0000`).
+pub const NV_PDISP_EVO_CORE_PUT: u32 = 0x0064_0000;
+pub const NV_PDISP_EVO_CORE_GET: u32 = 0x0064_0004;
 
 /// Decoded preferred display mode from a verified 128-byte EDID 1.4 block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,16 +68,21 @@ pub fn parse_edid_preferred_mode(edid: &[u8; EDID_BLOCK_BYTES]) -> Result<EdidMo
     let hblank = (edid[57] as u16) | (((edid[58] as u16) & 0x0f) << 8);
     let vactive = (edid[59] as u16) | (((edid[61] as u16) & 0xf0) << 4);
     let vblank = (edid[60] as u16) | (((edid[61] as u16) & 0x0f) << 8);
+    if hactive == 0 || vactive == 0 {
+        return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
+    }
 
-    let htotal = (hactive as u32).saturating_add(hblank as u32);
-    let vtotal = (vactive as u32).saturating_add(vblank as u32);
+    let htotal = u64::from(hactive) + u64::from(hblank);
+    let vtotal = u64::from(vactive) + u64::from(vblank);
     let pixels_per_frame = htotal.saturating_mul(vtotal);
-    let refresh_hz = pixel_clock_khz
+    if pixels_per_frame == 0 {
+        return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
+    }
+    let refresh_hz = (u64::from(pixel_clock_khz)
         .saturating_mul(1000)
         .saturating_add(pixels_per_frame / 2)
-        .checked_div(pixels_per_frame)
-        .map(|v| v as u16)
-        .unwrap_or(60);
+        / pixels_per_frame)
+        .min(u64::from(u16::MAX)) as u16;
 
     Ok(EdidMode {
         manufacturer_id,
@@ -99,6 +107,9 @@ pub fn set_head_vblank_irq(
     }
     let reg = NV_PDISP_FE_EVT_EN_HEAD_TIMING_BASE + (head as u32) * 4;
     let cur = io.read32(reg)?;
+    if cur == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
     let next = if enable {
         cur | HEAD_TIMING_LAST_DATA_BIT
     } else {
@@ -114,6 +125,9 @@ pub fn service_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus> {
     for head in 0u8..4 {
         let stat_reg = NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE + (head as u32) * 4;
         let stat = io.read32(stat_reg)?;
+        if stat == u32::MAX {
+            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+        }
         if (stat & HEAD_TIMING_LAST_DATA_BIT) != 0 {
             io.write32(stat_reg, HEAD_TIMING_LAST_DATA_BIT)?;
             fired |= 1u8 << head;
@@ -202,5 +216,25 @@ mod tests {
         assert_eq!(regs.stat[0], 0);
         commit_core_flip(&mut regs, 0x40).unwrap();
         assert_eq!(regs.put, 0x40);
+        assert_eq!(NV_PDISP_CORE_PUT, 0x0068_0000);
+        assert_eq!(NV_PDISP_EVO_CORE_PUT, 0x0064_0000);
+    }
+
+    #[test]
+    fn edid_rejects_zero_active_timing_and_vblank_detects_lost_gpu() {
+        let mut edid = [0u8; EDID_BLOCK_BYTES];
+        edid[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        edid[54..56].copy_from_slice(&14850u16.to_le_bytes()); // non-zero pclk, 0x0 active
+        let sum: u8 = edid[..127].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        edid[127] = 0u8.wrapping_sub(sum);
+        assert_eq!(parse_edid_preferred_mode(&edid), Err(NvStatus(0x25)));
+
+        let mut lost = MockDispRegs {
+            stat: [u32::MAX; 4],
+            en: [u32::MAX; 4],
+            put: 0,
+        };
+        assert_eq!(service_vblank_irqs(&mut lost), Err(NvStatus(0x0f)));
+        assert_eq!(set_head_vblank_irq(&mut lost, 0, true), Err(NvStatus(0x0f)));
     }
 }

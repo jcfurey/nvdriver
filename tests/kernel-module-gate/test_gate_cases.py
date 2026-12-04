@@ -202,6 +202,36 @@ def observed_printing(fixture, object_path):
 
 
 class KernelModuleGate(unittest.TestCase):
+    @unittest.skipUnless(any(os.access(p, os.X_OK) for p in ("/usr/sbin/modinfo", "/sbin/modinfo")),
+                         "needs kmod's modinfo in a standard administration directory")
+    def test_modinfo_outside_user_path(self):
+        # Use a real ELF module-info section, without loading a module. A normal
+        # user PATH may contain binutils but omit /sbin and /usr/sbin (#57).
+        obj = case_object("defined-exports")
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            module = directory / "fixture.ko"
+            subprocess.run(["as", "-o", str(module)], input=
+                           '.section .modinfo,"a"\n.asciz "name=nvidia_rs"\n',
+                           text=True, check=True)
+            for tool in ("readelf", "objdump", "nm"):
+                (directory / tool).symlink_to(shutil.which(tool))
+            env = dict(os.environ, PATH=str(directory), NV_RS_KERNEL_IBT="0")
+            args = [sys.executable, str(CHECKER), str(obj), str(module)]
+            result = subprocess.run(args, capture_output=True, text=True, env=env)
+            self.assertNotIn("Traceback", result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(report["checks"]["distinct_diagnostic_module_name"])
+            self.assertTrue(report["checks"]["no_PCI_aliases"])
+            # A caller-provided modinfo must take precedence over the fallback.
+            wrapper = directory / "modinfo"
+            wrapper.write_text(f"#!{sys.executable}\nimport sys\n"
+                               "print('different_name' if sys.argv[2] == 'name' else '')\n")
+            wrapper.chmod(0o755)
+            result = subprocess.run(args, capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(json.loads(result.stdout)["checks"]["distinct_diagnostic_module_name"])
+
     def test_localized_binutils_preserve_gate_results(self):
         # Real binutils process real ELF fixtures. Translate only their headings
         # when the caller requests a foreign locale, so this regression does not
@@ -319,6 +349,54 @@ class KernelModuleGate(unittest.TestCase):
             self.assertEqual(rule(report), dict(resolves=True, unresolved=0, ambiguous=0, recorded=1,
                                                 not_entry_pad=0, endbr_rule=True, exports=True, duplicate=1))
             CASES_RUN.append("reserved-st_shndx")
+
+    def test_make_modules_passes_kbuild_config_to_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            repo = work / "repo"
+            (repo / "tools").mkdir(parents=True)
+            (repo / "kernel-open").mkdir()
+            (repo / "src/nvidia").mkdir(parents=True)
+            for path in ("Makefile", "utils.mk", "version.mk", "tools/timer-timeout-build-product.py"):
+                shutil.copyfile(ROOT / path, repo / path)
+
+            # Exercise the real modules recipe without compiling or loading a module.
+            (repo / "src/nvidia/Makefile").write_text("all:\n\t@:\n", encoding="utf-8")
+            (repo / "tools/check_kernel_module.py").write_text(
+                "import os\n"
+                "from pathlib import Path\n"
+                "config = Path(os.environ['KERNEL_OUTPUT']) / '.config'\n"
+                "Path('kernel-open/audited.config').write_bytes(config.read_bytes())\n",
+                encoding="utf-8",
+            )
+
+            source_config = b"CONFIG_X86_KERNEL_IBT=y\n"
+            output_config = b"# CONFIG_X86_KERNEL_IBT is not set\n"
+            for directory, config in (("kernel-source", source_config), ("kernel-output", output_config)):
+                kernel = work / directory
+                kernel.mkdir()
+                (kernel / ".config").write_bytes(config)
+                (kernel / "Makefile").write_text(
+                    'modules:\n\t@cp .config "$(M)/built-with.config"\n', encoding="utf-8"
+                )
+
+            env = {"PATH": os.environ["PATH"], "HOME": tmp}
+            cases = (
+                (("KERNEL_SOURCES=kernel-source",), source_config),
+                (("KDIR=kernel-source", "SYSOUT=kernel-output"), output_config),
+            )
+            for options, config in cases:
+                with self.subTest(options=options):
+                    result = subprocess.run(
+                        ["make", "-f", str(repo / "Makefile"), "modules", *options],
+                        cwd=work,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((repo / "kernel-open/built-with.config").read_bytes(), config)
+                    self.assertEqual((repo / "kernel-open/audited.config").read_bytes(), config)
 
     def test_default_validation_requires_the_module(self):
         # A run that is not object-only must fail on a missing module rather than report green with

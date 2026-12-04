@@ -11,17 +11,21 @@ Exports `run_checks()` returning a list of `{"name": str, "passed": bool, "diffs
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import hmac
 import json
 import struct
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
 
-from rmapi_binary_emulator import Emulator  # noqa: E402
+if TYPE_CHECKING:
+    from rmapi_binary_emulator import Emulator
 
 
 # ---------------------------------------------------------------------------
@@ -577,7 +581,29 @@ def check_gpudirect_rdma_dma_map_oracle(emu: Emulator) -> dict:
     return {"name": "gpudirect_rdma_p2p_dma_map", "passed": len(diffs) == 0, "diffs": diffs}
 
 
+def run_offline_checks() -> list[dict]:
+    """Run pure-Python NIST AES-256-GCM & HMAC-SHA256 reference checks without Unicorn."""
+    diffs: list[str] = []
+    # NIST SP 800-38D Test Case 14 (AES-256-GCM, 16-byte plaintext, empty AAD)
+    key = bytes(32)
+    nonce = bytes(12)
+    pt = bytes(16)
+    ct, tag = rust_model_aes256_gcm(key, nonce, b"", pt, True)
+    expected_ct = bytes.fromhex("cea7403d4d606b6e074ec5d3baf39d18")
+    expected_tag = bytes.fromhex("d0d1c8a799996bf0265b98b5d48ab919")
+    if ct != expected_ct:
+        diffs.append({"case": "nist_tc14_ct", "expected": expected_ct.hex(), "got": ct.hex()})
+    if tag != expected_tag:
+        diffs.append({"case": "nist_tc14_tag", "expected": expected_tag.hex(), "got": tag.hex()})
+    dec, dec_tag = rust_model_aes256_gcm(key, nonce, b"", ct, False)
+    if dec != pt or dec_tag != expected_tag:
+        diffs.append({"case": "nist_tc14_decrypt", "pt_ok": dec == pt, "tag_ok": dec_tag == expected_tag})
+    return [{"name": "csl_aes256_gcm_nist_offline", "passed": not diffs, "diffs": diffs}]
+
+
 def run_checks() -> list[dict]:
+    from rmapi_binary_emulator import Emulator
+
     emu = Emulator()
     install_standard_externals(emu)
     return [
@@ -592,8 +618,19 @@ def run_checks() -> list[dict]:
     ]
 
 
-def main() -> int:
-    results = run_checks()
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Binary & reference oracle for Enterprise Subsystems.")
+    ap.add_argument(
+        "--check-offline",
+        action="store_true",
+        help="Run pure-Python AES-256-GCM reference self-checks without Unicorn",
+    )
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    results = run_offline_checks() if args.check_offline else run_checks()
     passed = sum(1 for r in results if r["passed"])
     total = len(results)
     print(json.dumps({"passed": passed == total, "passed_count": passed, "total": total, "results": results}, indent=2))

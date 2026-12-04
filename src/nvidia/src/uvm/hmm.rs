@@ -81,7 +81,15 @@ impl HmmContext {
         for slot in self.blocks.iter_mut() {
             if let Some(blk) = slot.as_mut() {
                 if blk.va_base == va_base {
-                    blk.residency = target;
+                    blk.residency = match (blk.residency, target) {
+                        (
+                            HmmResidency::ReadDuplicated { gpu_mask: existing },
+                            HmmResidency::ReadDuplicated { gpu_mask: added },
+                        ) => HmmResidency::ReadDuplicated {
+                            gpu_mask: existing | added,
+                        },
+                        (_, next) => next,
+                    };
                     blk.mmu_notifier_seq = seq;
                     blk.dirty = !read_only;
                     return Ok(seq);
@@ -99,7 +107,21 @@ impl HmmContext {
                 return Ok(seq);
             }
         }
-        Err(NvStatus(0x28)) // NV_ERR_INSUFFICIENT_RESOURCES
+        // Recycle an already-evicted Host slot so repeated evictions never wedge HMM.
+        for slot in self.blocks.iter_mut() {
+            if let Some(blk) = slot.as_mut() {
+                if blk.residency == HmmResidency::Host {
+                    *blk = HmmVaBlock {
+                        va_base,
+                        residency: target,
+                        mmu_notifier_seq: seq,
+                        dirty: !read_only,
+                    };
+                    return Ok(seq);
+                }
+            }
+        }
+        Err(NvStatus(0x1a)) // NV_ERR_INSUFFICIENT_RESOURCES
     }
 
     /// Handles Linux `mmu_notifier` `invalidate_range_start`: bumps sequence and evicts
@@ -145,5 +167,26 @@ mod tests {
         assert_eq!(evicted, 1);
         assert_eq!(hmm.blocks[0].unwrap().residency, HmmResidency::Host);
         assert_eq!(hmm.global_notifier_seq, 2);
+    }
+
+    #[test]
+    fn hmm_merges_read_duplication_masks_and_recycles_evicted_host_slots() {
+        let mut hmm = HmmContext::new();
+        hmm.fault_migrate_to_gpu(0x1_0000_0000, 0, true).unwrap();
+        hmm.fault_migrate_to_gpu(0x1_0000_0000, 2, true).unwrap();
+        assert_eq!(
+            hmm.blocks[0].unwrap().residency,
+            HmmResidency::ReadDuplicated {
+                gpu_mask: (1 << 0) | (1 << 2)
+            }
+        );
+
+        // Fill all 32 slots, evict all of them back to Host, and verify new faults succeed.
+        for i in 1u64..32 {
+            hmm.fault_migrate_to_gpu(0x2_0000_0000 + i * 0x20_0000, 0, false)
+                .unwrap();
+        }
+        assert_eq!(hmm.invalidate_range(0, u64::MAX), 32);
+        hmm.fault_migrate_to_gpu(0x9_0000_0000, 1, false).unwrap();
     }
 }

@@ -9,8 +9,8 @@ use nv_rs_abi::NvStatus;
 /// RM class ID for `NV_MEMORY_MULTICAST_FABRIC`.
 pub const CLASS_MEMORY_MULTICAST_FABRIC: u32 = 0x00fd;
 
-/// `NV_ERR_MC_FLA_OFFSET_TABLE_FULL` (mapped to `NV_ERR_INSUFFICIENT_RESOURCES`).
-pub const ERR_MC_FLA_OFFSET_TABLE_FULL: NvStatus = NvStatus(0x28);
+/// `NV_ERR_MC_FLA_OFFSET_TABLE_FULL` (`0x8a` in 580.178.04 `nvstatuscodes.h`).
+pub const ERR_MC_FLA_OFFSET_TABLE_FULL: NvStatus = NvStatus(0x8a);
 
 /// One multicast FLA group entry (`cuMulticastCreate` / `cuMulticastBindMem`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +63,9 @@ impl NvlsMulticastTable {
         {
             return Err(NvStatus(0x1f)); // 2 MiB alignment required for NVLS FLA
         }
+        if self.groups.iter().flatten().any(|grp| grp.handle == handle) {
+            return Err(NvStatus(0x19)); // NV_ERR_INSERT_DUPLICATE_NAME
+        }
         if self.next_fla_offset.saturating_add(size_bytes) > self.fla_window_size {
             return Err(ERR_MC_FLA_OFFSET_TABLE_FULL);
         }
@@ -107,17 +110,33 @@ impl NvlsMulticastTable {
         Err(NvStatus(0x57)) // NV_ERR_OBJECT_NOT_FOUND
     }
 
-    /// Destroys a multicast group and frees its FLA offset table slot.
+    /// Destroys a multicast group, frees its FLA offset table slot, and rewinds
+    /// `next_fla_offset` to the highest still-active watermark (or `0` when empty).
     pub fn destroy_group(&mut self, handle: u32) -> NvStatus {
+        let mut found = false;
+        let mut watermark = 0u64;
         for slot in self.groups.iter_mut() {
             if let Some(grp) = *slot {
                 if grp.handle == handle {
                     *slot = None;
-                    return NvStatus::OK;
+                    found = true;
+                } else {
+                    let end = grp
+                        .mc_fla_base
+                        .saturating_sub(self.fla_window_base)
+                        .saturating_add(grp.size_bytes);
+                    if end > watermark {
+                        watermark = end;
+                    }
                 }
             }
         }
-        NvStatus(0x57)
+        if found {
+            self.next_fla_offset = watermark;
+            NvStatus::OK
+        } else {
+            NvStatus(0x57)
+        }
     }
 }
 
@@ -130,8 +149,18 @@ mod tests {
         let mut tbl = NvlsMulticastTable::default();
         let mc_va = tbl.create_group(0x100, 64 * 1024 * 1024, 2).unwrap();
         assert_eq!(mc_va, 0x4000_0000_0000);
+        // Duplicate handle is rejected with NV_ERR_INSERT_DUPLICATE_NAME (0x19).
+        assert_eq!(
+            tbl.create_group(0x100, 64 * 1024 * 1024, 2),
+            Err(NvStatus(0x19))
+        );
         assert!(!tbl.attach_gpu(0x100, 0, 0x1000_0000).unwrap());
         assert!(tbl.attach_gpu(0x100, 1, 0x2000_0000).unwrap());
         assert_eq!(tbl.destroy_group(0x100), NvStatus::OK);
+        // Destroying the group reclaims its FLA offset watermark back to 0.
+        assert_eq!(
+            tbl.create_group(0x100, 64 * 1024 * 1024, 2).unwrap(),
+            0x4000_0000_0000
+        );
     }
 }

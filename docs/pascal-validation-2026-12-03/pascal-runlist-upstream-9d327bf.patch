@@ -1,0 +1,99 @@
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index 30254caa..54114ea4 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -3991,7 +3991,7 @@ impl Engine for LiveEngine {
+         self.record_channel(channel);
+         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+         let cur = self.rd32(reg);
+-        if self.arch_mode.is_legacy_8b_runlist() {
++        if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
+             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
+         } else {
+             self.wr32(reg, cur | 0x400);
+@@ -4100,7 +4100,14 @@ impl Engine for LiveEngine {
+             let tsg_len = (header[1] & 0xff) as u8;
+             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
+             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
+-            let v1 = legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout);
++            let v1 = if self.arch_mode.is_pascal() {
++                let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
++                    return status::INVALID_ARGUMENT;
++                };
++                words
++            } else {
++                legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout)
++            };
+             self.pramin_write32(base, v1[0]);
+             self.pramin_write32(base + 4, v1[1]);
+             self.runlist_write_pos += 8;
+@@ -4122,7 +4129,14 @@ impl Engine for LiveEngine {
+             // Maxwell & Pascal (`_nv040406rm`): 8-byte CHID runlist entry.
+             // `fifo::single_channel_runlist`: CHID lives in entry[2][11:0].
+             let chid = entry[2] & 0x0fff;
+-            let v1 = legacy_fifo::encode_runlist_channel_v1(chid);
++            let v1 = if self.arch_mode.is_pascal() {
++                let Some(words) = legacy_fifo::encode_pascal_runlist_channel(entry) else {
++                    return status::INVALID_ARGUMENT;
++                };
++                words
++            } else {
++                legacy_fifo::encode_runlist_channel_v1(chid)
++            };
+             self.pramin_write32(base, v1[0]);
+             self.pramin_write32(base + 4, v1[1]);
+             self.runlist_write_pos += 8;
+@@ -4167,6 +4181,13 @@ impl Engine for LiveEngine {
+         if cleared {
+             status::OK
+         } else {
++            if self.arch_mode.is_pascal() {
++                let pending = self.rd32(eng_rl_reg);
++                unsafe {
++                    nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
++                    nv_rs_bringup_note(self.pci, 0x4c47_00df, pending);
++                }
++            }
+             NvStatus(0x65) // NV_ERR_TIMEOUT
+         }
+     }
+diff --git a/src/nvidia/src/gpu/legacy_hal.rs b/src/nvidia/src/gpu/legacy_hal.rs
+index bed1b7d8..2fd78d79 100644
+--- a/src/nvidia/src/gpu/legacy_hal.rs
++++ b/src/nvidia/src/gpu/legacy_hal.rs
+@@ -1716,6 +1716,21 @@ pub mod fifo {
+         [w0, w1]
+     }
+
++    /// Pascal TSG identifier, timeslice and member count share word zero.
++    pub const fn encode_pascal_runlist_tsg(id: u32, length: u8, scale: u8, timeout: u8) -> Option<[u32; 2]> {
++        if id >= 4096 || length >= 64 || scale >= 16 { return None; }
++        let control = (1 << 13) | (scale as u32) << 14 | (timeout as u32) << 18;
++        Some([id | control | (length as u32) << 26, 0])
++    }
++
++    /// Pascal stores the CHID/runqueue and VRAM instance page in separate words.
++    pub const fn encode_pascal_runlist_channel(entry: [u32; 4]) -> Option<[u32; 2]> {
++        if entry[0] & 0x30 != 0 || entry[3] > 0xfff { return None; }
++        let channel = entry[2] & 0xfff;
++        let runqueue = (entry[0] >> 1) & 1;
++        Some([channel | (runqueue << 14), (entry[2] >> 12) | (entry[3] << 20)])
++    }
++
+     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
+     pub const fn encode_runlist_submit_mmio(
+         base_page: u32,
+@@ -2374,6 +2389,13 @@ mod tests {
+         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
+         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
+         assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
++        assert_eq!(fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80), Some([0x2201_2007, 0]));
++        assert_eq!(fifo::encode_pascal_runlist_tsg(7, 64, 0, 0x80), None);
++        assert_eq!(
++            fifo::encode_pascal_runlist_channel([2, 0, 0x3fc0_0007, 3]),
++            Some([0x4007, 0x0033_fc00]),
++        );
++        assert_eq!(fifo::encode_pascal_runlist_channel([0x30, 0, 7, 0]), None);
+         let rl = fifo::encode_runlist_submit_mmio(0x12345, 2, 16, 1);
+         assert_eq!(
+             rl[0],

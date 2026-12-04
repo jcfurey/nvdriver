@@ -11,9 +11,17 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PCI=0000:b3:00.0
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+mkdir -p "$ROOT/reports"
 LOG="$ROOT/reports/post-reboot-$STAMP.log"
 FIRST_OPEN=0
-[ "${1:-}" = "--first-open" ] && FIRST_OPEN=1
+if [ "$#" -eq 0 ]; then
+    :
+elif [ "$#" -eq 1 ] && [ "$1" = "--first-open" ]; then
+    FIRST_OPEN=1
+else
+    echo "usage: sh tools/post_reboot.sh [--first-open]" >&2
+    exit 2
+fi
 
 say() { printf '%s\n' "$*" | tee -a "$LOG"; }
 fail() { say "FAIL: $*"; say "Stopped. Log: $LOG"; exit 1; }
@@ -48,7 +56,8 @@ SMI=$(timeout 120 nvidia-smi --query-gpu=pci.bus_id,memory.used --format=csv,noh
     || fail "nvidia-smi failed or timed out: $SMI"
 say "$SMI"
 [ "$(printf '%s\n' "$SMI" | wc -l)" -eq 8 ] || fail "nvidia-smi does not list eight GPUs"
-APPS=$(timeout 120 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>&1)
+APPS=$(timeout 120 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>&1) \
+    || fail "nvidia-smi compute-apps query failed or timed out: $APPS"
 [ -z "$APPS" ] || fail "GPU compute processes are running: $APPS"
 
 # 4. Original-driver baseline: the native CUDA kernel on the test GPU.
@@ -68,9 +77,19 @@ fi
 
 # 5. Replacement hardware execution: first open of nvidia_rs, then restore.
 say "module $(sha256sum "$ROOT/kernel-open/nvidia_rs.ko")"
+FIRST_OPEN_OUT=$(mktemp)
+trap 'rm -f "$FIRST_OPEN_OUT"' EXIT
 sudo python3 "$ROOT/tools/run_hardware_first_open.py" --pci "$PCI" --confirm "$PCI" \
-    --label "b3-$STAMP" --bringup "${BRINGUP:-2}" ${BRINGUP_BAR1:+--bringup-bar1} 2>&1 | tee -a "$LOG"
-say "driver after: $(basename "$(readlink /sys/bus/pci/devices/$PCI/driver 2>/dev/null)")"
+    --label "b3-$STAMP" --bringup "${BRINGUP:-2}" ${BRINGUP_BAR1:+--bringup-bar1} >"$FIRST_OPEN_OUT" 2>&1
+FIRST_OPEN_RC=$?
+tee -a "$LOG" <"$FIRST_OPEN_OUT"
+rm -f "$FIRST_OPEN_OUT"
+trap - EXIT
+AFTER_LINK="/sys/bus/pci/devices/$PCI/driver"
+AFTER_DRV=$([ -e "$AFTER_LINK" ] && basename "$(readlink "$AFTER_LINK")" || echo none)
+say "driver after: $AFTER_DRV"
+[ "$FIRST_OPEN_RC" -eq 0 ] || fail "run_hardware_first_open.py exited $FIRST_OPEN_RC (driver=$AFTER_DRV)"
+[ "$AFTER_DRV" = "nvidia" ] || fail "$PCI was not restored to nvidia (driver=$AFTER_DRV)"
 
 # 6. The original driver must still work on the GPU afterwards.
 OUT=$(timeout 600 "$HELLO/native-hello" "$HELLO/native_hello.sm70.cubin" "$PCI" 317866785 2>&1) \

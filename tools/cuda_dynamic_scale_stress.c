@@ -110,7 +110,7 @@ typedef CUresult (*fn_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, un
 
 #define LOAD_SYM(lib, name) \
     fn_##name name = (fn_##name)dlsym(lib, #name); \
-    if (!name) { fprintf(stderr, "missing symbol %s\n", #name); return 2; }
+    if (!name) { fprintf(stderr, "missing symbol %s\n", #name); dlclose(lib); return 2; }
 
 #define CHECK_CU(expr, step) \
     do { \
@@ -118,11 +118,16 @@ typedef CUresult (*fn_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, un
         if (_r != 0) { \
             fprintf(stderr, "FAIL %s: CUresult=%d\n", (step), _r); \
             printf("{\"passed\":false,\"failed_step\":\"%s\",\"cu_result\":%d}\n", (step), _r); \
+            dlclose(lib); \
             return 1; \
         } \
     } while (0)
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s\n", argv[0]);
+        return 2;
+    }
     void *lib = dlopen("libcuda.so.1", RTLD_NOW);
     if (!lib) lib = dlopen("libcuda.so", RTLD_NOW);
     if (!lib) {
@@ -159,6 +164,7 @@ int main(void) {
     CHECK_CU(cuDeviceGetCount(&gpu_count), "cuDeviceGetCount");
     if (gpu_count <= 0) {
         fprintf(stderr, "No CUDA GPUs found\n");
+        dlclose(lib);
         return 1;
     }
     if (gpu_count > 8) gpu_count = 8;
@@ -219,6 +225,7 @@ int main(void) {
                 fprintf(stderr, "phase1 mismatch buf=%d word=%u got=0x%08x exp=0x%08x\n",
                         i, w, out_buf[w], exp);
                 printf("{\"passed\":false,\"failed_step\":\"phase1_verify\"}\n");
+                dlclose(lib);
                 return 1;
             }
         }
@@ -238,6 +245,12 @@ int main(void) {
         CHECK_CU(cuMemAllocManaged(&managed_bufs[i], MANAGED_RANGE_WORDS * sizeof(uint32_t), CU_MEM_ATTACH_GLOBAL),
                  "phase2_alloc_managed");
         uint32_t *cpu_ptr = (uint32_t *)(uintptr_t)managed_bufs[i];
+        if (!cpu_ptr) {
+            fprintf(stderr, "phase2 null managed pointer for range=%d\n", i);
+            printf("{\"passed\":false,\"failed_step\":\"phase2_alloc_managed_null\"}\n");
+            dlclose(lib);
+            return 1;
+        }
         for (uint32_t w = 0; w < MANAGED_RANGE_WORDS; w++) {
             cpu_ptr[w] = 0x13579BDFu ^ ((uint32_t)i << 16) ^ w;
         }
@@ -268,6 +281,7 @@ int main(void) {
                 fprintf(stderr, "phase2 mismatch range=%d word=%u got=0x%08x exp=0x%08x\n",
                         i, w, cpu_ptr[w], exp);
                 printf("{\"passed\":false,\"failed_step\":\"phase2_verify\"}\n");
+                dlclose(lib);
                 return 1;
             }
         }
@@ -341,6 +355,7 @@ int main(void) {
                     fprintf(stderr, "phase3 mismatch wave=%d ctx=%d word=%u got=0x%08x exp=0x%08x\n",
                             wave, c, w, out_buf[w], exp);
                     printf("{\"passed\":false,\"failed_step\":\"phase3_verify\"}\n");
+                    dlclose(lib);
                     return 1;
                 }
             }
@@ -369,5 +384,6 @@ int main(void) {
            CONCURRENT_CTXS_PER_WAVE * CTX_WAVES * STREAMS_PER_CTX,
            CONCURRENT_CTXS_PER_WAVE * CTX_WAVES * EVENTS_PER_CTX,
            (unsigned long long)digest);
+    dlclose(lib);
     return 0;
 }

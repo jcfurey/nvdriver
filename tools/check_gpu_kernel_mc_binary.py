@@ -6,6 +6,7 @@ registry read, the callback registration and the three GPU table calls (bus
 type, configuration read and write) are fixture-supplied.
 """
 import hashlib
+from _binary_path import resolve_580_binary
 import itertools
 import json
 from pathlib import Path
@@ -18,7 +19,7 @@ from unicorn.x86_const import (UC_X86_REG_RAX, UC_X86_REG_RBP, UC_X86_REG_RCX, U
                                UC_X86_REG_R8, UC_X86_REG_R9)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TEXT, RODATA, DATA, STACK, STOP = 0x10000000, 0x20000000, 0x30000000, 0x40000000, 0x50000000
 GPU, KMC, CHILD = DATA, DATA + 0x8000, DATA + 0x9000

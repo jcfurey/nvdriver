@@ -57,8 +57,13 @@ impl RingIndices {
         if self.ring_pages <= 1 {
             return 0;
         }
-        let used =
-            (self.tx_head + self.ring_pages - (cmdq_tail % self.ring_pages)) % self.ring_pages;
+        let h = self.tx_head % self.ring_pages;
+        let t = cmdq_tail % self.ring_pages;
+        let used = if h >= t {
+            h - t
+        } else {
+            self.ring_pages - t + h
+        };
         self.ring_pages - 1 - used
     }
 
@@ -67,7 +72,13 @@ impl RingIndices {
         if self.ring_pages == 0 {
             return 0;
         }
-        ((msgq_head % self.ring_pages) + self.ring_pages - self.rx_tail) % self.ring_pages
+        let h = msgq_head % self.ring_pages;
+        let t = self.rx_tail % self.ring_pages;
+        if h >= t {
+            h - t
+        } else {
+            self.ring_pages - t + h
+        }
     }
 }
 
@@ -157,6 +168,9 @@ pub fn send_rpc(
     let head_reg = cmdq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
     let tail_reg = NV_PGSP_CMDQ_TAIL_0 + queue_id * 8;
     let cmdq_tail = io.read32(tail_reg)?;
+    if cmdq_tail == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
     let seq = indices.next_seq;
     let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
     let (total_len, elem_count) =
@@ -197,6 +211,9 @@ pub fn recv_rpc(
     let head_reg = msgq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
     let tail_reg = NV_PGSP_MSGQ_TAIL_0 + queue_id * 8;
     let msgq_head = io.read32(head_reg)?;
+    if msgq_head == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
     let pending = indices.rx_pending_pages(msgq_head);
     if pending == 0 {
         return Ok(None);
@@ -250,6 +267,9 @@ pub fn send_rpc_620(
     let head_reg = cmdq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
     let tail_reg = NV_PGSP_CMDQ_TAIL_0 + queue_id * 8;
     let cmdq_tail = io.read32(tail_reg)?;
+    if cmdq_tail == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
     let seq = indices.next_seq;
     let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
     let (total_len, elem_count) =
@@ -290,6 +310,9 @@ pub fn recv_rpc_620(
     let head_reg = msgq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
     let tail_reg = NV_PGSP_MSGQ_TAIL_0 + queue_id * 8;
     let msgq_head = io.read32(head_reg)?;
+    if msgq_head == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
     let pending = indices.rx_pending_pages(msgq_head);
     if pending == 0 {
         return Ok(None);
@@ -1080,7 +1103,7 @@ impl GspContinuationAssembler {
         let remaining = self.expected_len.saturating_sub(self.written);
         let take = chunk.len().min(remaining);
         if self.written + take > out.len() {
-            return Err(NvStatus(0x03)); // NV_ERR_BUFFER_TOO_SMALL
+            return Err(NvStatus(0x02)); // NV_ERR_BUFFER_TOO_SMALL
         }
         out[self.written..self.written + take].copy_from_slice(&chunk[..take]);
         self.written += take;
@@ -2194,5 +2217,37 @@ mod tests {
                 "cmdq page {page} must use 620 MCTP framing"
             );
         }
+    }
+
+    #[test]
+    fn ring_indices_normalize_and_transport_detects_lost_gpu() {
+        let mut idx = RingIndices::new(16);
+        idx.tx_head = 20; // normalized = 4
+        idx.rx_tail = 30; // normalized = 14
+        assert_eq!(idx.tx_free_pages(24), 3); // tail=8 -> used=12 -> free=3
+        assert_eq!(idx.rx_pending_pages(18), 4); // head=2, tail=14 -> 4 pending
+
+        let mut io = MockGspBar0::new();
+        io.regs.insert(NV_PGSP_CMDQ_TAIL_0, u32::MAX);
+        io.regs.insert(msgq_head_reg(0).unwrap(), u32::MAX);
+        let mut ring = vec![0u8; 16 * MSG_PAGE_BYTES];
+        let mut scratch = vec![0u8; MSG_PAGE_BYTES];
+        let mut idx2 = RingIndices::new(16);
+        assert_eq!(
+            send_rpc(&mut io, &mut idx2, 0, &mut ring, &mut scratch, 0x4c, &[], 0),
+            Err(NvStatus(0x0f))
+        );
+        assert_eq!(
+            recv_rpc(&mut io, &mut idx2, 0, &mut ring, &mut scratch),
+            Err(NvStatus(0x0f))
+        );
+        assert_eq!(
+            send_rpc_620(&mut io, &mut idx2, 0, &mut ring, &mut scratch, 0x4c, &[], 0),
+            Err(NvStatus(0x0f))
+        );
+        assert_eq!(
+            recv_rpc_620(&mut io, &mut idx2, 0, &mut ring, &mut scratch),
+            Err(NvStatus(0x0f))
+        );
     }
 }

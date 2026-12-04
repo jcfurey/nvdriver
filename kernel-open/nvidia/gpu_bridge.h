@@ -44,4 +44,5 @@ int nv_rs_gpu_set_cleanup(void *storage, void *owner,
 void nv_rs_gpu_mark_removed(void *storage);
 void nv_rs_gpu_release_driver(void *storage);
 void nv_rs_gpu_retry_cleanup(void *storage);
+int nv_rs_gpu_retry_gp100_hbm_restore(void *storage);
 #endif

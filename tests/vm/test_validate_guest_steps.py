@@ -19,7 +19,12 @@ sh() {
         *) return 0 ;;
     esac
 }
-bash() { return 0; }
+bash() {
+    case "$*" in
+        "tools/gp106/check.sh all") return "${GP106_STATUS:-0}" ;;
+        *) return 0 ;;
+    esac
+}
 python3() {
     case "$*" in
         tools/vm/run_guest.py) [ "$FAILED_STEP" != guest ] ;;
@@ -33,7 +38,7 @@ sha256sum() { return 0; }
 
 
 class GuestStepTests(unittest.TestCase):
-    def simulate(self, failed_step):
+    def simulate(self, failed_step, extra_args=(), extra_env=None):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         root = Path(work.name)
@@ -43,10 +48,21 @@ class GuestStepTests(unittest.TestCase):
         functions = root / "simulated_commands.sh"
         functions.write_text(STUBS, encoding="utf-8")
         env = dict(os.environ, BASH_ENV="", FAILED_STEP=failed_step)
+        env.pop("NV_RS_SKIP_LIVE", None)
+        if extra_env:
+            env.update(extra_env)
         run = subprocess.run(
-            ["/bin/bash", "-c", 'source "$1" && declare -F sudo sh python3 >/dev/null && source "$0"',
-             str(script), str(functions)],
-            env=env, capture_output=True, text=True,
+            [
+                "/bin/bash",
+                "-c",
+                'source "$1" && shift && declare -F sudo sh python3 >/dev/null && source "$0"',
+                str(script),
+                str(functions),
+                *extra_args,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
         )
         return run, root
 
@@ -71,6 +87,43 @@ class GuestStepTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL guest ", result.stdout)
         self.assertIn("PASS guest_iommu\n", result.stdout)
+
+    def test_offline_flag_skips_live_step(self):
+        result, _ = self.simulate("", extra_args=("--offline",))
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("SKIP live (--offline / NV_RS_SKIP_LIVE=1)\n", result.stdout)
+        self.assertNotIn("PASS live\n", result.stdout)
+
+    def test_env_skip_live_skips_live_step(self):
+        result, _ = self.simulate("", extra_env={"NV_RS_SKIP_LIVE": "1"})
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("SKIP live (--offline / NV_RS_SKIP_LIVE=1)\n", result.stdout)
+        self.assertNotIn("PASS live\n", result.stdout)
+
+    def test_default_runs_live_step(self):
+        result, _ = self.simulate("")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("PASS live\n", result.stdout)
+
+    def test_gp106_oracles_pass(self):
+        result, _ = self.simulate("", extra_args=("--offline",))
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("PASS gp106_oracles\n", result.stdout)
+
+    def test_gp106_oracles_without_prerequisites_skip(self):
+        result, _ = self.simulate("", extra_args=("--offline",), extra_env={"GP106_STATUS": "2"})
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("SKIP gp106_oracles ", result.stdout)
+
+    def test_gp106_oracles_failure_fails_the_run(self):
+        result, _ = self.simulate("", extra_args=("--offline",), extra_env={"GP106_STATUS": "1"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL gp106_oracles ", result.stdout)
+
+    def test_unknown_option_fails_with_code_2(self):
+        result, _ = self.simulate("", extra_args=("--bogus-option",))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unknown option: --bogus-option", result.stderr)
 
 
 if __name__ == "__main__":

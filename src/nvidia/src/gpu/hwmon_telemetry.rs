@@ -1,0 +1,856 @@
+//! Pure `no_std` 580.178.04 GSP-RM telemetry codec for Linux `/sys/class/hwmon`.
+//!
+//! Encodes request payloads and decodes live replies for both:
+//! 1. Active TTL-cached GSP-RM polling from `hwmon_adapter.c` (making `/sys/class/hwmon`
+//!    standalone for `lm-sensors` / `btop` / `nvtop` without any NVML daemon running).
+//! 2. Zero-extra-RPC reply mirroring when an NVML client already queries these controls
+//!    through `gsp_route.rs`.
+
+/// `NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_INFO` (1456 B).
+pub const CMD_THERMAL_CHANNEL_GET_INFO: u32 = 0x2080_853a;
+pub const LEN_THERMAL_CHANNEL_GET_INFO: usize = 1456;
+
+/// `NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS` (1832 B).
+pub const CMD_THERMAL_CHANNEL_GET_STATUS: u32 = 0x2080_853b;
+pub const LEN_THERMAL_CHANNEL_GET_STATUS: usize = 1832;
+
+/// `NV2080_CTRL_CMD_THERMAL_EVENT_TEMP` (24 B).
+pub const CMD_THERMAL_EVENT_TEMP: u32 = 0x2080_8546;
+pub const LEN_THERMAL_EVENT_TEMP: usize = 24;
+pub const THERMAL_EVENT_SLOWDOWN: u8 = 0x0d;
+pub const THERMAL_EVENT_SHUTDOWN: u8 = 0x16;
+
+/// `NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO` (11680 B).
+pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
+pub const LEN_PMGR_PWR_MONITOR_GET_INFO: usize = 11680;
+
+/// `NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS` (16916 B).
+pub const CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
+pub const LEN_PMGR_PWR_MONITOR_GET_STATUS: usize = 16916;
+
+/// `NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO` (8620 B).
+pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
+pub const LEN_PMGR_PWR_POLICY_GET_INFO: usize = 8620;
+
+/// `NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET` (8 B).
+pub const CMD_PMGR_PWR_POLICY_LIMIT_GET: u32 = 0x2080_a61f;
+pub const LEN_PMGR_PWR_POLICY_LIMIT_GET: usize = 8;
+
+/// `NV2080_CTRL_CMD_CLK_GET_INFO_V2` (1544 B).
+pub const CMD_CLK_GET_INFO_V2: u32 = 0x2080_9004;
+pub const LEN_CLK_GET_INFO_V2: usize = 1544;
+pub const CLK_DOMAIN_GPCCLK: u32 = 0x0000_0001;
+pub const CLK_DOMAIN_MCLK: u32 = 0x0000_0010;
+
+/// `NV2080_CTRL_CMD_PERF_GET_UTILIZATION_V2` (1168 B).
+pub const CMD_PERF_GET_UTILIZATION_V2: u32 = 0x2080_a097;
+pub const LEN_PERF_GET_UTILIZATION_V2: usize = 1168;
+pub const UTIL_DOMAIN_GR: u32 = 0x0000_0001;
+pub const UTIL_DOMAIN_FB: u32 = 0x0000_0010;
+
+/// `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` (4 B).
+pub const CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
+pub const LEN_PERF_GET_CURRENT_PSTATE: usize = 4;
+
+/// `HwmonSample::valid_mask` bits.
+pub const VALID_TEMP: u32 = 1 << 0;
+pub const VALID_TEMP_MAX: u32 = 1 << 1;
+pub const VALID_TEMP_CRIT: u32 = 1 << 2;
+pub const VALID_POWER: u32 = 1 << 3;
+pub const VALID_POWER_CAP: u32 = 1 << 4;
+pub const VALID_VOLT: u32 = 1 << 5;
+pub const VALID_GPC_CLK: u32 = 1 << 6;
+pub const VALID_MEM_CLK: u32 = 1 << 7;
+pub const VALID_GPU_UTIL: u32 = 1 << 8;
+pub const VALID_MEM_UTIL: u32 = 1 << 9;
+pub const VALID_PSTATE: u32 = 1 << 10;
+
+/// C-ABI telemetry snapshot shared between Rust GSP-RM polling and `hwmon_adapter.c`.
+/// Must stay layout-identical to `struct nv_rs_hwmon_sample` in `hwmon_adapter.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HwmonSample {
+    pub valid_mask: u32,
+    pub temp_mc: i32,
+    pub temp_max_mc: i32,
+    pub temp_crit_mc: i32,
+    pub power_uw: u64,
+    pub power_cap_uw: u64,
+    pub volt_mv: u32,
+    pub gpc_mhz: u32,
+    pub mem_mhz: u32,
+    pub gpu_util_pct: u32,
+    pub mem_util_pct: u32,
+    pub pstate: u32,
+}
+
+impl HwmonSample {
+    /// Builds a field-masked snapshot containing ONLY measurements that actually
+    /// arrived from a live poll. Unavailable (`None`) fields keep their `valid_mask`
+    /// bit cleared so `/sys/class/hwmon` returns `-ENODATA` instead of publishing
+    /// cached fallback defaults (such as 30 C / 830 mV).
+    pub fn from_optional_readings(
+        temp_c: Option<u32>,
+        power_mw: Option<u32>,
+        gpc_khz: Option<u32>,
+        mclk_khz: Option<u32>,
+        gpu_util_pct: Option<u32>,
+        mem_util_pct: Option<u32>,
+    ) -> Self {
+        let mut s = Self::default();
+        if let Some(c) = temp_c {
+            if c > 0 && c <= 150 {
+                s.temp_mc = (c * 1000) as i32;
+                s.valid_mask |= VALID_TEMP;
+            }
+        }
+        if let Some(mw) = power_mw {
+            if mw > 0 {
+                s.power_uw = u64::from(mw) * 1000;
+                s.valid_mask |= VALID_POWER;
+            }
+        }
+        if let Some(khz) = gpc_khz {
+            let mhz = khz / 1000;
+            if mhz > 0 {
+                s.gpc_mhz = mhz.min(i32::MAX as u32);
+                s.valid_mask |= VALID_GPC_CLK;
+            }
+        }
+        if let Some(khz) = mclk_khz {
+            let mhz = khz / 1000;
+            if mhz > 0 {
+                s.mem_mhz = mhz.min(i32::MAX as u32);
+                s.valid_mask |= VALID_MEM_CLK;
+            }
+        }
+        if let Some(pct) = gpu_util_pct {
+            s.gpu_util_pct = pct.min(100);
+            s.valid_mask |= VALID_GPU_UTIL;
+        }
+        if let Some(pct) = mem_util_pct {
+            s.mem_util_pct = pct.min(100);
+            s.valid_mask |= VALID_MEM_UTIL;
+        }
+        s
+    }
+}
+
+#[inline(always)]
+fn rd32(buf: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+#[inline(always)]
+fn wr32(buf: &mut [u8], off: usize, val: u32) {
+    if let Some(dst) = buf.get_mut(off..off + 4) {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+/// Converts NVIDIA S24.8 fixed-point Celsius to millidegrees Celsius in `i64`
+/// so callers can validate range before narrowing to `i32`.
+#[inline(always)]
+pub fn fxp24_8_to_millic_i64(raw: i32) -> i64 {
+    (i64::from(raw) * 1000) >> 8
+}
+
+/// Converts NVIDIA S24.8 fixed-point Celsius to millidegrees Celsius, saturating on overflow.
+#[inline(always)]
+pub fn fxp24_8_to_millic(raw: i32) -> i32 {
+    fxp24_8_to_millic_i64(raw).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Extracts the primary GPU thermal channel index from a `0x2080_853a` reply.
+pub fn parse_thermal_channel_info(buf: &[u8]) -> Option<u8> {
+    if buf.len() < 0x28 {
+        return None;
+    }
+    let pri_gpu_avg = buf[0x24];
+    if pri_gpu_avg < 32 {
+        return Some(pri_gpu_avg);
+    }
+    let pri_gpu_max = buf[0x25];
+    if pri_gpu_max < 32 {
+        return Some(pri_gpu_max);
+    }
+    let mask = rd32(buf, 0x04)?;
+    if mask != 0 {
+        Some(mask.trailing_zeros() as u8)
+    } else {
+        None
+    }
+}
+
+/// Encodes a `0x2080_853b` (`THERMAL_CHANNEL_GET_STATUS`) request for channel `ch`.
+pub fn encode_thermal_channel_status_req(buf: &mut [u8], ch: u8) -> bool {
+    if buf.len() < LEN_THERMAL_CHANNEL_GET_STATUS || ch >= 32 {
+        return false;
+    }
+    wr32(buf, 0x00, 1);
+    wr32(buf, 0x04, 1u32 << ch);
+    true
+}
+
+/// Decodes GPU temperature in millidegrees Celsius from a `0x2080_853b` reply.
+pub fn decode_thermal_channel_status(buf: &[u8], ch: Option<u8>) -> Option<i32> {
+    if buf.len() < 0x28 + 0x38 {
+        return None;
+    }
+    let mask = rd32(buf, 0x04)?;
+    let idx = match ch {
+        Some(c) => {
+            if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) {
+                c as usize
+            } else {
+                return None;
+            }
+        }
+        None if mask != 0 => mask.trailing_zeros() as usize,
+        None => return None,
+    };
+    let base = 0x28 + idx * 0x38;
+    let raw = rd32(buf, base + 4)? as i32;
+    let mc = fxp24_8_to_millic_i64(raw);
+    if (-40_000..=150_000).contains(&mc) && mc != 0 {
+        Some(mc as i32)
+    } else {
+        None
+    }
+}
+
+/// Encodes a `0x2080_8546` (`THERMAL_EVENT_TEMP`) request for `event_id`.
+pub fn encode_thermal_event_temp_req(buf: &mut [u8], event_id: u8) -> bool {
+    if buf.len() < LEN_THERMAL_EVENT_TEMP {
+        return false;
+    }
+    buf[0] = event_id;
+    true
+}
+
+/// Decodes a thermal limit (m°C) from a `0x2080_8546` reply.
+pub fn decode_thermal_event_temp(buf: &[u8]) -> Option<i32> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let raw = rd32(buf, 0x04)? as i32;
+    let mc = fxp24_8_to_millic_i64(raw);
+    if (30_000..=150_000).contains(&mc) {
+        Some(mc as i32)
+    } else {
+        None
+    }
+}
+
+/// Extracts the power monitor channel mask from a `0x2080_a612` reply.
+/// `NV2080_CTRL_PMGR_PWR_MONITOR_GET_INFO_PARAMS`: `channelMask` is at `+0x08`
+/// (`super.objMask` after the 8-byte header).
+pub fn parse_pwr_monitor_info(buf: &[u8]) -> Option<u32> {
+    let mask8 = rd32(buf, 0x08).unwrap_or(0);
+    if mask8 != 0 {
+        return Some(mask8);
+    }
+    let mask4 = rd32(buf, 0x04).unwrap_or(0);
+    (mask4 != 0).then_some(mask4)
+}
+
+/// Encodes a `0x2080_a613` (`PMGR_PWR_MONITOR_GET_STATUS`) request.
+pub fn encode_pwr_monitor_status_req(buf: &mut [u8], channel_mask: u32) -> bool {
+    if buf.len() < LEN_PMGR_PWR_MONITOR_GET_STATUS || channel_mask == 0 {
+        return false;
+    }
+    wr32(buf, 0x00, 0xff);
+    wr32(buf, 0x04, channel_mask);
+    true
+}
+
+/// Decodes total GPU board power in microwatts from a `0x2080_a613` reply.
+pub fn decode_pwr_monitor_status(buf: &[u8]) -> Option<u64> {
+    let mw = rd32(buf, 0x08)?;
+    if (1..=2_000_000).contains(&mw) {
+        Some(u64::from(mw) * 1000)
+    } else {
+        None
+    }
+}
+
+/// Extracts the primary TGP/RTP power policy index from a `0x2080_a618` reply.
+/// `policyIdxs[]` begins at `+0x28` (byte `0x28` = `IDX_TGP`, `0x29` = `IDX_RTP`, ...);
+/// falls back to the lowest set bit of `policyMask` (`+0x04`).
+pub fn parse_pwr_policy_info(buf: &[u8]) -> Option<u8> {
+    if buf.len() < 0x30 {
+        return None;
+    }
+    // Check semantic policy indices in policyIdxs[]: IDX_RTP (1), IDX_TGP (0), IDX_MXP (2).
+    // Each entry holds the policy table index (0..31, or 0xff if absent) passed to 0x2080_a61f.
+    for &slot in &[1usize, 0, 2] {
+        let idx = buf[0x28 + slot];
+        if idx < 32 {
+            return Some(idx);
+        }
+    }
+    let mask = rd32(buf, 0x04)?;
+    if mask != 0 {
+        Some(mask.trailing_zeros() as u8)
+    } else {
+        None
+    }
+}
+
+/// Encodes a `0x2080_a61f` (`PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`) request.
+pub fn encode_pwr_policy_limit_req(buf: &mut [u8], policy_idx: u8) -> bool {
+    if buf.len() < LEN_PMGR_PWR_POLICY_LIMIT_GET || policy_idx >= 32 {
+        return false;
+    }
+    buf[0] = policy_idx;
+    true
+}
+
+/// Decodes active GPU power cap in microwatts from a `0x2080_a61f` reply.
+pub fn decode_pwr_policy_limit(buf: &[u8]) -> Option<u64> {
+    let mw = rd32(buf, 0x04)?;
+    if (1_000..=2_000_000).contains(&mw) {
+        Some(u64::from(mw) * 1000)
+    } else {
+        None
+    }
+}
+
+/// Encodes a `0x2080_9004` (`CLK_GET_INFO_V2`) request for GPCCLK and MCLK.
+pub fn encode_clk_get_info_v2_req(buf: &mut [u8]) -> bool {
+    if buf.len() < LEN_CLK_GET_INFO_V2 {
+        return false;
+    }
+    wr32(buf, 0x00, 0);
+    wr32(buf, 0x04, 2);
+    wr32(buf, 8 + 4, CLK_DOMAIN_GPCCLK);
+    wr32(buf, 8 + 48 + 4, CLK_DOMAIN_MCLK);
+    true
+}
+
+/// Decodes `(gpc_mhz, mem_mhz)` from a `0x2080_9004` reply (`None` if domain absent/zero).
+pub fn decode_clk_get_info_v2(buf: &[u8]) -> (Option<u32>, Option<u32>) {
+    let Some(count) = rd32(buf, 0x04) else {
+        return (None, None);
+    };
+    let count = (count as usize).min(32);
+    let mut gpc = None;
+    let mut mem = None;
+    for i in 0..count {
+        let base = 8 + i * 48;
+        if base + 12 > buf.len() {
+            break;
+        }
+        let dom = rd32(buf, base + 4).unwrap_or(0);
+        let khz = rd32(buf, base + 8).unwrap_or(0);
+        if khz == 0 {
+            continue;
+        }
+        let mhz = khz / 1000;
+        if dom == CLK_DOMAIN_GPCCLK && mhz > 0 {
+            gpc = Some(mhz);
+        } else if dom == CLK_DOMAIN_MCLK && mhz > 0 {
+            mem = Some(mhz);
+        }
+    }
+    (gpc, mem)
+}
+
+/// Encodes a `0x2080_a097` (`PERF_GET_UTILIZATION_V2`) request for GR and FB utilization.
+pub fn encode_perf_util_v2_req(buf: &mut [u8]) -> bool {
+    if buf.len() < LEN_PERF_GET_UTILIZATION_V2 {
+        return false;
+    }
+    wr32(buf, 0x00, 2);
+    wr32(buf, 0x04, UTIL_DOMAIN_GR);
+    wr32(buf, 0x14, UTIL_DOMAIN_FB);
+    true
+}
+
+/// Decodes `(gpu_util_pct, mem_util_pct)` from a `0x2080_a097` reply.
+pub fn decode_perf_util_v2(buf: &[u8]) -> (Option<u32>, Option<u32>) {
+    if rd32(buf, 0x48c).unwrap_or(0) == 0 {
+        return (None, None);
+    }
+    let Some(n) = rd32(buf, 0x00) else {
+        return (None, None);
+    };
+    let n = (n as usize).min(32);
+    let mut gpu = None;
+    let mut mem = None;
+    for i in 0..n {
+        let base = 4 + i * 16;
+        if base + 8 > buf.len() {
+            break;
+        }
+        let dom = rd32(buf, base).unwrap_or(0);
+        let pct = rd32(buf, base + 4).unwrap_or(0).min(100);
+        if dom == UTIL_DOMAIN_GR {
+            gpu = Some(pct);
+        } else if dom == UTIL_DOMAIN_FB {
+            mem = Some(pct);
+        }
+    }
+    (gpu, mem)
+}
+
+/// Decodes current P-state index (`0..=15`) from a `0x2080_2068` bitmask reply.
+pub fn decode_current_pstate(buf: &[u8]) -> Option<u32> {
+    let mask = rd32(buf, 0x00)?;
+    if mask == 0 {
+        return None;
+    }
+    let idx = mask.trailing_zeros();
+    (idx <= 15).then_some(idx)
+}
+
+/// Zero-extra-RPC reply sniffer: extracts any hwmon telemetry from a successful GSP-RM
+/// `RM_CONTROL` reply already issued by an NVML/CUDA client.
+///
+/// For `CMD_THERMAL_CHANNEL_GET_STATUS` (`0x2080_853b`), only mirrors temperature when
+/// `primary_therm_ch` is known (`Some(ch)`) and present in the reply's channel mask so
+/// non-GPU thermal channels (e.g. VRAM/memory channel 28) never overwrite `temp1_input`.
+#[inline(never)]
+pub fn mirror_control_reply(
+    cmd: u32,
+    params: &[u8],
+    primary_therm_ch: Option<u8>,
+    out: &mut HwmonSample,
+) -> bool {
+    match cmd {
+        CMD_THERMAL_CHANNEL_GET_STATUS => {
+            if let Some(ch) = primary_therm_ch {
+                if let Some(mc) = decode_thermal_channel_status(params, Some(ch)) {
+                    out.temp_mc = mc;
+                    out.valid_mask |= VALID_TEMP;
+                    return true;
+                }
+            }
+        }
+        CMD_PMGR_PWR_MONITOR_GET_STATUS => {
+            if let Some(uw) = decode_pwr_monitor_status(params) {
+                out.power_uw = uw;
+                out.valid_mask |= VALID_POWER;
+                return true;
+            }
+        }
+        CMD_PMGR_PWR_POLICY_LIMIT_GET => {
+            if let Some(uw) = decode_pwr_policy_limit(params) {
+                out.power_cap_uw = uw;
+                out.valid_mask |= VALID_POWER_CAP;
+                return true;
+            }
+        }
+        CMD_CLK_GET_INFO_V2 => {
+            let (gpc, mem) = decode_clk_get_info_v2(params);
+            let mut hit = false;
+            if let Some(m) = gpc {
+                out.gpc_mhz = m;
+                out.valid_mask |= VALID_GPC_CLK;
+                hit = true;
+            }
+            if let Some(m) = mem {
+                out.mem_mhz = m;
+                out.valid_mask |= VALID_MEM_CLK;
+                hit = true;
+            }
+            return hit;
+        }
+        CMD_PERF_GET_UTILIZATION_V2 => {
+            let (gpu, mem) = decode_perf_util_v2(params);
+            let mut hit = false;
+            if let Some(p) = gpu {
+                out.gpu_util_pct = p;
+                out.valid_mask |= VALID_GPU_UTIL;
+                hit = true;
+            }
+            if let Some(p) = mem {
+                out.mem_util_pct = p;
+                out.valid_mask |= VALID_MEM_UTIL;
+                hit = true;
+            }
+            return hit;
+        }
+        CMD_PERF_GET_CURRENT_PSTATE => {
+            if let Some(ps) = decode_current_pstate(params) {
+                out.pstate = ps;
+                out.valid_mask |= VALID_PSTATE;
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Discovery state for one static hwmon sensor metadata query (all-zero = `PROBE_PENDING`).
+pub const PROBE_PENDING: u8 = 0;
+pub const PROBE_READY: u8 = 1;
+pub const PROBE_UNSUPPORTED: u8 = 2;
+
+const MAX_PROBE_BACKOFF: u8 = 32;
+
+/// Returns `true` for RM status codes indicating a control command or sub-object is permanently
+/// unsupported on this GPU/VBIOS (as opposed to a transient RPC/transport/OOM/busy failure).
+/// Values verified against NVIDIA 580.178.04 `common/inc/nvstatuscodes.h`.
+pub const fn is_permanent_unsupported_rm_status(status: u32) -> bool {
+    matches!(
+        status,
+        0x24 // NV_ERR_INVALID_COMMAND
+        | 0x54 // NV_ERR_NOT_COMPATIBLE
+        | 0x56 // NV_ERR_NOT_SUPPORTED
+        | 0x57 // NV_ERR_OBJECT_NOT_FOUND
+    )
+}
+
+/// Per-GPU static hwmon discovery state machine (valid all-zero).
+///
+/// Tracks each static query (`thermal_ch`, `temp_max`, `temp_crit`, `pwr_mon`, `pwr_policy`)
+/// independently so a transient failure on one RPC never discards already-discovered sensors
+/// or permanently disables discovery. Permanent unsupported responses are cached separately
+/// and never retried; remaining transient failures retry with exponential backoff (1, 2, 4,
+/// 8, 16, 32 polls).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HwmonDiscovery {
+    pub therm_ch_state: u8,
+    pub temp_max_state: u8,
+    pub temp_crit_state: u8,
+    pub pwr_mon_state: u8,
+    pub pwr_pol_info_state: u8,
+    pub pwr_pol_limit_state: u8,
+    pub backoff: u8,
+    pub skip_remaining: u8,
+}
+
+impl HwmonDiscovery {
+    pub const fn has_pending(&self) -> bool {
+        self.therm_ch_state == PROBE_PENDING
+            || self.temp_max_state == PROBE_PENDING
+            || self.temp_crit_state == PROBE_PENDING
+            || self.pwr_mon_state == PROBE_PENDING
+            || self.pwr_pol_info_state == PROBE_PENDING
+            || self.pwr_pol_limit_state == PROBE_PENDING
+    }
+
+    /// Returns `true` if a poll cycle should attempt still-pending static discovery queries now.
+    pub fn should_probe(&mut self) -> bool {
+        if !self.has_pending() {
+            return false;
+        }
+        if self.skip_remaining > 0 {
+            self.skip_remaining -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// Updates retry backoff after a discovery pass.
+    pub fn finish_probe(&mut self, made_progress: bool) {
+        if !self.has_pending() {
+            self.backoff = 0;
+            self.skip_remaining = 0;
+            return;
+        }
+        if made_progress {
+            self.backoff = 1;
+            self.skip_remaining = 0;
+        } else {
+            let next = if self.backoff == 0 {
+                1
+            } else {
+                self.backoff.saturating_mul(2).min(MAX_PROBE_BACKOFF)
+            };
+            self.backoff = next;
+            self.skip_remaining = next;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use std::vec;
+
+    #[test]
+    fn thermal_info_status_and_event_limits_roundtrip() {
+        let mut info = vec![0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+        info[0x24] = 2; // priChIdx[0] = 2
+        assert_eq!(parse_thermal_channel_info(&info), Some(2));
+        info[0x24] = 0xff;
+        info[0x25] = 0xff;
+        wr32(&mut info, 0x04, 0x10); // bit 4 fallback
+        assert_eq!(parse_thermal_channel_info(&info), Some(4));
+
+        let mut st = vec![0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_req(&mut st, 2));
+        assert_eq!(rd32(&st, 0x04), Some(1 << 2));
+        // 42.5 C = (42 << 8) + 128 = 0x2a80 -> 42500 mC
+        wr32(&mut st, 0x28 + 2 * 0x38 + 4, 0x2a80);
+        assert_eq!(decode_thermal_channel_status(&st, Some(2)), Some(42_500));
+        assert_eq!(decode_thermal_channel_status(&st, None), Some(42_500));
+
+        let mut ev = [0u8; LEN_THERMAL_EVENT_TEMP];
+        assert!(encode_thermal_event_temp_req(
+            &mut ev,
+            THERMAL_EVENT_SLOWDOWN
+        ));
+        assert_eq!(ev[0], 0x0d);
+        wr32(&mut ev, 0x04, 87 << 8);
+        assert_eq!(decode_thermal_event_temp(&ev), Some(87_000));
+    }
+
+    #[test]
+    fn power_clocks_util_pstate_and_mirror_reply() {
+        let mut mon_info = vec![0u8; 0x20];
+        wr32(&mut mon_info, 0x08, 0x83);
+        assert_eq!(parse_pwr_monitor_info(&mon_info), Some(0x83));
+
+        let mut pol_info = vec![0xffu8; 0x40];
+        pol_info[0x28] = 4; // IDX_TGP -> table index 4
+        pol_info[0x29] = 0xff; // IDX_RTP absent
+        assert_eq!(parse_pwr_policy_info(&pol_info), Some(4));
+        pol_info[0x29] = 7; // IDX_RTP -> table index 7 preferred over TGP
+        assert_eq!(parse_pwr_policy_info(&pol_info), Some(7));
+
+        let mut pwr = vec![0u8; LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        assert!(encode_pwr_monitor_status_req(&mut pwr, 0x83));
+        wr32(&mut pwr, 0x08, 45_250); // 45.25 W
+        let mut sample = HwmonSample::default();
+        assert!(mirror_control_reply(
+            CMD_PMGR_PWR_MONITOR_GET_STATUS,
+            &pwr,
+            Some(2),
+            &mut sample
+        ));
+        assert_eq!(sample.valid_mask & VALID_POWER, VALID_POWER);
+        assert_eq!(sample.power_uw, 45_250_000);
+
+        // Thermal channel mirroring must accept only the discovered primary GPU channel (2)
+        // and ignore other channels such as memory channel 28 or an undiscovered channel.
+        let mut mem_th = vec![0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_req(&mut mem_th, 28));
+        wr32(&mut mem_th, 0x28 + 28 * 0x38 + 4, 88 << 8); // 88 C memory temp
+        assert!(!mirror_control_reply(
+            CMD_THERMAL_CHANNEL_GET_STATUS,
+            &mem_th,
+            Some(2),
+            &mut sample
+        ));
+        assert!(!mirror_control_reply(
+            CMD_THERMAL_CHANNEL_GET_STATUS,
+            &mem_th,
+            None,
+            &mut sample
+        ));
+        assert_eq!(sample.valid_mask & VALID_TEMP, 0);
+        let mut gpu_th = vec![0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_req(&mut gpu_th, 2));
+        wr32(&mut gpu_th, 0x28 + 2 * 0x38 + 4, 54 << 8); // 54 C GPU temp
+        assert!(mirror_control_reply(
+            CMD_THERMAL_CHANNEL_GET_STATUS,
+            &gpu_th,
+            Some(2),
+            &mut sample
+        ));
+        assert_eq!(sample.valid_mask & VALID_TEMP, VALID_TEMP);
+        assert_eq!(sample.temp_mc, 54_000);
+
+        let mut cap = [0u8; LEN_PMGR_PWR_POLICY_LIMIT_GET];
+        assert!(encode_pwr_policy_limit_req(&mut cap, 0x12));
+        wr32(&mut cap, 0x04, 60_000); // 60 W laptop TGP
+        assert!(mirror_control_reply(
+            CMD_PMGR_PWR_POLICY_LIMIT_GET,
+            &cap,
+            Some(2),
+            &mut sample
+        ));
+        assert_eq!(sample.power_cap_uw, 60_000_000);
+
+        let mut clk = vec![0u8; LEN_CLK_GET_INFO_V2];
+        assert!(encode_clk_get_info_v2_req(&mut clk));
+        wr32(&mut clk, 8 + 8, 1_500_000); // 1500 MHz GPC
+        wr32(&mut clk, 8 + 48 + 8, 6_001_000); // 6001 MHz MCLK
+        assert!(mirror_control_reply(
+            CMD_CLK_GET_INFO_V2,
+            &clk,
+            Some(2),
+            &mut sample
+        ));
+        assert_eq!((sample.gpc_mhz, sample.mem_mhz), (1500, 6001));
+
+        let mut util = vec![0u8; LEN_PERF_GET_UTILIZATION_V2];
+        assert!(encode_perf_util_v2_req(&mut util));
+        wr32(&mut util, 0x48c, 1); // validity word non-zero
+        wr32(&mut util, 8, 73);
+        wr32(&mut util, 24, 41);
+        assert!(mirror_control_reply(
+            CMD_PERF_GET_UTILIZATION_V2,
+            &util,
+            Some(2),
+            &mut sample
+        ));
+        assert_eq!((sample.gpu_util_pct, sample.mem_util_pct), (73, 41));
+
+        // Zero validity word at 0x48c must reject echoed selectors even with 0% values.
+        let mut util_invalid = vec![0u8; LEN_PERF_GET_UTILIZATION_V2];
+        assert!(encode_perf_util_v2_req(&mut util_invalid));
+        assert_eq!(decode_perf_util_v2(&util_invalid), (None, None));
+        let mut s_invalid = HwmonSample::default();
+        assert!(!mirror_control_reply(
+            CMD_PERF_GET_UTILIZATION_V2,
+            &util_invalid,
+            Some(2),
+            &mut s_invalid
+        ));
+        assert_eq!(s_invalid.valid_mask, 0);
+
+        // Non-zero validity word with 0% utilization must report Some(0).
+        wr32(&mut util_invalid, 0x48c, 1);
+        assert_eq!(decode_perf_util_v2(&util_invalid), (Some(0), Some(0)));
+
+        let mut ps = [0u8; LEN_PERF_GET_CURRENT_PSTATE];
+        wr32(&mut ps, 0, 1 << 8); // P8
+        assert!(mirror_control_reply(
+            CMD_PERF_GET_CURRENT_PSTATE,
+            &ps,
+            Some(2),
+            &mut sample
+        ));
+        assert_eq!(sample.pstate, 8);
+        assert_ne!(sample.valid_mask & VALID_PSTATE, 0);
+    }
+
+    #[test]
+    fn rejects_invalid_or_out_of_range_payloads() {
+        let mut sample = HwmonSample::default();
+        assert!(!mirror_control_reply(
+            CMD_PMGR_PWR_MONITOR_GET_STATUS,
+            &[0u8; 4],
+            Some(2),
+            &mut sample
+        ));
+        assert!(!mirror_control_reply(
+            CMD_PERF_GET_CURRENT_PSTATE,
+            &[0u8; 4],
+            Some(2),
+            &mut sample
+        ));
+        assert_eq!(sample.valid_mask, 0);
+        let mut pwr = vec![0u8; 16];
+        wr32(&mut pwr, 0x08, 0xffff_ffff); // bus-lost sentinel
+        assert_eq!(decode_pwr_monitor_status(&pwr), None);
+
+        // Raw S24.8 value that would wrap around i32 into a plausible ~32.7 C reading must be rejected.
+        let overflow_raw = 1_099_520_000i32 as u32;
+        let mut st = vec![0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_req(&mut st, 0));
+        wr32(&mut st, 0x28 + 4, overflow_raw);
+        assert_eq!(decode_thermal_channel_status(&st, Some(0)), None);
+        let mut ev = [0u8; LEN_THERMAL_EVENT_TEMP];
+        assert!(encode_thermal_event_temp_req(
+            &mut ev,
+            THERMAL_EVENT_SLOWDOWN
+        ));
+        wr32(&mut ev, 0x04, overflow_raw);
+        assert_eq!(decode_thermal_event_temp(&ev), None);
+    }
+
+    #[test]
+    fn clock_decoder_reads_slot_31_when_count_is_32() {
+        let mut clk = vec![0u8; LEN_CLK_GET_INFO_V2];
+        wr32(&mut clk, 0x04, 32);
+        wr32(&mut clk, 8 + 4, CLK_DOMAIN_GPCCLK);
+        wr32(&mut clk, 8 + 8, 1_800_000);
+        let slot31 = 8 + 31 * 48;
+        wr32(&mut clk, slot31 + 4, CLK_DOMAIN_MCLK);
+        wr32(&mut clk, slot31 + 8, 7_000_000);
+        assert_eq!(decode_clk_get_info_v2(&clk), (Some(1800), Some(7000)));
+        // Counts > 32 clamp to 32 without out-of-bounds.
+        wr32(&mut clk, 0x04, 99);
+        assert_eq!(decode_clk_get_info_v2(&clk), (Some(1800), Some(7000)));
+    }
+
+    #[test]
+    fn discovery_retries_transient_with_backoff_and_caches_permanent() {
+        let mut d = HwmonDiscovery::default();
+        assert!(d.has_pending());
+        // Poll 1: total transient failure -> backoff becomes 1 (skip next 1 poll).
+        assert!(d.should_probe());
+        d.finish_probe(false);
+        assert_eq!((d.backoff, d.skip_remaining), (1, 1));
+        assert!(!d.should_probe()); // skipped
+        assert!(d.should_probe()); // retried
+                                   // Poll 2: still failing -> backoff doubles to 2.
+        d.finish_probe(false);
+        assert_eq!((d.backoff, d.skip_remaining), (2, 2));
+        assert!(!d.should_probe());
+        assert!(!d.should_probe());
+        assert!(d.should_probe());
+        // Poll 3: partial progress (thermal ready, temp limits unsupported; power still pending).
+        d.therm_ch_state = PROBE_READY;
+        d.temp_max_state = PROBE_UNSUPPORTED;
+        d.temp_crit_state = PROBE_UNSUPPORTED;
+        d.finish_probe(true);
+        assert_eq!((d.backoff, d.skip_remaining), (1, 0));
+        assert!(d.has_pending());
+        // Poll 4: remaining power slots resolve -> discovery completes and never runs again.
+        assert!(d.should_probe());
+        d.pwr_mon_state = PROBE_READY;
+        d.pwr_pol_info_state = PROBE_UNSUPPORTED;
+        d.pwr_pol_limit_state = PROBE_UNSUPPORTED;
+        d.finish_probe(true);
+        assert!(!d.has_pending());
+        assert!(!d.should_probe());
+        assert!(is_permanent_unsupported_rm_status(0x24)); // NV_ERR_INVALID_COMMAND
+        assert!(is_permanent_unsupported_rm_status(0x54)); // NV_ERR_NOT_COMPATIBLE
+        assert!(is_permanent_unsupported_rm_status(0x56)); // NV_ERR_NOT_SUPPORTED
+        assert!(is_permanent_unsupported_rm_status(0x57)); // NV_ERR_OBJECT_NOT_FOUND
+        assert!(!is_permanent_unsupported_rm_status(0x51)); // NV_ERR_NO_MEMORY (transient)
+        assert!(!is_permanent_unsupported_rm_status(0x40)); // NV_ERR_GENERIC (transient)
+    }
+
+    #[test]
+    fn from_optional_readings_masks_only_available_measurements() {
+        // Clock-only poll must never fabricate temp, power, voltage, or utilization.
+        let clk_only = HwmonSample::from_optional_readings(
+            None,
+            None,
+            Some(1_800_000),
+            Some(7_000_000),
+            None,
+            None,
+        );
+        assert_eq!(clk_only.valid_mask, VALID_GPC_CLK | VALID_MEM_CLK);
+        assert_eq!(clk_only.gpc_mhz, 1800);
+        assert_eq!(clk_only.mem_mhz, 7000);
+        assert_eq!(clk_only.temp_mc, 0);
+        assert_eq!(clk_only.power_uw, 0);
+        assert_eq!(clk_only.volt_mv, 0);
+        assert_eq!(
+            clk_only.valid_mask & (VALID_TEMP | VALID_POWER | VALID_VOLT),
+            0
+        );
+
+        // Zero util is valid when present; out-of-range temp/util clamp or reject safely.
+        let full = HwmonSample::from_optional_readings(
+            Some(62),
+            Some(185_000),
+            Some(2_100_000),
+            None,
+            Some(0),
+            Some(150),
+        );
+        assert_eq!(
+            full.valid_mask,
+            VALID_TEMP | VALID_POWER | VALID_GPC_CLK | VALID_GPU_UTIL | VALID_MEM_UTIL
+        );
+        assert_eq!(full.temp_mc, 62_000);
+        assert_eq!(full.power_uw, 185_000_000);
+        assert_eq!(full.gpc_mhz, 2100);
+        assert_eq!(full.gpu_util_pct, 0);
+        assert_eq!(full.mem_util_pct, 100);
+        assert_eq!(full.valid_mask & VALID_VOLT, 0);
+    }
+}

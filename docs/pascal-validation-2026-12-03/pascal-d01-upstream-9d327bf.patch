@@ -1,0 +1,62 @@
+diff --git a/src/nvidia/src/rmapi/channel_tests.rs b/src/nvidia/src/rmapi/channel_tests.rs
+index 8b83bce5..15ce38d1 100644
+--- a/src/nvidia/src/rmapi/channel_tests.rs
++++ b/src/nvidia/src/rmapi/channel_tests.rs
+@@ -3510,6 +3510,33 @@ fn nonstall_indexes() {
+     }
+ }
+
++#[test]
++fn pascal_channel_reports_framebuffer_userd_address_space() {
++    let mut world = World::bare();
++    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
++    facts.video = v100().facts.unwrap().video;
++    world.node.gpus.set_facts(GPU, facts).unwrap();
++    let client = world.client;
++    world.populate(client);
++    world.compute_group(TSG, SHARE);
++    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
++    params.userd = 0;
++    params.userd_offset = 0;
++    assert_eq!(
++        world.alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes()).0,
++        0
++    );
++    let mut info = [0u8; 12];
++    put(&mut info, 0, CH0);
++    let (result, reply) = world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info);
++    assert_eq!((result, word(&reply, 8)), (0, memory::ADDR_SPACE_FBMEM));
++    world.node.gpus.set_facts(GPU, v100().facts.unwrap()).unwrap();
++    assert_eq!(
++        world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info).0,
++        status::NOT_SUPPORTED.0
++    );
++}
++
+ #[test]
+ fn register_windows_usermode_and_subdevice_master() {
+     let mut world = World::new();
+diff --git a/src/nvidia/src/rmapi/gpu.rs b/src/nvidia/src/rmapi/gpu.rs
+index e1fd9246..730ca13c 100644
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -4900,6 +4900,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+                 Some(Backing::Virtual { .. }) => return status::INVALID_ARGUMENT,
+                 None => return status::INVALID_STATE,
+             },
++            Kind::Channel => {
++                let Some((gpu, _, aperture)) = self.classes.channels.channel_userd(client, handle)
++                else {
++                    return status::INVALID_STATE;
++                };
++                if aperture != Aperture::Video
++                    || !self.gpus.facts(gpu).is_some_and(|facts| facts.arch()[0] == 0x130)
++                {
++                    return status::NOT_SUPPORTED;
++                }
++                // A framebuffer-backed Pascal channel maps its USERD through BAR1.
++                memory::ADDR_SPACE_FBMEM
++            }
+             // An object without a GPU behind it.
+             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
+             _ => return status::NOT_SUPPORTED,

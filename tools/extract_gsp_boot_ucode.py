@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""Extract 580.x GSP-RM boot ucode from nv-kernel.o_binary into linux-firmware nvfw_bin_hdr files.
+"""Extract 580.x GSP-RM boot ucode from kernel-open nv-kernel.o_binary into linux-firmware nvfw_bin_hdr files.
 
 Produces standard nouveau / linux-firmware layout files under <output-dir>/<chip>/gsp/:
   - bootloader-580.bin    (nvfw_bin_hdr + RM_RISCV_UCODE_DESC + RISC-V image)
   - booter_load-580.bin   (nvfw_bin_hdr + nvfw_hs_header_v2 + sigs/meta/load_hdr + image)
   - booter_unload-580.bin (nvfw_bin_hdr + nvfw_hs_header_v2 + sigs/meta/load_hdr + image)
   - scrubber-580.bin      (AD10x only: ksec2BinArchiveSecurescrubUcode_AD10X)
+  - fmc-580.bin           (GB20x only: ELF32 with hash/signature/publickey/image sections, the
+                           GSP-FMC that FSP authenticates and starts; GB20x has no booters)
+
+Note: The input must be the open-kernel-modules object
+(`kernel-open/nvidia/nv-kernel.o_binary` from the 580.x `.run` installer or
+`open-gpu-kernel-modules` build). The proprietary `kernel/nvidia/nv-kernel.o_binary`
+strips the `kgspBinArchive*` bindata symbols and cannot be used here.
+Currently supports Ampere (`ga102`), Ada (`ad102`) and the GeForce/RTX PRO Blackwell
+chips GB202..GB207 (`gb202`); Hopper and GB10x are out of scope for this extractor.
 
 Usage:
   python3 tools/extract_gsp_boot_ucode.py \\
-      --rm-object /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \\
+      --rm-object /path/to/kernel-open/nvidia/nv-kernel.o_binary \\
       --chip ad102 \\
       --out-dir /lib/firmware/nvidia
 """
@@ -21,77 +30,152 @@ import hashlib
 import os
 import struct
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
 ELF_MAGIC = b"\x7fELF"
 SHT_SYMTAB = 2
+SHT_SYMTAB_SHNDX = 18
+SHN_XINDEX = 0xFFFF
+MAX_HS_SIG_COUNT = 64
 
 
 def align_up(val: int, align: int) -> int:
     return (val + align - 1) & ~(align - 1)
 
 
-def parse_elf64_rodata_and_syms(path: Path) -> tuple[bytes, int, dict[str, tuple[int, int]]]:
+def _check_slice(data_len: int, offset: int, size: int, label: str) -> None:
+    if offset < 0 or size < 0 or offset + size > data_len:
+        raise ValueError(f"{label} out of bounds (offset={offset}, size={size}, file_len={data_len})")
+
+
+def parse_elf64_rodata_and_syms(path: Path) -> tuple[bytes, int, int, dict[str, tuple[int, int]]]:
     data = path.read_bytes()
-    if len(data) < 64 or data[:4] != ELF_MAGIC or data[4] != 2 or data[5] != 1:
+    data_len = len(data)
+    if data_len < 64 or data[:4] != ELF_MAGIC or data[4] != 2 or data[5] != 1:
         raise ValueError(f"{path} is not a little-endian ELF64 object")
 
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
-    sections = []
-    for i in range(e_shnum):
+    if e_shoff == 0 or e_shentsize < 64:
+        raise ValueError(f"{path} has invalid section header table (shoff={e_shoff}, shentsize={e_shentsize})")
+    _check_slice(data_len, e_shoff, e_shentsize, "section header 0")
+
+    sh0_name, sh0_type, _sh0_flags, _sh0_addr, sh0_offset, sh0_size, sh0_link = struct.unpack_from(
+        "<IIQQQQI", data, e_shoff
+    )
+    shnum = sh0_size if e_shnum == 0 else e_shnum
+    shstrndx = sh0_link if e_shstrndx == SHN_XINDEX else e_shstrndx
+    if shnum == 0:
+        raise ValueError(f"{path} has no ELF sections")
+    _check_slice(data_len, e_shoff, shnum * e_shentsize, "section header table")
+    if shstrndx >= shnum:
+        raise ValueError(f"{path} has out-of-range shstrndx={shstrndx} (shnum={shnum})")
+
+    sections: list[tuple[int, int, int, int, int]] = []
+    for i in range(shnum):
         off = e_shoff + i * e_shentsize
         sh_name, sh_type, _flags, _addr, sh_offset, sh_size, sh_link = struct.unpack_from(
             "<IIQQQQI", data, off
         )
         sections.append((sh_name, sh_type, sh_offset, sh_size, sh_link))
 
-    shstr_off = sections[e_shstrndx][2]
+    _, _, shstr_off, shstr_size, _ = sections[shstrndx]
+    _check_slice(data_len, shstr_off, shstr_size, "shstrtab")
 
-    def read_cstr(table_off: int, idx: int) -> str:
-        end = data.index(b"\x00", table_off + idx)
-        return data[table_off + idx : end].decode("ascii", errors="replace")
+    def read_cstr(table_off: int, table_size: int, idx: int, label: str) -> str:
+        if idx >= table_size:
+            raise ValueError(f"{path}: {label} index {idx} out of bounds (size={table_size})")
+        start = table_off + idx
+        limit = table_off + table_size
+        end = data.find(b"\x00", start, limit)
+        if end < 0:
+            raise ValueError(f"{path}: unterminated string in {label} at offset {idx}")
+        return data[start:end].decode("ascii", errors="replace")
 
     rodata_idx = None
     rodata_off = None
+    rodata_size = None
     symtab_sec = None
+    symtab_idx = None
+    shndx_by_link: dict[int, tuple[int, int]] = {}
     for idx, (sh_name, sh_type, sh_offset, sh_size, sh_link) in enumerate(sections):
-        name = read_cstr(shstr_off, sh_name)
+        name = read_cstr(shstr_off, shstr_size, sh_name, "shstrtab")
         if name == ".rodata":
+            _check_slice(data_len, sh_offset, sh_size, ".rodata")
             rodata_idx = idx
             rodata_off = sh_offset
+            rodata_size = sh_size
         if sh_type == SHT_SYMTAB:
+            _check_slice(data_len, sh_offset, sh_size, ".symtab")
             symtab_sec = (sh_offset, sh_size, sh_link)
+            symtab_idx = idx
+        elif sh_type == SHT_SYMTAB_SHNDX:
+            _check_slice(data_len, sh_offset, sh_size, ".symtab_shndx")
+            shndx_by_link[sh_link] = (sh_offset, sh_size)
 
-    if rodata_idx is None or rodata_off is None or symtab_sec is None:
+    if rodata_idx is None or rodata_off is None or rodata_size is None or symtab_sec is None:
         raise ValueError(f"{path} missing .rodata or .symtab")
 
     sym_off, sym_size, str_idx = symtab_sec
-    str_off = sections[str_idx][2]
+    if sym_size % 24 != 0:
+        raise ValueError(f"{path}: .symtab size {sym_size} is not a multiple of 24")
+    if str_idx >= shnum:
+        raise ValueError(f"{path}: .symtab sh_link={str_idx} out of range (shnum={shnum})")
+    _, _, str_off, str_size, _ = sections[str_idx]
+    _check_slice(data_len, str_off, str_size, ".strtab")
+
+    ext_shndx = shndx_by_link.get(symtab_idx)
+
     syms: dict[str, tuple[int, int]] = {}
-    for pos in range(sym_off, sym_off + sym_size, 24):
+    for sym_i, pos in enumerate(range(sym_off, sym_off + sym_size, 24)):
         st_name, _info, _other, st_shndx, st_value, st_size = struct.unpack_from(
             "<IBBHQQ", data, pos
         )
-        if st_shndx == rodata_idx and st_size > 0:
-            name = read_cstr(str_off, st_name)
+        resolved_shndx = st_shndx
+        if st_shndx == SHN_XINDEX:
+            if ext_shndx is None:
+                raise ValueError(
+                    f"{path}: symbol {sym_i} uses SHN_XINDEX without a matching "
+                    f"SHT_SYMTAB_SHNDX section for .symtab (index {symtab_idx})"
+                )
+            if (sym_i + 1) * 4 > ext_shndx[1]:
+                raise ValueError(
+                    f"{path}: truncated SHT_SYMTAB_SHNDX section (size {ext_shndx[1]}) "
+                    f"for symbol index {sym_i}"
+                )
+            resolved_shndx = struct.unpack_from("<I", data, ext_shndx[0] + sym_i * 4)[0]
+        if resolved_shndx == rodata_idx and st_size > 0:
+            name = read_cstr(str_off, str_size, st_name, ".strtab")
             syms[name] = (st_value, st_size)
 
-    return data, rodata_off, syms
+    return data, rodata_off, rodata_size, syms
 
 
 def read_bindata(
     data: bytes,
     rodata_off: int,
+    rodata_size: int,
     syms: dict[str, tuple[int, int]],
     sym: str,
     compressed: bool | None = None,
     expected_len: int | None = None,
 ) -> bytes:
     if sym not in syms:
+        has_gsp_bindata = any(name.startswith("kgspBinArchive") for name in syms)
+        if not has_gsp_bindata:
+            raise KeyError(
+                f"missing symbol {sym}: input ELF has no kgspBinArchive* symbols "
+                "(the proprietary kernel/nvidia/nv-kernel.o_binary strips them; "
+                "pass kernel-open/nvidia/nv-kernel.o_binary from the 580.x .run or open-gpu-kernel-modules)"
+            )
         raise KeyError(f"missing symbol {sym}")
     voff, size = syms[sym]
+    if voff + size > rodata_size:
+        raise ValueError(
+            f"{sym}: symbol range [{voff}, {voff + size}) exceeds .rodata size {rodata_size}"
+        )
     raw = data[rodata_off + voff : rodata_off + voff + size]
     if compressed is False and (expected_len is None or len(raw) == expected_len):
         return raw
@@ -161,34 +245,71 @@ def pack_hs_booter(
 
 
 def extract_hs_archive(
-    data: bytes, rodata_off: int, syms: dict[str, tuple[int, int]], prefix: str
+    data: bytes, rodata_off: int, rodata_size: int, syms: dict[str, tuple[int, int]], prefix: str
 ) -> bytes:
     num_sigs = read_bindata(
-        data, rodata_off, syms, f"{prefix}_BINDATA_LABEL_NUM_SIGS_data", False, expected_len=4
+        data, rodata_off, rodata_size, syms, f"{prefix}_BINDATA_LABEL_NUM_SIGS_data", False, expected_len=4
     )
     count = struct.unpack_from("<I", num_sigs, 0)[0]
+    if count == 0 or count > MAX_HS_SIG_COUNT:
+        raise ValueError(f"{prefix}: invalid HS signature count {count}")
     sig_prod = read_bindata(
         data,
         rodata_off,
+        rodata_size,
         syms,
         f"{prefix}_BINDATA_LABEL_SIG_PROD_data",
         False,
         expected_len=count * 384,
     )
     patch_loc = read_bindata(
-        data, rodata_off, syms, f"{prefix}_BINDATA_LABEL_PATCH_LOC_data", False, expected_len=4
+        data, rodata_off, rodata_size, syms, f"{prefix}_BINDATA_LABEL_PATCH_LOC_data", False, expected_len=4
     )
     patch_sig = read_bindata(
-        data, rodata_off, syms, f"{prefix}_BINDATA_LABEL_PATCH_SIG_data", False, expected_len=4
+        data, rodata_off, rodata_size, syms, f"{prefix}_BINDATA_LABEL_PATCH_SIG_data", False, expected_len=4
     )
     patch_meta = read_bindata(
-        data, rodata_off, syms, f"{prefix}_BINDATA_LABEL_PATCH_META_data", False, expected_len=12
+        data, rodata_off, rodata_size, syms, f"{prefix}_BINDATA_LABEL_PATCH_META_data", False, expected_len=12
     )
     header_prod = read_bindata(
-        data, rodata_off, syms, f"{prefix}_BINDATA_LABEL_HEADER_PROD_data", True, expected_len=36
+        data, rodata_off, rodata_size, syms, f"{prefix}_BINDATA_LABEL_HEADER_PROD_data", True, expected_len=36
     )
-    image_prod = read_bindata(data, rodata_off, syms, f"{prefix}_BINDATA_LABEL_IMAGE_PROD_data", True)
+    image_prod = read_bindata(
+        data, rodata_off, rodata_size, syms, f"{prefix}_BINDATA_LABEL_IMAGE_PROD_data", True
+    )
     return pack_hs_booter(sig_prod, patch_loc, patch_sig, patch_meta, num_sigs, header_prod, image_prod)
+
+
+# FMC section name -> (bindata label, exact size in bytes; None = any)
+FMC_SECTIONS = {
+    "hash": ("UCODE_HASH", 48),
+    "signature": ("UCODE_SIG", 96),
+    "publickey": ("UCODE_PKEY", 97),
+    "image": ("UCODE_IMAGE", None),
+}
+
+
+def pack_fmc(sections: dict[str, bytes]) -> bytes:
+    """Pack the FMC parts as the ELF32 container linux-firmware uses for `fmc-*.bin`."""
+    names = b"\0" + b"".join(n.encode() + b"\0" for n in [".shstrtab", *sections])
+    shnum = len(sections) + 2  # NULL and .shstrtab
+    body = bytearray(52 + 40 * shnum)
+
+    def add(blob: bytes) -> int:
+        body.extend(bytes(-len(body) % 4))
+        off = len(body)
+        body.extend(blob)
+        return off
+
+    shdrs = [bytes(40), struct.pack("<10I", 1, 3, 0x20, 0, add(names), len(names), 0, 0, 1, 0)]
+    for name, blob in sections.items():
+        name_off = names.index(b"\0" + name.encode() + b"\0") + 1
+        shdrs.append(struct.pack("<10I", name_off, 1, 0, 0, add(blob), len(blob), 0, zlib.crc32(blob), 4, 0))
+    body[:52] = struct.pack(
+        "<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01", 0, 0, 1, 0, 0, 52, 0, 52, 0, 0, 40, shnum, 1
+    )
+    body[52 : 52 + 40 * shnum] = b"".join(shdrs)
+    return bytes(body)
 
 
 CHIPS = {
@@ -203,41 +324,86 @@ CHIPS = {
         "booter_unload": "kgspBinArchiveBooterUnloadUcode_AD102",
         "scrubber": "ksec2BinArchiveSecurescrubUcode_AD10X",
     },
+    "gb202": {
+        "bootloader": "kgspBinArchiveGspRmBoot_GB202",
+        "bootloader_image_stored": True,  # not deflated, unlike the older chips'
+        "fmc": "kgspBinArchiveGspRmFmcGfwProdSigned_GB202",
+    },
 }
 
 
-def extract_chip(rm_object: Path, chip: str, out_dir: Path, suffix: str) -> None:
-    data, rodata_off, syms = parse_elf64_rodata_and_syms(rm_object)
-    spec = CHIPS[chip]
-    gsp_dir = out_dir / chip / "gsp"
-    gsp_dir.mkdir(parents=True, exist_ok=True)
+def _write_file_atomic(dst: Path, blob: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+            fh.flush()
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
+
+def extract_chip_from_parsed(
+    data: bytes,
+    rodata_off: int,
+    rodata_size: int,
+    syms: dict[str, tuple[int, int]],
+    chip: str,
+    out_dir: Path,
+    suffix: str,
+) -> None:
+    spec = CHIPS[chip]
     bl_prefix = spec["bootloader"]
-    desc = read_bindata(data, rodata_off, syms, f"{bl_prefix}_BINDATA_LABEL_UCODE_DESC_PROD_data", True)
-    img = read_bindata(data, rodata_off, syms, f"{bl_prefix}_BINDATA_LABEL_UCODE_IMAGE_PROD_data", True)
+    desc = read_bindata(
+        data, rodata_off, rodata_size, syms, f"{bl_prefix}_BINDATA_LABEL_UCODE_DESC_PROD_data", True
+    )
+    img = read_bindata(
+        data, rodata_off, rodata_size, syms, f"{bl_prefix}_BINDATA_LABEL_UCODE_IMAGE_PROD_data",
+        not spec.get("bootloader_image_stored", False),
+    )
     outputs = {
         f"bootloader-{suffix}.bin": pack_riscv_bootloader(desc, img),
-        f"booter_load-{suffix}.bin": extract_hs_archive(data, rodata_off, syms, spec["booter_load"]),
-        f"booter_unload-{suffix}.bin": extract_hs_archive(data, rodata_off, syms, spec["booter_unload"]),
     }
-    if "scrubber" in spec:
-        outputs[f"scrubber-{suffix}.bin"] = extract_hs_archive(data, rodata_off, syms, spec["scrubber"])
+    for part in ("booter_load", "booter_unload", "scrubber"):
+        if part in spec:
+            outputs[f"{part}-{suffix}.bin"] = extract_hs_archive(
+                data, rodata_off, rodata_size, syms, spec[part]
+            )
+    if "fmc" in spec:
+        sections = {}
+        for name, (label, size) in FMC_SECTIONS.items():
+            sym = f"{spec['fmc']}_BINDATA_LABEL_{label}_data"
+            # all four are stored uncompressed (the image is what `hash` and `signature` cover)
+            sections[name] = read_bindata(data, rodata_off, rodata_size, syms, sym, False, expected_len=size)
+        outputs[f"fmc-{suffix}.bin"] = pack_fmc(sections)
 
+    gsp_dir = out_dir / chip / "gsp"
+    gsp_dir.mkdir(parents=True, exist_ok=True)
     for fname, blob in outputs.items():
         dst = gsp_dir / fname
-        dst.write_bytes(blob)
-        os.chmod(dst, 0o644)
+        _write_file_atomic(dst, blob)
         digest = hashlib.sha256(blob).hexdigest()[:16]
         print(f"{dst}: {len(blob)} bytes sha256={digest}...")
 
 
-def main() -> int:
+def extract_chip(rm_object: Path, chip: str, out_dir: Path, suffix: str) -> None:
+    data, rodata_off, rodata_size, syms = parse_elf64_rodata_and_syms(rm_object)
+    extract_chip_from_parsed(data, rodata_off, rodata_size, syms, chip, out_dir, suffix)
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--rm-object",
         type=Path,
         default=Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
-        help="Path to 580.x nv-kernel.o_binary",
+        help="Path to 580.x kernel-open/nvidia/nv-kernel.o_binary (not proprietary kernel/)",
     )
     ap.add_argument(
         "--chip",
@@ -252,11 +418,17 @@ def main() -> int:
         help="Firmware root directory (default: /lib/firmware/nvidia)",
     )
     ap.add_argument("--suffix", default="580", help="Filename version suffix (default: 580)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     chips = list(CHIPS.keys()) if args.chip == "all" else [args.chip]
-    for chip in chips:
-        extract_chip(args.rm_object, chip, args.out_dir, args.suffix)
+    try:
+        data, rodata_off, rodata_size, syms = parse_elf64_rodata_and_syms(args.rm_object)
+        for chip in chips:
+            extract_chip_from_parsed(data, rodata_off, rodata_size, syms, chip, args.out_dir, args.suffix)
+    except (OSError, ValueError, KeyError, zlib.error) as exc:
+        msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+        print(f"error: {msg}", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -22,21 +22,42 @@ occur as whole 32-bit words in a request or reply. User addresses stay as captur
 checked-in JSON is what the oracle tool and the Rust replay test read; this script only
 regenerates it (`--check` compares).
 """
+import argparse
 import json
-import struct
-import sys
+import os
 from pathlib import Path
+import struct
 
 ROOT = Path(__file__).resolve().parents[1]
-CAPTURE = Path("/home/geodd/nvidia-driver/analysis-580.178.04/reports/"
-               "cuda-compute-exact-allocation-ioctl-payloads.jsonl")
+DEFAULT_ANALYSIS_ROOT = Path("/home/geodd/nvidia-driver/analysis-580.178.04")
+CAPTURE_NAME = "cuda-compute-exact-allocation-ioctl-payloads.jsonl"
 TARGET = ROOT / "tools/rmapi_memory_workload.json"
 CLASSES = (0x90f1, 0x503c, 0x50a0, 0x40, 0x3e)
 CONTROLS = (0xd01, 0x503c0102, 0x503c0104, 0x503c0105)
 
 
-def main():
-    rows = [json.loads(line) for line in CAPTURE.read_text().splitlines()]
+def find_capture(explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        if not explicit.is_file():
+            raise SystemExit(f"capture file not found: {explicit}")
+        return explicit
+    analysis = Path(os.environ.get("NV_RS_ANALYSIS_ROOT", str(DEFAULT_ANALYSIS_ROOT)))
+    candidate = analysis / "reports" / CAPTURE_NAME
+    if candidate.is_file():
+        return candidate
+    raise SystemExit(
+        f"capture file not found at {candidate}; pass --input or set NV_RS_ANALYSIS_ROOT"
+    )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true", help="compare output against checked-in JSON")
+    parser.add_argument("--input", type=Path, default=None, help="path to ioctl payload capture JSONL")
+    args = parser.parse_args(argv)
+
+    capture = find_capture(args.input)
+    rows = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines() if line.strip()]
     rows = [row for row in rows if "nvidia-uvm" not in row["device"]]
 
     def number(row):
@@ -51,10 +72,21 @@ def main():
         if number(row) == 0x2b and words(row["after"])[3] == 0x80:
             devices.append(words(row["after"])[2])
             client = words(row["after"])[0]
+    if not devices or client is None:
+        raise SystemExit(f"no RM device allocation (class 0x80) found in {capture}")
     device = devices[-1]
-    subdevice = next(words(row["after"])[2] for row in rows
-                     if number(row) == 0x2b and words(row["after"])[3] == 0x2080
-                     and words(row["after"])[1] == device)
+    subdevice = next(
+        (
+            words(row["after"])[2]
+            for row in rows
+            if number(row) == 0x2b
+            and words(row["after"])[3] == 0x2080
+            and words(row["after"])[1] == device
+        ),
+        None,
+    )
+    if subdevice is None:
+        raise SystemExit(f"no RM subdevice allocation (class 0x2080) for device 0x{device:x} in {capture}")
     rename = {client: 0xc1d00001, device: 0xcaf00000, subdevice: 0xcaf00001}
 
     def canonical(text):
@@ -68,7 +100,7 @@ def main():
     objects, operations = {device, subdevice}, []
     for index, row in enumerate(rows):
         escape = number(row)
-        before, after = words(row["before"]), words(row["after"])
+        after = words(row["after"])
         kind = None
         if escape == 0x2b and after[3] in CLASSES and after[1] in objects:
             kind = "alloc"
@@ -95,12 +127,14 @@ def main():
             request=canonical(row["before"]), reply=canonical(row["after"]),
             params=canonical(row["params_before"]) if row["params_before"] else None,
             params_reply=canonical(row["params_after"]) if row["params_after"] else None))
-    text = json.dumps(dict(source=CAPTURE.name, client=0xc1d00001, device=0xcaf00000,
+    text = json.dumps(dict(source=capture.name, client=0xc1d00001, device=0xcaf00000,
                            subdevice=0xcaf00001, operations=operations), indent=1) + "\n"
-    if "--check" in sys.argv:
-        assert TARGET.read_text() == text, "workload extract differs from the checked copy"
+    if args.check:
+        if not TARGET.is_file() or TARGET.read_text(encoding="utf-8") != text:
+            raise SystemExit("workload extract differs from the checked copy")
     else:
-        TARGET.write_text(text)
+        TARGET.parent.mkdir(parents=True, exist_ok=True)
+        TARGET.write_text(text, encoding="utf-8")
     counts = {}
     for operation in operations:
         counts[operation["kind"]] = counts.get(operation["kind"], 0) + 1

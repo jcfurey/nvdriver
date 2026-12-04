@@ -171,7 +171,8 @@ def check_gsp_msgq_send_recv_checksum_ring_unicorn() -> dict:
     rx_payload = bytes(((i * 17 + 3) & 0xFF) for i in range(8500))
     rx_rpc = _rust_rpc_header(0x1002, len(rx_payload), seq=0, res=0, res_priv=0)
     rx_frame, rx_elems = _rust_pack_message(0, rx_rpc, rx_payload)
-    assert rx_elems == 3
+    if rx_elems != 3:
+        raise AssertionError(f"expected 3 RX message elements, got {rx_elems}")
     padded_rx = rx_frame + b"\x00" * (rx_elems * PAGE - len(rx_frame))
     for p_i in range(rx_elems):
         ring_p = (6 + p_i) % RING_PAGES
@@ -264,7 +265,8 @@ def check_gsp_continuation_record_split_reassemble_unicorn() -> dict:
         recv_calls.append((exp_func, exp_seq))
         idx = len(recv_calls) - 1
         f, s, chunk = reply_chunks[idx]
-        assert f == exp_func and s == exp_seq, f"recv mismatch {(f, s)} vs {(exp_func, exp_seq)}"
+        if f != exp_func or s != exp_seq:
+            raise AssertionError(f"recv mismatch {(f, s)} vs {(exp_func, exp_seq)}")
         hdr = _rust_rpc_header(f, len(chunk), seq=s, res=0, res_priv=0)
         emu.write(msg_buf, hdr + chunk)
         return 0

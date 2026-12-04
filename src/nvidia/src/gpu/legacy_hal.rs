@@ -16,6 +16,7 @@ pub trait Io {
 
 pub struct LegacyHal {
     base: NonZeroU64,
+    index: u32,
     image: [u8; 0x50],
 }
 
@@ -23,9 +24,17 @@ impl LegacyHal {
     /// Original 006656 root-form object; typed shared Rust registry owns parent
     /// links and lifetime instead of a fabricated native C++ parent.
     pub fn gv100(base: NonZeroU64) -> Result<Self, NvStatus> {
+        Self::selected(base, 0x23)
+    }
+    /// Shared original006656 root metadata, with an actually registered HAL.
+    pub fn selected(base: NonZeroU64, index: u32) -> Result<Self, NvStatus> {
+        if !matches!(index, 0x20 | 0x23) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         base.get().checked_add(0x50).ok_or(NvStatus(0x40))?;
         let mut object = Self {
             base,
+            index,
             image: [0; 0x50],
         };
         for (offset, value) in [
@@ -50,7 +59,7 @@ impl LegacyHal {
     }
 
     pub fn index(&self) -> u32 {
-        35
+        self.index
     }
 
     pub fn setup_labels(&self) -> &'static [u64; 2] {
@@ -75,11 +84,11 @@ impl LegacyHal {
         io.store_gpu(0xde0, 32, u64::from(boot0))?;
         io.store_gpu(0xde4, 32, u64::from(boot42))?;
         let mut slots = [false; 113];
-        slots[35] = true;
+        slots[self.index as usize] = true;
         let Some(index) = crate::hardware::chip_dispatch(key, boot42, &slots) else {
             return Ok(NvStatus(0x56));
         };
-        if index != 35 {
+        if index != self.index as usize {
             return Err(NvStatus(0x40));
         }
         io.store_gpu(0x9e8, 32, index as u64)?;
@@ -770,6 +779,91 @@ pub mod mmu_v2_pascal {
         pub is_page_table: bool,
     }
 
+    /// One 2 MiB Pascal BAR1 page-table span backed by owned VRAM.
+    ///
+    /// The caller must zero all five table pages before writing the returned
+    /// entries. Unused directory slots and PTEs must remain invalid.
+    pub struct Bar1VramSpan {
+        table: u64,
+        data: u64,
+        pages: u16,
+    }
+
+    impl Bar1VramSpan {
+        pub const PAGE: u64 = 0x1000;
+        pub const VA: u64 = 0x20_0000;
+        pub const TABLE_BYTES: u64 = 5 * Self::PAGE;
+
+        pub fn new(table: u64, data: u64, bytes: u64) -> Option<Self> {
+            if table == 0
+                || data == 0
+                || bytes == 0
+                || bytes > Self::VA
+                || (table | data | bytes) & (Self::PAGE - 1) != 0
+            {
+                return None;
+            }
+            let table_end = table.checked_add(Self::TABLE_BYTES)?;
+            let data_end = data.checked_add(bytes)?;
+            if table_end > 1 << 37 || data_end > 1 << 37 || (table < data_end && data < table_end) {
+                return None;
+            }
+            Some(Self {
+                table,
+                data,
+                pages: (bytes / Self::PAGE) as u16,
+            })
+        }
+
+        pub fn directories(&self) -> [(u64, u64); 4] {
+            let single = |page| {
+                encode_pde_single(PdeSingleParams {
+                    aperture: Aperture::VideoMemory,
+                    volatile: false,
+                    addr: self.table + page * Self::PAGE,
+                })
+            };
+            let dual = encode_pde_multi(PdeMultiParams {
+                aperture_big: Aperture::Invalid,
+                vol_big: false,
+                addr_big: 0,
+                aperture_small: Aperture::VideoMemory,
+                vol_small: false,
+                addr_small: self.table + 4 * Self::PAGE,
+            });
+            // VA = 2 MiB uses PDE0 index 1 and zero for the upper indices.
+            [
+                (0, single(1)),
+                (Self::PAGE, single(2)),
+                (2 * Self::PAGE, single(3)),
+                (3 * Self::PAGE + 16 + 8, dual[1]),
+            ]
+        }
+
+        pub fn pte(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= self.pages {
+                return None;
+            }
+            let page = u64::from(index);
+            let word = encode_pte(PteParams {
+                valid: true,
+                aperture: Aperture::VideoMemory,
+                volatile: false,
+                encrypted: false,
+                privilege: false,
+                read_only: false,
+                atomic_disable: true,
+                phys_addr: self.data + page * Self::PAGE,
+                peer_id: 0,
+                comptagline: 0,
+                kind: 0,
+            });
+            // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
+            // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
+            Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+        }
+    }
+
     /// Exact `_nv040762rm` (`gmmuFmtInitLevels_GP10X`): 6 levels covering 49-bit VA.
     pub const fn init_levels_gp10x() -> [LevelFmt; 6] {
         [
@@ -1286,7 +1380,8 @@ pub mod pre_gsp_boot {
     }
 
     /// Encode WPR1 region query via self-indexed `NV_PFB_PRI_MMU_WPR_INFO` (`0x100cd4`,
-    /// REA `_nv016745rm`/`_nv016948rm`).
+    /// REA `_nv016745rm`/`_nv016948rm`). Full bounds/access decoding is
+    /// `acr_wpr_region::read_region`; register `0x100cd0` is VPR.
     pub fn encode_wpr_query_mmio() -> [MmioOp; 4] {
         [
             MmioOp::Write32 {
@@ -1548,6 +1643,56 @@ pub mod fifo {
         profile_for_chip(chip).runlist_entry_bytes
     }
 
+    /// Decode the copy-engine records in the Pascal PTOP device-info table.
+    pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
+        let mut copy = [None; 9];
+        let mut fields = 0u8;
+        let mut instance = None;
+        let mut runlist = None;
+        let mut engine_type = None;
+
+        for word in words {
+            if word == u32::MAX || word >> 20 == 0xbad {
+                return None;
+            }
+            let tag = word & 3;
+            if word == 0 && fields == 0 {
+                continue;
+            }
+            if tag == 0 || fields & (1 << tag) != 0 {
+                return None;
+            }
+            fields |= 1 << tag;
+            match tag {
+                1 => instance = Some(((word >> 26) & 15) as usize),
+                2 if word & 16 != 0 => runlist = Some(((word >> 21) & 15) as u8),
+                3 => engine_type = Some((word & 0x7fff_fffc) >> 2),
+                _ => {}
+            }
+            if word >> 31 != 0 {
+                continue;
+            }
+
+            let ce = match engine_type? {
+                ty @ 1..=3 => Some((ty - 1) as usize),
+                0x13 => Some(instance?),
+                _ => None,
+            };
+            if let Some(ce) = ce {
+                let slot = copy.get_mut(ce)?;
+                if slot.replace(runlist?).is_some() {
+                    return None;
+                }
+            }
+            fields = 0;
+            instance = None;
+            runlist = None;
+            engine_type = None;
+        }
+
+        (fields == 0).then_some(copy)
+    }
+
     /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
     pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
         [chid & 0x0fff, 0]
@@ -1569,6 +1714,33 @@ pub mod fifo {
             | ((tsg_length as u32) << 16);
         let w1 = tsg_id & 0x0fff;
         [w0, w1]
+    }
+
+    /// Pascal TSG identifier, timeslice and member count share word zero.
+    pub const fn encode_pascal_runlist_tsg(
+        id: u32,
+        length: u8,
+        scale: u8,
+        timeout: u8,
+    ) -> Option<[u32; 2]> {
+        if id >= 4096 || length >= 64 || scale >= 16 {
+            return None;
+        }
+        let control = (1 << 13) | (scale as u32) << 14 | (timeout as u32) << 18;
+        Some([id | control | (length as u32) << 26, 0])
+    }
+
+    /// Pascal stores the CHID/runqueue and VRAM instance page in separate words.
+    pub const fn encode_pascal_runlist_channel(entry: [u32; 4]) -> Option<[u32; 2]> {
+        if entry[0] & 0x30 != 0 || entry[3] > 0xfff {
+            return None;
+        }
+        let channel = entry[2] & 0xfff;
+        let runqueue = (entry[0] >> 1) & 1;
+        Some([
+            channel | (runqueue << 14),
+            (entry[2] >> 12) | (entry[3] << 20),
+        ])
     }
 
     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
@@ -1713,6 +1885,72 @@ mod tests {
             self.bytes[start..start + length].copy_from_slice(&value.to_le_bytes()[..length]);
             Ok(())
         }
+    }
+
+    #[test]
+    fn pascal_copy_runlists_match_next_p100_and_p104() {
+        // PR #282 hardware fixtures (7d19fff). Nonzero words from the hardware PTOP table at BAR0 0x22700.
+        let gp100 = [
+            0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad, 0x9ce30e3e,
+            0x8000004f, 0x41040b5, 0xac03aa3e, 0x8000004f, 0x81040dd, 0x84289e3e, 0x80000043,
+            0x84015, 0x8c679c3e, 0x80000037, 0x87095, 0x8848243e, 0x8000003b, 0x1c80cd, 0x9080a63e,
+            0x8000003b, 0x41cc08d, 0xa1052c3e, 0x8000004f, 0xc1040e5, 0xa525ae3e, 0x8000004f,
+            0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
+            0x800b320e, 0x8000004b, 0xa00001,
+        ];
+        let gp104 = [
+            0x8006183e, 0x80000003, 0x400005, 0x9c028c3e, 0x8000004f, 0x1040ad, 0xa0030e3e,
+            0x8000004f, 0x41040b5, 0x94a3aa3e, 0x8000004f, 0x81040dd, 0x8c679c3e, 0x80000037,
+            0x87095, 0x98c52c3e, 0x8000004f, 0xc1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_copy_runlists(gp100),
+            Some([
+                Some(6),
+                Some(7),
+                Some(0),
+                Some(8),
+                Some(9),
+                Some(10),
+                None,
+                None,
+                None,
+            ])
+        );
+        assert_eq!(
+            fifo::pascal_copy_runlists(gp104),
+            Some([
+                Some(0),
+                Some(0),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ])
+        );
+
+        // A data word with runlist 5 followed by each direct CE type.
+        for ty in 1..=3 {
+            let copy = fifo::pascal_copy_runlists([0x80a0_0012, (ty << 2) | 3]).unwrap();
+            assert_eq!(copy[(ty - 1) as usize], Some(5));
+        }
+        let ce2 = [0x80a0_0012, 0x0f];
+        assert_eq!(fifo::pascal_copy_runlists(ce2.into_iter().chain(ce2)), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0], ce2[0], ce2[1]]), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0]]), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0], 0, ce2[1]]), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0], 0x4f]), None);
+        assert_eq!(fifo::pascal_copy_runlists([0x0f]), None);
+        assert_eq!(fifo::pascal_copy_runlists([0x80a0_0002, 0x0f]), None);
+        assert_eq!(
+            fifo::pascal_copy_runlists([ce2[0], 0x8000_004f, 0x2400_0001]),
+            None
+        );
+        assert_eq!(fifo::pascal_copy_runlists([u32::MAX]), None);
+        assert_eq!(fifo::pascal_copy_runlists([0xbad0_0000]), None);
     }
 
     #[test]
@@ -1911,6 +2149,41 @@ mod tests {
                 val: 0x8000_00c1
             }
         );
+    }
+
+    #[test]
+    fn pascal_bar1_vram_span_has_distinct_userd_pages() {
+        use mmu_v2_pascal::Bar1VramSpan as Span;
+        let table = 0x3fcd_fa000;
+        let data = 0x3fce_00000;
+        let span = Span::new(table, data, Span::VA).unwrap();
+        for index in 0..512 {
+            let (offset, pte) = span.pte(index).unwrap();
+            assert_eq!(offset, 4 * Span::PAGE + 8 * u64::from(index));
+            assert_eq!(pte & 7, 1); // Valid with a VRAM aperture.
+            assert_eq!(
+                ((pte >> 8) & 0x01ff_ffff) << 12,
+                data + u64::from(index) * Span::PAGE
+            );
+        }
+        assert!(span.pte(512).is_none());
+        assert!(Span::new(data, data, Span::PAGE).is_none());
+        assert!(Span::new(table, data, Span::VA + Span::PAGE).is_none());
+        assert_eq!(
+            span.directories(),
+            [
+                (0, 0x3fcdfb02),
+                (0x1000, 0x3fcdfc02),
+                (0x2000, 0x3fcdfd02),
+                (0x3018, 0x3fcdfe02),
+            ],
+        );
+        assert_eq!(span.pte(0), Some((0x4000, 0x3fce0081)));
+        assert_eq!(span.pte(511), Some((0x4ff8, 0x3fcfff81)));
+        let limit = 1u64 << 37;
+        assert!(Span::new(table, limit - Span::PAGE, Span::PAGE).is_some());
+        assert!(Span::new(table, limit, Span::PAGE).is_none());
+        assert!(Span::new(table, data + 1, Span::PAGE).is_none());
     }
 
     #[test]
@@ -2128,6 +2401,16 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
         assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(
+            fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
+            Some([0x2201_2007, 0])
+        );
+        assert_eq!(fifo::encode_pascal_runlist_tsg(7, 64, 0, 0x80), None);
+        assert_eq!(
+            fifo::encode_pascal_runlist_channel([2, 0, 0x3fc0_0007, 3]),
+            Some([0x4007, 0x0033_fc00]),
+        );
+        assert_eq!(fifo::encode_pascal_runlist_channel([0x30, 0, 7, 0]), None);
         let rl = fifo::encode_runlist_submit_mmio(0x12345, 2, 16, 1);
         assert_eq!(
             rl[0],

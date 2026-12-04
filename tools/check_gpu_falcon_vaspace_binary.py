@@ -97,14 +97,19 @@ fixture.
 import hashlib
 import json
 from pathlib import Path
+import sys
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_acr_falcon_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
 
 HERE = Path(__file__).resolve()
 SOURCE = HERE.with_name("check_gpu_bar2_setup_binary.py")
 INSTALL = "for name, handler in HANDLERS.items():"
 CASES = "\nrows = []\n"
 source = SOURCE.read_text()
-assert source.count(INSTALL) == 1 and source.count(CASES) == 1
-exec(compile(source[:source.index(INSTALL)], str(SOURCE), "exec"), globals())  # noqa: S102
+require(source.count(INSTALL) == 1 and source.count(CASES) == 1)
+exec(compile(source[:source.index(INSTALL)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
 # ------------------------------------------------------------ fixture replacements
 (base_fill, base_copy, base_bar2_access, base_map_descriptor, base_unmap_descriptor,
@@ -144,7 +149,7 @@ def fill(a):
     if not falcon() or not in_bar2(a[0]):
         return base_fill(a)
     offset, value, size = a[0] - BAR2, a[1] & 0xff, a[2] & 0xffffffff
-    assert (offset & 0xfff) + size <= 0x1000
+    require((offset & 0xfff) + size <= 0x1000)
     physical = translate(offset)
     fb_store(physical, bytes([value]) * size)
     emit(f"Z:{offset:x}:{physical:x}:{size:x}:{value:x}")
@@ -155,11 +160,11 @@ def copy(a):
     if not falcon():
         return base_copy(a)
     destination, source_address, size = a[0], a[1], a[2] & 0xffffffff
-    assert not in_bar2(source_address)
+    require(not in_bar2(source_address))
     data = bytes(cpu.mem_read(source_address, size))
     if in_bar2(destination):
         offset = destination - BAR2
-        assert (offset & 0xfff) + size <= 0x1000
+        require((offset & 0xfff) + size <= 0x1000)
         physical = translate(offset)
         fb_store(physical, data)
         emit(f"C:{offset:x}:{physical:x}:{data.hex()}")
@@ -209,7 +214,7 @@ def unmap_descriptor(a):
     if not falcon():
         return base_unmap_descriptor(a)
     descriptor, flags = a[1], a[2] & 0xffffffff
-    assert descriptor in state["mapped"] and descriptor not in state["cached"]
+    require(descriptor in state["mapped"] and descriptor not in state["cached"])
     if flags & 0x10:
         address, size = state["mapped"].pop(descriptor)
         emit(f"u:{address:x}:{size:x}")
@@ -227,7 +232,7 @@ def destroy_descriptor(a):
         return base_destroy_descriptor(a)
     if a[0] not in state["mapped"]:
         return 0
-    assert a[0] in state["cached"], "descriptor destroyed while mapped"
+    require(a[0] in state["cached"], "descriptor destroyed while mapped")
     state["cached"].remove(a[0])
     address, size = state["mapped"].pop(a[0])
     emit(f"d:{address:x}:{size:x}")
@@ -266,9 +271,9 @@ HANDLERS.update({  # noqa: F821
     "_nv043773rm": unmap_descriptor, "_nv043699rm": destroy_descriptor,
     "_nv043691rm": framebuffer_allocate, "_nv043704rm": framebuffer_free,
     "_nv059509rm": timeout_start})
-assert set(REPLACED) <= set(HANDLERS)  # noqa: F821
+require(set(REPLACED) <= set(HANDLERS))  # noqa: F821
 
-exec(compile(source[source.index(INSTALL):source.index(CASES)], str(SOURCE), "exec"),  # noqa: S102
+exec(compile(source[source.index(INSTALL):source.index(CASES)], str(SOURCE), "exec", optimize=0),  # noqa: S102
      globals())
 
 # ------------------------------------------------------------ the Falcon environment
@@ -322,7 +327,7 @@ def falcon_case(name, record=False, mmu=(), **changes):
     # The BAR2 bring-up of the physical layout; its own row is not part of this oracle.
     status, unused, unused = run("bar2", **V100)
     rows.pop()
-    assert status == 0
+    require(status == 0)
     hook = None
     if record:
         # Coverage from here on: the environment's creators, then the Falcon phase.
@@ -332,23 +337,23 @@ def falcon_case(name, record=False, mmu=(), **changes):
     wq(externals["os_page_size"], 0x1000)
     wq(by_name["_nv029075rm"], SYSTEM)
     wq(GPU + 0x1e60, OBJ_1E60)
-    assert call("_nv040666rm", GPU, MMU) & 0xffffffff == 0
-    assert [d(MMU + offset) for offset in range(0x4c0, 0x4e0, 4)] == [2] * 8
+    require(call("_nv040666rm", GPU, MMU) & 0xffffffff == 0)
+    require([d(MMU + offset) for offset in range(0x4c0, 0x4e0, 4)] == [2] * 8)
     fifo, object_22d8, falcon_object, slot = (allocate(0x4000), allocate(0x1000),
                                               allocate(0x1000), allocate(16))
     for binder in ("_nv005912rm", "_nv005792rm"):
         call(binder, fifo, CHIP, RM)
-    assert q(fifo + 0x1e0) == by_name["_nv040359rm"]
+    require(q(fifo + 0x1e0) == by_name["_nv040359rm"])
     wq(GPU + 0x22d0, fifo)
     wq(GPU + 0x22d8, object_22d8)
     # OBJVMM by its own class definition (class 0xa030ab, creator at +0x10).
-    assert d(by_name["_nv003171rm"] + 4) == 0xa030ab
-    assert call("_nv006057rm", slot, 0, by_name["_nv003171rm"], 0) & 0xffffffff == 0
+    require(d(by_name["_nv003171rm"] + 4) == 0xa030ab)
+    require(call("_nv006057rm", slot, 0, by_name["_nv003171rm"], 0) & 0xffffffff == 0)
     wq(SYSTEM + 0x230, q(slot))
     call("_nv005876rm", falcon_object, CHIP, RM)
     for offset, function in FALCON_SLOTS.items():
-        assert q(falcon_object + offset) == by_name[function], hex(offset)
-    assert q(MEMMGR + 0x358) == by_name["_nv044111rm"]
+        require(q(falcon_object + offset) == by_name[function], hex(offset))
+    require(q(MEMMGR + 0x358) == by_name["_nv044111rm"])
     wd(GPU + 0xc9c, 0)
     wd(GPU + 0x5308, 0xc00000)
     state["case"].update(pages=[case["image"], case["instance"], *case["levels"]],
@@ -357,16 +362,16 @@ def falcon_case(name, record=False, mmu=(), **changes):
     kept = dict(state["mapped"])
     # The image descriptor as the HS runner creates and allocates it.
     size = (case["image_bytes"] + 0xff) & ~0xff
-    assert call("_nv043694rm", slot, GPU, size, 0x100, 1, 2,
-                stack=(case["cache"], 0)) & 0xffffffff == 0
+    require(call("_nv043694rm", slot, GPU, size, 0x100, 1, 2,
+                stack=(case["cache"], 0)) & 0xffffffff == 0)
     image = q(slot)
     wd(image + 0xa0, 0x82)
     call("_nv043691rm", image)
     create = call("_nv028420rm", GPU, falcon_object) & 0xffffffff
     space = q(falcon_object + 0x648)
-    assert create == 0 and space
+    require(create == 0 and space)
     for offset, function in SPACE_SLOTS.items():
-        assert q(q(space) + offset) == by_name[function], hex(offset)
+        require(q(q(space) + offset) == by_name[function], hex(offset))
     va = allocate(16)
     mapped = call("_nv028379rm", GPU, falcon_object, 0, image, va) & 0xffffffff
     address = q(va)
@@ -376,15 +381,15 @@ def falcon_case(name, record=False, mmu=(), **changes):
     wb(falcon_object + 0x628, 1)
     wq(falcon_object + 0x630, address)
     teardown = call("_nv028781rm", GPU, falcon_object, image, 0) & 0xffffffff
-    assert not state["continuations"] and not state["case"]["pages"]
-    assert q(falcon_object + 0x648) == 0 and q(falcon_object + 0x618) == 0
+    require(not state["continuations"] and not state["case"]["pages"])
+    require(q(falcon_object + 0x648) == 0 and q(falcon_object + 0x618) == 0)
     # Only the image is left: every page of the space and the instance block were released.
-    assert list(state["address"]) == [image] and state["mapped"] == kept
+    require(list(state["address"]) == [image] and state["mapped"] == kept)
     if hook is not None:
         cpu.hook_del(hook)
     state["falcon"] = False
     events = list(state["events"])
-    assert not any(token.startswith("e:") for token in events), events
+    require(not any(token.startswith("e:") for token in events), events)
     inputs = [case["image"], case["image_bytes"], case["cache"], case["instance"],
               *case["levels"], case["bar2_base"]]
     rows.append(f"{name};" + " ".join(f"{value:x}" for value in inputs)
@@ -405,15 +410,15 @@ def stores(events, page):
 
 # ------------------------------------------------- the traced V100 case
 traced = falcon_case("v100", record=True)
-assert traced["status"] == (0, 0, 0) and traced["va"] == 0x1000, traced
-assert traced["phases"] == ["_nv028536rm", "_nv060601rm", "_nv004253rm", "_nv040832rm",
+require(traced["status"] == (0, 0, 0) and traced["va"] == 0x1000, traced)
+require(traced["phases"] == ["_nv028536rm", "_nv060601rm", "_nv004253rm", "_nv040832rm",
                             "_nv044111rm", "_nv026096rm", "_nv026107rm", "_nv004257rm",
-                            "_nv060602rm", "_nv028537rm"], traced["phases"]
+                            "_nv060602rm", "_nv028537rm"], traced["phases"])
 # The image descriptor has cache attribute 1 at +0x7c, so _nv028379rm passes flags 0.
-assert traced["flags"] == 0
+require(traced["flags"] == 0)
 # _nv044028rm is replaced only outside the Falcon phase; _nv005245rm only for the GPU block.
 ORIGINAL_HERE = {"_nv044028rm", "_nv005245rm"}
-assert ORIGINAL_HERE <= executed
+require(ORIGINAL_HERE <= executed)
 falcon_executed = sorted(executed - set(HOOKED) - set(ADDED) | ORIGINAL_HERE)
 entries = {
     "instance_block": stores(traced["events"], 0x7fdf78000),
@@ -456,10 +461,10 @@ for bar2_base in (0, 0x1000, 0x5000, 0x1ff000, 0x200000):
 falcon_case("poll", mmu=[0, 0x10000, 0, 0x8000] * 64)
 falcon_case("poll", mmu=[0x10000, 0x8000] * 64)
 
+CHECK_MODE = "--check" in sys.argv
 out = ROOT / "target/gpu-stage"
-out.mkdir(parents=True, exist_ok=True)
 oracle = "\n".join(rows) + "\n"
-(out / "original-falcon-vaspace.txt").write_text(oracle)
+write_or_check_text(out / "original-falcon-vaspace.txt", oracle, check=CHECK_MODE)
 digest = hashlib.sha256(oracle.encode()).hexdigest()
 kinds = {}
 for row in rows:
@@ -499,7 +504,7 @@ report = {
              "and the objects listed under fixture_inputs are fixture-supplied; no hardware "
              "executed. Not covered: allocation failures, an instance block outside the "
              "framebuffer, an image of more than 16 pages, a second mapping in the space."}
-(ROOT / "reports/gpu-falcon-vaspace-original.json").write_text(json.dumps(report, indent=2) + "\n")
+write_or_check_json(ROOT / "reports/gpu-falcon-vaspace-original.json", report, check=CHECK_MODE)
 print(f"{len(rows)} original Falcon address-space cases; executed {len(falcon_executed)} "
       f"original functions after the BAR2 bring-up; oracle SHA-256 {digest}")
 for label, tokens in entries.items():

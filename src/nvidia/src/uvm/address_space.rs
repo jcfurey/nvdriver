@@ -218,19 +218,19 @@ pub fn dup_address_space(
     if result != status::OK {
         return Ok(Err(result));
     }
-    let result = 'checks: {
+    let result: Result<NvStatus, Unavailable> = (|| {
         let gpu = match objects.gpu_of_device(client, device.handle)? {
             Ok(gpu) => gpu,
-            Err(result) => break 'checks result,
+            Err(result) => return Ok(result),
         };
         let view = match objects.va_space(client, device.handle, space.handle)? {
             Ok(view) => view,
-            Err(result) => break 'checks result,
+            Err(result) => return Ok(result),
         };
         if !view.externally_owned {
-            break 'checks status::INVALID_FLAGS;
+            return Ok(status::INVALID_FLAGS);
         }
-        match address_space_info(
+        address_space_info(
             api,
             objects,
             devices,
@@ -239,19 +239,19 @@ pub fn dup_address_space(
             gpu.mig_in_use,
             out,
             scratch,
-        ) {
-            Ok(result) => result,
-            Err(unavailable) => {
-                api.free(client, space.handle)?;
-                return Err(unavailable);
-            }
+        )
+    })();
+    match result {
+        Ok(st) if st == status::OK => Ok(Ok(space)),
+        Ok(st) => {
+            api.free(client, space.handle)?;
+            Ok(Err(st))
         }
-    };
-    if result != status::OK {
-        api.free(client, space.handle)?;
-        return Ok(Err(result));
+        Err(unavailable) => {
+            api.free(client, space.handle)?;
+            Err(unavailable)
+        }
     }
-    Ok(Ok(space))
 }
 
 /// `rm_gpu_ops_address_space_create` -> `_nv046771rm`: a VA space of the session's own
@@ -398,17 +398,19 @@ pub fn set_page_directory(
     if result != status::OK {
         return Ok(Err(result));
     }
-    api.interface(Interface::GpuLockInternal)?;
-    let result = set_locked(
-        api,
-        objects,
-        device,
-        space,
-        physical_address,
-        entries,
-        video_memory,
-        pasid,
-    );
+    let result = (|| {
+        api.interface(Interface::GpuLockInternal)?;
+        set_locked(
+            api,
+            objects,
+            device,
+            space,
+            physical_address,
+            entries,
+            video_memory,
+            pasid,
+        )
+    })();
     locks.release()?;
     result
 }
@@ -491,8 +493,10 @@ pub fn unset_page_directory(
     if result != status::OK {
         return Ok(result);
     }
-    api.interface(Interface::GpuLockInternal)?;
-    let result = unset_locked(api, objects, device, space);
+    let result = (|| {
+        api.interface(Interface::GpuLockInternal)?;
+        unset_locked(api, objects, device, space)
+    })();
     locks.release()?;
     result
 }

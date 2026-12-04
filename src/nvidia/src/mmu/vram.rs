@@ -8,6 +8,8 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use nv_rs_abi::NvStatus;
+/// Register read by the original `_nv041679rm` local-memory-size HAL.
+pub const LOCAL_MEMORY_RANGE: u32 = 0x0010_0ce0;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
@@ -39,6 +41,16 @@ pub fn usable_bytes(raw: u32) -> u64 {
         bytes
     }
 }
+
+/// Read the original local-memory-size HAL through a caller-owned register reader.
+///
+/// The caller selects the matching HAL and holds its register lock. This performs
+/// one read, preserves the reader's error, and does not infer capacity from BAR1.
+/// Zero remains zero, as in `_nv041679rm`; this does not establish DRAM readiness
+/// or subtract firmware, display, or allocator reservations.
+pub fn read_usable_bytes<E>(read: impl FnOnce(u32) -> Result<u32, E>) -> Result<u64, E> {
+    read(LOCAL_MEMORY_RANGE).map(usable_bytes)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Discovered {
     bytes: u64,
@@ -54,6 +66,13 @@ impl Discovered {
     }
     pub fn protected(self) -> [Option<Range>; 2] {
         self.wpr
+    }
+    /// Returns a copy whose addressable VRAM size is clamped downward to `limit_mb` MiB
+    /// (`0` = unclamped) while preserving partition count and hardware WPR ranges.
+    #[inline]
+    pub const fn with_vram_limit_mb(mut self, limit_mb: u32) -> Self {
+        self.bytes = clamp_vram_bytes(self.bytes, limit_mb);
+        self
     }
 }
 /// 3-tier VRAM sizing across Maxwell–Blackwell (`_nv005925rm`):
@@ -113,6 +132,136 @@ pub const fn clamp_vram_bytes(detected_bytes: u64, limit_mb: u32) -> u64 {
     } else {
         detected_bytes
     }
+}
+
+/// Resolves the effective VRAM limit in MiB for a PCI BDF, preferring a per-BDF entry in
+/// `vram_limit_mb_map` (e.g. `"0000:41:00.0=40960,42:00.0=0"`) over the global `vram_limit_mb`.
+///
+/// An explicit `=0` entry disables clamping for that specific board even when a global
+/// ceiling is set.
+pub fn effective_vram_limit_mb_for_bdf(
+    global_limit_mb: u32,
+    map_spec: &[u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> u32 {
+    if !map_spec.is_empty() {
+        crate::gpu::hbm_clock::parse_bdf_clock_override_bytes(map_spec, domain, bus, dev, func)
+            .unwrap_or(global_limit_mb)
+    } else {
+        global_limit_mb
+    }
+}
+
+/// Clamps a GSP-RM client heap end address `[heap_base, natural_last]` downward to an
+/// absolute VRAM ceiling of `limit_mb` MiB (`limit_bytes - 1`) while leaving WPR2 / FRTS /
+/// internal top-of-VRAM allocations intact (`#174`: single source of truth for `client_last`,
+/// `Node` allocator, `FB_GET_INFO_V2`, and `NVOS32_FUNCTION_INFO`).
+///
+/// Returns `None` if `natural_last < heap_base` or the configured ceiling falls below
+/// `heap_base` (empty client heap), so callers reject or avoid publishing an inverted range.
+#[inline]
+pub const fn clamp_client_heap_last(
+    heap_base: u64,
+    natural_last: u64,
+    limit_mb: u32,
+) -> Option<u64> {
+    if natural_last < heap_base {
+        return None;
+    }
+    if limit_mb == 0 {
+        return Some(natural_last);
+    }
+    let ceiling = ((limit_mb as u64) << 20).saturating_sub(1);
+    if ceiling < heap_base {
+        return None;
+    }
+    Some(if ceiling < natural_last {
+        ceiling
+    } else {
+        natural_last
+    })
+}
+
+/// Computes the effective `vram_limit_bytes` cap for `NV2080_CTRL_CMD_FB_GET_INFO_V2`
+/// `RAM_SIZE` patching on GSP-RM GPUs: returns `0` when no limit is configured (`limit_mb == 0`)
+/// or physical framebuffer size is unknown, and otherwise bounds `limit_mb << 20` by the physical
+/// framebuffer size (`physical_fb_bytes`) so an oversized limit neither inflates `RAM_SIZE` past
+/// installed VRAM nor lowers a valid firmware `RAM_SIZE` to the smaller client-heap size.
+#[inline]
+pub const fn effective_vram_limit_bytes(physical_fb_bytes: u64, limit_mb: u32) -> u64 {
+    if limit_mb == 0 || physical_fb_bytes == 0 {
+        return 0;
+    }
+    let configured = (limit_mb as u64) << 20;
+    if configured < physical_fb_bytes {
+        configured
+    } else {
+        physical_fb_bytes
+    }
+}
+
+/// Computes `(vram_cursor, vram_floor, video_last)` for a GV100-class VRAM ceiling:
+/// - `vram_usable == 0` (unprobed fallback): assumes 32 GiB (`0x8_0000_0000`).
+/// - `vram_usable >= 1 GiB`: reserves top 48 MiB (`0x0300_0000`) for placement/PMU/WPR,
+///   places the internal downward allocator in `[top - 512 MiB .. top - 48 MiB)`, and
+///   exposes `[0 .. top - 512 MiB)` as the RM user video heap.
+/// - `0 < vram_usable < 1 GiB` (e.g. a small `vram_limit_mb` clamp): scales the reserved
+///   headroom and internal window proportionally inside `[0, vram_usable)` so neither the
+///   allocator window nor `video_last` ever exceeds the clamped limit.
+#[inline]
+pub const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
+    if vram_usable == 0 {
+        let top = 0x8_0000_0000u64;
+        let cursor = top - 0x0300_0000;
+        let floor = top - 0x2000_0000;
+        return (cursor, floor, floor - 1);
+    }
+    if vram_usable >= 0x4000_0000 {
+        let cursor = vram_usable - 0x0300_0000;
+        let floor = vram_usable - 0x2000_0000;
+        return (cursor, floor, floor - 1);
+    }
+    let top = vram_usable & !0xfff;
+    let reserve_top = (top / 16) & !0xfff;
+    let engine_span = (top / 4) & !0xfff;
+    let cursor = top.saturating_sub(reserve_top);
+    let floor = cursor.saturating_sub(engine_span);
+    (cursor, floor, floor.saturating_sub(1))
+}
+
+/// Computes `(vram_cursor, vram_floor, video_last)` for Maxwell/Pascal legacy pre-GSP GPUs:
+/// - `vram_bytes == 0` (unprobed fallback): assumes 16 GiB (`0x4_0000_0000`).
+/// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 512 MiB)` at top with a 48 MiB top guard.
+/// - `0 < vram_bytes < 512 MiB` (small `vram_limit_mb` / `vram_limit_map` clamp): scales the
+///   reserved region (`total / 8`) and top guard (`reserved / 4`) strictly inside `[0, vram_bytes)`
+///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
+#[inline]
+pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
+    if vram_bytes == 0 {
+        let top = 16 * 1024 * 1024 * 1024u64;
+        let floor = top - 512 * 1024 * 1024;
+        let cursor = top - 48 * 1024 * 1024;
+        return (cursor, floor, floor - 1);
+    }
+    if vram_bytes >= 512 * 1024 * 1024 {
+        let reserved = if vram_bytes / 8 < 512 * 1024 * 1024 {
+            (vram_bytes / 8) & !0xfff
+        } else {
+            512 * 1024 * 1024
+        };
+        let floor = vram_bytes.saturating_sub(reserved);
+        let cursor = vram_bytes.saturating_sub(48 * 1024 * 1024);
+        return (cursor, floor, floor.saturating_sub(1));
+    }
+    let top = vram_bytes & !0xfff;
+    let reserved = (top / 8) & !0xfff;
+    let floor = top.saturating_sub(reserved);
+    let top_guard = (reserved / 4) & !0xfff;
+    let cursor = top.saturating_sub(top_guard);
+    (cursor, floor, floor.saturating_sub(1))
 }
 
 #[derive(Default)]
@@ -416,6 +565,26 @@ mod tests {
         }
     }
     #[test]
+    fn local_memory_reader_preserves_capacity_ecc_and_read_failures() {
+        for (raw, expected) in [
+            (0x6a, 6u64 << 30),
+            (0x3a, 3u64 << 30),
+            (0x20a, 32u64 << 30),
+            (0x4000_006a, (6u64 << 30) / 16 * 15),
+            (0, 0),
+        ] {
+            let bytes = read_usable_bytes(|offset| {
+                assert_eq!(offset, LOCAL_MEMORY_RANGE);
+                Ok::<_, NvStatus>(raw)
+            });
+            assert_eq!(bytes, Ok(expected));
+        }
+        assert_eq!(
+            read_usable_bytes(|_| Err::<u32, _>(NvStatus(0x65))),
+            Err(NvStatus(0x65))
+        );
+    }
+    #[test]
     fn discovered_protection_ranges_and_owned_allocator_never_overlap() {
         let mut io = io();
         let facts = Probe::new().discover(&mut io).unwrap();
@@ -477,15 +646,135 @@ mod tests {
 
     #[test]
     fn clamp_vram_bytes_preserves_unlocked_cmp_and_clamps_downward_only() {
+        use crate::gpu::chip_arch::ArchFamily;
+
         let g12 = 12u64 << 30;
+        let g22 = 22u64 << 30;
+        let g40 = 40u64 << 30;
         let g64 = 64u64 << 30;
         let g80 = 80u64 << 30;
-        // 0 = unclamped (preserves full 12 GiB CMP 100-100 / 64 GiB CMP 170HX).
+        // 0 = unclamped (preserves full 12 GiB CMP 100-100 / 22 GiB 2080 Ti / 64 GiB CMP 170HX).
         assert_eq!(clamp_vram_bytes(g12, 0), g12);
+        assert_eq!(clamp_vram_bytes(g22, 0), g22);
         assert_eq!(clamp_vram_bytes(g64, 0), g64);
-        // Clamps 80 GiB CMP 170HX safely down to 40 GiB (40960 MiB).
-        assert_eq!(clamp_vram_bytes(g80, 40960), 40u64 << 30);
+        // Clamps 80 GiB CMP 170HX safely down to 40 GiB (40960 MiB), and 12 GiB CMP 100-100 to 11264 MiB.
+        assert_eq!(clamp_vram_bytes(g80, 40960), g40);
+        assert_eq!(clamp_vram_bytes(g12, 11264), 11264u64 << 20);
         // Never exceeds physical detected VRAM.
         assert_eq!(clamp_vram_bytes(g12, 65536), g12);
+
+        // Live hardware register detection for unlocked CMP 100-100 (12 GiB GP100),
+        // 22 GiB RTX 2080 Ti (TU102), and 40/64/80 GiB CMP 170HX (GA100) has zero SKU caps.
+        // 0x100ce0: 12 GiB = 12 << (10 + 20) -> base=12 (0xc << 4), range=10 (0xa).
+        let raw_12g_100ce0 = (12u32 << 4) | 10u32;
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Pascal, |r| (r == 0x10_0ce0)
+                .then_some(raw_12g_100ce0)),
+            Some(g12)
+        );
+        // 22 GiB = 22 << (10 + 20) -> base=22 (0x16 << 4), range=10.
+        let raw_22g_100ce0 = (22u32 << 4) | 10u32;
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Turing, |r| (r == 0x10_0ce0)
+                .then_some(raw_22g_100ce0)),
+            Some(g22)
+        );
+        // GA100 0x1183a4 reports exact MiB in [19:0]: 40960 / 65536 / 81920 MiB.
+        for (mb, expected) in [(40960u32, g40), (65536u32, g64), (81920u32, g80)] {
+            assert_eq!(
+                read_vram_bytes_for_family(ArchFamily::Ampere, |r| (r == 0x11_83a4).then_some(mb)),
+                Some(expected)
+            );
+        }
+
+        // Per-BDF vram_limit_mb_map overrides global ceiling and supports explicit =0 unclamped.
+        let map = b"0000:41:00.0=40960,42:00.0=0,43:00.0=11264";
+        assert_eq!(
+            effective_vram_limit_mb_for_bdf(32768, map, 0, 0x41, 0, 0),
+            40960
+        );
+        assert_eq!(
+            effective_vram_limit_mb_for_bdf(32768, map, 0, 0x42, 0, 0),
+            0
+        );
+        assert_eq!(
+            effective_vram_limit_mb_for_bdf(32768, map, 0, 0x43, 0, 0),
+            11264
+        );
+        assert_eq!(
+            effective_vram_limit_mb_for_bdf(32768, map, 0, 0x44, 0, 0),
+            32768
+        );
+
+        // GSP-RM client_last clamping uses limit_bytes - 1 as an absolute VRAM ceiling,
+        // keeps WPR2/internal top intact, and returns None when the ceiling falls below heap_base.
+        let heap_base = 0x20_0000u64;
+        let natural_last = (63u64 << 30) - 1;
+        assert_eq!(
+            clamp_client_heap_last(heap_base, natural_last, 0),
+            Some(natural_last)
+        );
+        assert_eq!(
+            clamp_client_heap_last(heap_base, natural_last, 40960),
+            Some((40960u64 << 20) - 1)
+        );
+        // Limits whose absolute ceiling falls below heap_base (2 MiB) yield an empty heap (None).
+        assert_eq!(clamp_client_heap_last(heap_base, natural_last, 1), None);
+        assert_eq!(clamp_client_heap_last(heap_base, natural_last, 2), None);
+        assert_eq!(
+            clamp_client_heap_last(heap_base, natural_last, 3),
+            Some((3u64 << 20) - 1)
+        );
+        // Clamping above natural_last never expands past GSP-reserved top-of-VRAM.
+        assert_eq!(
+            clamp_client_heap_last(heap_base, natural_last, 81920),
+            Some(natural_last)
+        );
+
+        // Discovered::with_vram_limit_mb preserves WPR & partition count while clamping downward only.
+        let mut reg_io = io();
+        let disc = Probe::new().discover(&mut reg_io).unwrap();
+        assert_eq!(disc.bytes(), 8u64 << 20);
+        let clamped = disc.with_vram_limit_mb(4);
+        assert_eq!(clamped.bytes(), 4u64 << 20);
+        assert_eq!(clamped.partitions(), disc.partitions());
+        assert_eq!(clamped.protected(), disc.protected());
+        assert_eq!(disc.with_vram_limit_mb(256).bytes(), disc.bytes());
+
+        // gv100_vram_window keeps cursor/floor/video_last within [0, clamped_vram) even for
+        // sub-1 GiB limits instead of falling back to 32 GiB.
+        assert_eq!(
+            gv100_vram_window(0),
+            (0x7_fd00_0000, 0x7_e000_0000, 0x7_dfff_ffff)
+        );
+        assert_eq!(
+            gv100_vram_window(16u64 << 30),
+            (0x3_fd00_0000, 0x3_e000_0000, 0x3_dfff_ffff)
+        );
+        for small_mb in [16u64, 64, 256, 512, 768] {
+            let limit = small_mb << 20;
+            let (cursor, floor, video_last) = gv100_vram_window(limit);
+            assert!(video_last < floor, "small_mb={small_mb}");
+            assert!(floor < cursor, "small_mb={small_mb}");
+            assert!(cursor < limit, "small_mb={small_mb}");
+        }
+
+        // legacy_vram_window preserves small clamped limits (< 256 MiB / < 512 MiB) instead of
+        // jumping up to 16 GiB, keeping video_last < floor < cursor < limit.
+        assert_eq!(
+            legacy_vram_window(0),
+            (
+                (16u64 << 30) - (48 << 20),
+                (16u64 << 30) - (512 << 20),
+                (16u64 << 30) - (512 << 20) - 1,
+            )
+        );
+        for mb in [16u64, 64, 128, 256, 512, 4096] {
+            let limit = mb << 20;
+            let (cursor, floor, video_last) = legacy_vram_window(limit);
+            assert!(video_last < floor, "legacy mb={mb}");
+            assert!(floor < cursor, "legacy mb={mb}");
+            assert!(cursor < limit, "legacy mb={mb}");
+        }
     }
 }

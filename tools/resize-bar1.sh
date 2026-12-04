@@ -21,10 +21,12 @@ echo "== stopping GPU users, unloading driver =="
 systemctl stop nvidia-persistenced 2>/dev/null
 fuser -k /dev/nvidia* 2>/dev/null
 sleep 2
-for m in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge nvidia_uvm nvidia_rs_uvm_bridge nvidia_rs nvidia; do
+for m in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge nvidia_uvm nvidia_rs_uvm_bridge nvidia_rs nvidia nouveau; do
   lsmod | grep -q "^$m " && rmmod "$m"
 done
-lsmod | grep -q "^${DRIVER_MOD} " && { echo "FATAL: ${DRIVER_MOD} module still loaded"; exit 1; }
+for m in "${DRIVER_MOD}" nvidia nvidia_rs nouveau; do
+  lsmod | grep -q "^${m} " && { echo "FATAL: ${m} module still loaded"; exit 1; }
+done
 
 echo "== programming Resizable BAR control (BAR1 -> max supported) =="
 python3 - <<'PY'
@@ -66,21 +68,26 @@ for dev in gpus:
             print(name, 'NO REBAR CAPABILITY'); ok = False; continue
         cmd = rd32(f, 4) & 0xFFFF
         f.seek(4); f.write(struct.pack('<H', cmd & ~0x2))  # memory decode off
-        nbars = (rd32(f, rebar + 8) >> 5) & 0x7
         done = False
-        for i in range(nbars):
-            cap_off = rebar + 4 + 8 * i
-            ctl_off = rebar + 8 + 8 * i
-            ctrl = rd32(f, ctl_off)
-            if ctrl & 0x7 != 1:          # only the BAR1 entry
-                continue
-            sizes = rd32(f, cap_off) >> 4  # bit n = 2^n MiB supported
-            want = sizes.bit_length() - 1  # largest supported size
-            wr32(f, ctl_off, (ctrl & ~0x3F00) | (want << 8))
-            back = rd32(f, ctl_off)
-            done = (back >> 8) & 0x3F == want
-            print(name, f'BAR1 -> {1 << want} MiB:', 'OK' if done else 'WRITE MISMATCH')
-        f.seek(4); f.write(struct.pack('<H', cmd))  # restore decode
+        try:
+            nbars = (rd32(f, rebar + 8) >> 5) & 0x7
+            for i in range(nbars):
+                cap_off = rebar + 4 + 8 * i
+                ctl_off = rebar + 8 + 8 * i
+                ctrl = rd32(f, ctl_off)
+                if ctrl & 0x7 != 1:          # only the BAR1 entry
+                    continue
+                sizes = rd32(f, cap_off) >> 4  # bit n = 2^n MiB supported
+                if sizes == 0:
+                    print(name, 'EMPTY REBAR SIZE MASK')
+                    continue
+                want = min(sizes.bit_length() - 1, 0x3F)  # largest supported size (6-bit field)
+                wr32(f, ctl_off, (ctrl & ~0x3F00) | (want << 8))
+                back = rd32(f, ctl_off)
+                done = (back >> 8) & 0x3F == want
+                print(name, f'BAR1 -> {1 << want} MiB:', 'OK' if done else 'WRITE MISMATCH')
+        finally:
+            f.seek(4); f.write(struct.pack('<H', cmd))  # always restore decode
         if not done:
             ok = False
 sys.exit(0 if ok else 1)
@@ -96,6 +103,12 @@ for dev in $gpus; do
   case " $ports " in *" $port "*) ;; *) ports="$ports $port";; esac
 done
 echo "root ports:$ports"
+if [ -z "$ports" ]; then
+  echo "ABORT: no GPU root ports resolved; refusing to rescan."
+  modprobe "$DRIVER_MOD" 2>/dev/null || true
+  systemctl start nvidia-persistenced 2>/dev/null || true
+  exit 1
+fi
 
 # Refuse to remove a subtree that contains anything but NVIDIA functions
 # (the GPU itself plus its audio/USB-C/UCSI companions on consumer boards).

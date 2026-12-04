@@ -1,8 +1,39 @@
 #!/usr/bin/env python3
+"""Compare production WPR CPU-shadow gather against original016753/016932 oracle cases."""
+import json
+import os
 from pathlib import Path
-import json,tempfile,subprocess
-R=Path(__file__).resolve().parents[1];rows=json.loads((R/'reports/gpu-wpr-cpu-shadow-oracle.json').read_text())['cases'];tags={'physical':1,'buffer':2,'group':3,'map':4,'copy':5,'unmap':6,'free':7,'request_info':8}
-s='''use nv_rs_core::gpu::{wpr_shadow::*};use nv_rs_abi::NvStatus;use std::num::NonZeroU64;
+import shutil
+import subprocess
+import tempfile
+
+R = Path(__file__).resolve().parents[1]
+
+
+def find_cargo() -> str:
+    if os.environ.get('CARGO'):
+        return os.environ['CARGO']
+    which = shutil.which('cargo')
+    if which:
+        return which
+    cargo_home = os.environ.get('CARGO_HOME')
+    if cargo_home:
+        candidate = Path(cargo_home) / 'bin/cargo'
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    try:
+        home_cargo = Path.home() / '.cargo/bin/cargo'
+    except RuntimeError:
+        home_cargo = None
+    if home_cargo is not None and home_cargo.is_file() and os.access(home_cargo, os.X_OK):
+        return str(home_cargo)
+    raise SystemExit('cargo not found; set CARGO, CARGO_HOME, or add cargo to PATH')
+
+
+def main() -> None:
+    rows = json.loads((R / 'reports/gpu-wpr-cpu-shadow-oracle.json').read_text(encoding='utf-8'))['cases']
+    tags = {'physical': 1, 'buffer': 2, 'group': 3, 'map': 4, 'copy': 5, 'unmap': 6, 'free': 7, 'request_info': 8}
+    s = '''use nv_rs_core::gpu::{wpr_shadow::*};use nv_rs_abi::NvStatus;use std::num::NonZeroU64;
 struct Io{events:Vec<Vec<u64>>,storage:Vec<Vec<u8>>,count:u32,found:bool,fail_map:u32,fail_unmap:bool}
 fn regions(count:u32)->[Option<Region<u32>>;2]{[Some(Region{primary:1,shadow:Some(2),attributes:[15,12,4]}),if count==2{Some(Region{primary:3,shadow:Some(4),attributes:[16,13,8]})}else{None}]}
 impl CpuCopyIo for Io{type Allocation=u32;type Mapping=u32;type Buffer=Vec<u8>;type Group=u32;type Gpu=u32;type Unavailable=();
@@ -25,14 +56,34 @@ fn io(count:u32,found:bool,fail_map:u32)->Io{Io{events:vec![],storage:vec![(0..5
 fn limits()->Limits{Limits{max_copy_bytes:4096,max_group_gpus:32}}
 #[test]fn original12_cpu_shadow_parent_metadata_copies_cleanup_and_status(){
 '''
-for r in rows:
- ev='vec!['+','.join('vec!['+','.join(map(str,[tags[event[0]],*event[1:]]))+']'for event in r['events'])+']';expected='['+','.join(map(str,bytes.fromhex(r['output'])))+']';sh='vec!['+','.join('vec!['+','.join(map(str,bytes.fromhex(data)))+']'for data in r['shadows'])+']'
- s+='''{let mut session=Gather::new(io(COUNT,FOUND,FAIL),regions(COUNT));let mut output=[0xa5;0x78];let result=session.run_cpu_shadow(&mut output,limits());STATUS;assert_eq!(output,EXPECTED);assert_eq!(session.io().events,EVENTS);let actual:Vec<Vec<u8>>=session.io().storage.iter().enumerate().filter(|(i,_)|i%2==1).take(COUNT as usize).map(|(_,s)|s.clone()).collect();assert_eq!(actual,SHADOWS);assert!(session.owners().mapping.is_none());assert!(session.owners().buffer.is_none());assert!(session.owners().group.is_none());assert_eq!(session.phase(),PHASE);}
-'''.replace('COUNT',str(r['region_count'])).replace('FOUND',str(r['request_kind']=='found').lower()).replace('FAIL',str(r['fail_map'])).replace('STATUS',('assert_eq!(result.err(),Some(Error::Executed(NvStatus(0x1a))))'if r['fail_map']else'let receipt=result.unwrap();assert_eq!(receipt.regions,%d);assert_eq!(receipt.copied_gpus,%d);assert_eq!(receipt.request_info_status,NvStatus(%d))'%(r['region_count'],r['region_count'],0 if r['request_kind']=='found'else 0x57))).replace('EXPECTED',expected).replace('EVENTS',ev).replace('SHADOWS',sh).replace('PHASE','Phase::Failed'if r['fail_map']else'Phase::Complete')
-s+='''}
+    for r in rows:
+        ev = 'vec![' + ','.join('vec![' + ','.join(map(str, [tags[event[0]], *event[1:]])) + ']' for event in r['events']) + ']'
+        expected = '[' + ','.join(map(str, bytes.fromhex(r['output']))) + ']'
+        sh = 'vec![' + ','.join('vec![' + ','.join(map(str, bytes.fromhex(data))) + ']' for data in r['shadows']) + ']'
+        status_check = (
+            'assert_eq!(result.err(),Some(Error::Executed(NvStatus(0x1a))))'
+            if r['fail_map']
+            else 'let receipt=result.unwrap();assert_eq!(receipt.regions,%d);assert_eq!(receipt.copied_gpus,%d);assert_eq!(receipt.request_info_status,NvStatus(%d))'
+            % (r['region_count'], r['region_count'], 0 if r['request_kind'] == 'found' else 0x57)
+        )
+        s += '''{let mut session=Gather::new(io(COUNT,FOUND,FAIL),regions(COUNT));let mut output=[0xa5;0x78];let result=session.run_cpu_shadow(&mut output,limits());STATUS;assert_eq!(output,EXPECTED);assert_eq!(session.io().events,EVENTS);let actual:Vec<Vec<u8>>=session.io().storage.iter().enumerate().filter(|(i,_)|i%2==1).take(COUNT as usize).map(|(_,s)|s.clone()).collect();assert_eq!(actual,SHADOWS);assert!(session.owners().mapping.is_none());assert!(session.owners().buffer.is_none());assert!(session.owners().group.is_none());assert_eq!(session.phase(),PHASE);}
+'''.replace('COUNT', str(r['region_count'])).replace('FOUND', str(r['request_kind'] == 'found').lower()).replace('FAIL', str(r['fail_map'])).replace('STATUS', status_check).replace('EXPECTED', expected).replace('EVENTS', ev).replace('SHADOWS', sh).replace('PHASE', 'Phase::Failed' if r['fail_map'] else 'Phase::Complete')
+    s += '''}
 #[test]fn unavailable_unmap_retains_tokens_quarantines_and_allows_actual_cleanup(){let mut backend=io(1,true,0);backend.fail_unmap=true;let mut session=Gather::new(backend,regions(1));let mut output=[0xa5;0x78];assert_eq!(session.run_cpu_shadow(&mut output,limits()).err(),Some(Error::Unavailable(())));assert!(session.owners().mapping.is_some());assert!(session.owners().group.is_some());assert!(session.owners().buffer.is_some());let count=session.io().events.len();assert_eq!(session.run_cpu_shadow(&mut output,limits()).err(),Some(Error::Quarantined));assert_eq!(session.io().events.len(),count);session.with_recovery(|io,owners,regions|{io.fail_unmap=false;io.unmap(&mut regions[0].as_mut().unwrap().primary,owners.mapping.as_mut().unwrap(),16).unwrap();owners.mapping=None;io.end_group(owners.group.as_mut().unwrap()).unwrap();owners.group=None;io.release_buffer(owners.buffer.as_mut().unwrap()).unwrap();owners.buffer=None;});assert_eq!(session.phase(),Phase::Failed);assert!(session.owners().mapping.is_none());}
 '''
-s=s.replace('else0x57','else 0x57')
-with tempfile.TemporaryDirectory(prefix='nv-wpr-shadow-')as d:
- d=Path(d);(d/'test.rs').write_text(s);(d/'Cargo.toml').write_text('[package]\nname="nv-wpr-shadow-test"\nversion="0.1.0"\nedition="2024"\n[dependencies]\nnv-rs-core={path='+json.dumps(str(R/'src/nvidia'))+'}\nnv-rs-abi={path='+json.dumps(str(R/'src/common/abi'))+'}\n[[test]]\nname="shadow"\npath="test.rs"\n');subprocess.run(['cargo','test','--manifest-path',str(d/'Cargo.toml')],check=True)
-print('12 actual016753 +016932 CPU-shadow parent cases;failed-unmap ownership retention/quarantine/recovery')
+    with tempfile.TemporaryDirectory(prefix='nv-wpr-shadow-') as d:
+        d = Path(d)
+        (d / 'test.rs').write_text(s, encoding='utf-8')
+        (d / 'Cargo.toml').write_text(
+            '[package]\nname="nv-wpr-shadow-test"\nversion="0.1.0"\nedition="2024"\n'
+            '[dependencies]\nnv-rs-core={path=' + json.dumps(str(R / 'src/nvidia')) + '}\n'
+            'nv-rs-abi={path=' + json.dumps(str(R / 'src/common/abi')) + '}\n'
+            '[[test]]\nname="shadow"\npath="test.rs"\n',
+            encoding='utf-8',
+        )
+        subprocess.run([find_cargo(), 'test', '--manifest-path', str(d / 'Cargo.toml')], check=True)
+    print('12 actual016753 +016932 CPU-shadow parent cases;failed-unmap ownership retention/quarantine/recovery')
+
+
+if __name__ == '__main__':
+    main()

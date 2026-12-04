@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check original GV100 stall-interface bindings and FIFO provider outputs."""
 import hashlib
+from _binary_path import resolve_580_binary
 import json
 from pathlib import Path
 import struct
@@ -14,7 +15,7 @@ from unicorn.x86_const import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TEXT, DATA, STACK, EXIT = 0x10000000, 0x30000000, 0x40000000, 0x50000000
 GPU, ENGINE, INTR, FIFO = DATA, DATA + 0x8000, DATA + 0xe000, DATA + 0x10000

@@ -13,15 +13,19 @@ Exports `run_checks()` returning a list of `{"name": str, "passed": bool, "diffs
 """
 from __future__ import annotations
 
+import argparse
 import json
 import struct
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
 
-from rmapi_binary_emulator import Emulator  # noqa: E402
+if TYPE_CHECKING:
+    from rmapi_binary_emulator import Emulator
 
 _HOOK_DISPATCH: dict[str, object] = {}
 
@@ -658,6 +662,8 @@ def check_grid_timer_intentionally_unlocked_nv033873rm(emu: Emulator) -> dict:
 
 
 def run_checks() -> list[dict]:
+    from rmapi_binary_emulator import Emulator
+
     _HOOK_DISPATCH.clear()
     emu = Emulator()
     install_base_externals(emu)
@@ -674,7 +680,13 @@ def run_checks() -> list[dict]:
     ]
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Binary oracle for NVSwitch/Fabric/IMEX and SR-IOV/vGPU.")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parse_args(argv)
     results = run_checks()
     passed = sum(1 for r in results if r["passed"])
     total = len(results)

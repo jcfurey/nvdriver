@@ -17,6 +17,7 @@ pub enum WatchdogVerdict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RcWatchdog {
     pub enabled: bool,
+    pub armed: bool,
     pub interval_ms: u32,
     pub timeout_ms: u32,
     pub last_heartbeat_ms: u64,
@@ -36,6 +37,7 @@ impl RcWatchdog {
     pub const fn new() -> Self {
         Self {
             enabled: true,
+            armed: false,
             interval_ms: 1000, // RmWatchDogInterval = 1s
             timeout_ms: 8000,  // RmWatchDogTimeOut = 8s
             last_heartbeat_ms: 0,
@@ -54,13 +56,15 @@ impl RcWatchdog {
         completed_seq: u32,
         work_pending: bool,
     ) -> WatchdogVerdict {
-        if !self.enabled || !work_pending {
+        if !self.enabled || !work_pending || self.timeout_ms == 0 {
+            self.armed = false;
             self.last_heartbeat_ms = now_ms;
             self.last_completed_seq = completed_seq;
             self.active_chid = chid;
             return WatchdogVerdict::Healthy;
         }
-        if completed_seq != self.last_completed_seq || chid != self.active_chid {
+        if !self.armed || completed_seq != self.last_completed_seq || chid != self.active_chid {
+            self.armed = true;
             self.last_heartbeat_ms = now_ms;
             self.last_completed_seq = completed_seq;
             self.active_chid = chid;
@@ -109,5 +113,25 @@ mod tests {
         assert_eq!(wd.rc_triggers, 1);
         assert_eq!(wd.report_minion_timeout(), WatchdogVerdict::MinionTimeout);
         assert_eq!(wd.minion_timeout_count, 1);
+    }
+
+    #[test]
+    fn first_poll_on_channel_zero_at_high_uptime_does_not_spuriously_trigger() {
+        let mut wd = RcWatchdog::new();
+        assert_eq!(
+            wd.poll_channel(60_000, 0, 0, true),
+            WatchdogVerdict::Healthy
+        );
+        assert_eq!(wd.rc_triggers, 0);
+        assert_eq!(
+            wd.poll_channel(64_000, 0, 0, true),
+            WatchdogVerdict::WarnStall { stalled_ms: 4000 }
+        );
+        // Zero timeout disables triggering rather than firing every poll.
+        wd.timeout_ms = 0;
+        assert_eq!(
+            wd.poll_channel(70_000, 0, 0, true),
+            WatchdogVerdict::Healthy
+        );
     }
 }

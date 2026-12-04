@@ -128,16 +128,30 @@ pub const fn method_class_kind(class_id: u16) -> u32 {
     }
 }
 
+/// Returns true for PCIe bus-loss (`0xffff_ffff`) or PRI error (`0xbad0_xxxx`) readbacks.
+#[inline]
+const fn is_pri_error(v: u32) -> bool {
+    v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
+}
+
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
-        let _ = io.read32(GR_STATUS);
+        let status = io.read32(GR_STATUS);
         let cur = io.read32(GR_CUR_CTX);
-        let enabled = (io.read32(PMC_ENABLE) & PMC_ENABLE_GR) != 0;
+        let pmc = io.read32(PMC_ENABLE);
+        if is_pri_error(status) || is_pri_error(cur) || is_pri_error(pmc) {
+            return TIMEOUT;
+        }
+        let enabled = (pmc & PMC_ENABLE_GR) != 0;
         if (cur & 0x8000_0000) == 0 || !enabled {
             return NvStatus::OK;
         }
-        if (io.read32(GR_ACTIVITY_PENDING) & 1) == 0 {
+        let pending = io.read32(GR_ACTIVITY_PENDING);
+        if is_pri_error(pending) {
+            return TIMEOUT;
+        }
+        if (pending & 1) == 0 {
             return NvStatus::OK;
         }
         io.delay_us(1);
@@ -151,25 +165,51 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     io.write32(FE_CTXSW_USER_STATE, 0x12);
     let mut halted = false;
     for _ in 0..MAX_POLLS {
-        if (io.read32(FE_CTXSW_USER_STATE) & 0x10) == 0 {
+        let state = io.read32(FE_CTXSW_USER_STATE);
+        if is_pri_error(state) {
+            io.write32(FE_CTXSW_USER_STATE, 0x10);
+            return TIMEOUT;
+        }
+        if (state & 0x10) == 0 {
             halted = true;
             break;
         }
         io.delay_us(1);
     }
     if !halted {
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
         return TIMEOUT;
     }
 
     // Slot +0x1240(1) (_nv031731rm): force FECS/GPCCS/BE clocks on + readback.
-    let v = io.read32(FECS_FORCE_CLK);
-    io.write32(FECS_FORCE_CLK, v | 0x10);
+    // FE is halted from here until FE_CTXSW_USER_STATE = 0x10; every error exit
+    // must issue a best-effort FE unhalt so context switching is not left stopped.
+    let fecs_clk = io.read32(FECS_FORCE_CLK);
+    if is_pri_error(fecs_clk) {
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
+        return TIMEOUT;
+    }
+    io.write32(FECS_FORCE_CLK, fecs_clk | 0x10);
     let _ = io.read32(FECS_FORCE_CLK);
-    let v = io.read32(GPCCS_FORCE_CLK);
-    io.write32(GPCCS_FORCE_CLK, v | 0x10);
+    let gpccs_clk = io.read32(GPCCS_FORCE_CLK);
+    if is_pri_error(gpccs_clk) {
+        io.write32(FECS_FORCE_CLK, fecs_clk & !0x10);
+        let _ = io.read32(FECS_FORCE_CLK);
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
+        return TIMEOUT;
+    }
+    io.write32(GPCCS_FORCE_CLK, gpccs_clk | 0x10);
     let _ = io.read32(GPCCS_FORCE_CLK);
-    let v = io.read32(BE_FORCE_CLK);
-    io.write32(BE_FORCE_CLK, v | 0x10);
+    let be_clk = io.read32(BE_FORCE_CLK);
+    if is_pri_error(be_clk) {
+        io.write32(GPCCS_FORCE_CLK, gpccs_clk & !0x10);
+        let _ = io.read32(GPCCS_FORCE_CLK);
+        io.write32(FECS_FORCE_CLK, fecs_clk & !0x10);
+        let _ = io.read32(FECS_FORCE_CLK);
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
+        return TIMEOUT;
+    }
+    io.write32(BE_FORCE_CLK, be_clk | 0x10);
     let _ = io.read32(BE_FORCE_CLK);
 
     // Slot +0x11a0 (_nv033330rm): ctxsw reset pulse (3 us + readback each).
@@ -181,19 +221,33 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     let _ = io.read32(FECS_CTXSW_RESET_CTL);
 
     // Slot +0x1240(0) (_nv031731rm): clear force-clock bit 4 + readback.
-    let v = io.read32(FECS_FORCE_CLK);
-    io.write32(FECS_FORCE_CLK, v & !0x10);
-    let _ = io.read32(FECS_FORCE_CLK);
-    let v = io.read32(GPCCS_FORCE_CLK);
-    io.write32(GPCCS_FORCE_CLK, v & !0x10);
-    let _ = io.read32(GPCCS_FORCE_CLK);
-    let v = io.read32(BE_FORCE_CLK);
-    io.write32(BE_FORCE_CLK, v & !0x10);
-    let _ = io.read32(BE_FORCE_CLK);
+    let mut cleanup_ok = true;
+    for (reg, prev) in [
+        (FECS_FORCE_CLK, fecs_clk),
+        (GPCCS_FORCE_CLK, gpccs_clk),
+        (BE_FORCE_CLK, be_clk),
+    ] {
+        let v = io.read32(reg);
+        if is_pri_error(v) {
+            cleanup_ok = false;
+            io.write32(reg, prev & !0x10);
+        } else {
+            io.write32(reg, v & !0x10);
+        }
+        let _ = io.read32(reg);
+    }
+    if !cleanup_ok {
+        io.write32(FE_CTXSW_USER_STATE, 0x10);
+        return TIMEOUT;
+    }
 
     io.write32(FE_CTXSW_USER_STATE, 0x10);
     for _ in 0..MAX_POLLS {
-        if (io.read32(FE_CTXSW_USER_STATE) & 0x10) == 0 {
+        let state = io.read32(FE_CTXSW_USER_STATE);
+        if is_pri_error(state) {
+            return TIMEOUT;
+        }
+        if (state & 0x10) == 0 {
             return NvStatus::OK;
         }
         io.delay_us(1);
@@ -210,6 +264,9 @@ pub fn fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
     for _ in 0..MAX_POLLS {
         let mb0 = io.read32(FECS_MAILBOX0);
+        if is_pri_error(mb0) {
+            return TIMEOUT;
+        }
         if mb0 == 0x10 {
             return NvStatus::OK;
         }
@@ -231,6 +288,9 @@ pub fn fecs_save<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStat
     io.write32(FECS_METHOD_PUSH, method);
     for _ in 0..MAX_POLLS {
         let mb0 = io.read32(FECS_MAILBOX0);
+        if is_pri_error(mb0) {
+            return TIMEOUT;
+        }
         if mb0 == 0x01 {
             return NvStatus::OK;
         }
@@ -825,5 +885,192 @@ mod tests {
         gr.fail_save = true;
         let st = create_golden(&mut gr, 0x7_fdb9_0000, &GoldenRegions::default());
         assert_eq!(st, GENERIC);
+    }
+
+    #[test]
+    fn gpu_lost_readbacks_bail_immediately_without_spinning() {
+        struct DeadGpu {
+            delays: u32,
+        }
+        impl Io for DeadGpu {
+            fn read32(&mut self, _offset: u32) -> u32 {
+                u32::MAX
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+            fn delay_us(&mut self, us: u32) {
+                self.delays += us;
+            }
+        }
+        let mut dead = DeadGpu { delays: 0 };
+        assert_eq!(wait_gr_idle(&mut dead), TIMEOUT);
+        assert_eq!(ctxsw_reset(&mut dead), TIMEOUT);
+        assert_eq!(fecs_bind(&mut dead, 0x7_fdb9_0000), TIMEOUT);
+        assert_eq!(fecs_golden_save(&mut dead, 0x7_fdb9_0000), TIMEOUT);
+        assert_eq!(dead.delays, 0);
+
+        // 0xbad0_xxxx PRI error readbacks must also fail with TIMEOUT rather than OK.
+        struct PriErrorGpu;
+        impl Io for PriErrorGpu {
+            fn read32(&mut self, offset: u32) -> u32 {
+                match offset {
+                    GR_CUR_CTX => 0x8000_0001,
+                    PMC_ENABLE => PMC_ENABLE_GR,
+                    _ => 0xbad0_0000,
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        let mut pri_err = PriErrorGpu;
+        assert_eq!(wait_gr_idle(&mut pri_err), TIMEOUT);
+        assert_eq!(ctxsw_reset(&mut pri_err), TIMEOUT);
+
+        // 0xbad0_xxxx PRI error on FECS_MAILBOX0 must bail immediately in fecs_bind and fecs_save.
+        struct MailboxPriErr {
+            delays: u32,
+        }
+        impl Io for MailboxPriErr {
+            fn read32(&mut self, _offset: u32) -> u32 {
+                0xbad0_0001
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+            fn delay_us(&mut self, us: u32) {
+                self.delays += us;
+            }
+        }
+        let mut mb_err = MailboxPriErr { delays: 0 };
+        assert_eq!(fecs_bind(&mut mb_err, 0x7_fdb9_0000), TIMEOUT);
+        assert_eq!(fecs_golden_save(&mut mb_err, 0x7_fdb9_0000), TIMEOUT);
+        assert_eq!(mb_err.delays, 0);
+
+        // Force-clock PRI error on GPCCS/BE after FECS/GPCCS was forced on must clear prior force-clock bits.
+        struct PartialForceClkPriErr {
+            fail_reg: u32,
+            writes: Vec<(u32, u32)>,
+        }
+        impl Io for PartialForceClkPriErr {
+            fn read32(&mut self, offset: u32) -> u32 {
+                if offset == FE_CTXSW_USER_STATE {
+                    0
+                } else if offset == self.fail_reg {
+                    0xbad0_0000
+                } else {
+                    0x0000_0001
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.writes.push((offset, value));
+            }
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        let mut gpccs_err = PartialForceClkPriErr {
+            fail_reg: GPCCS_FORCE_CLK,
+            writes: Vec::new(),
+        };
+        assert_eq!(ctxsw_reset(&mut gpccs_err), TIMEOUT);
+        assert_eq!(
+            gpccs_err
+                .writes
+                .iter()
+                .rev()
+                .find(|&&(r, _)| r == FECS_FORCE_CLK)
+                .map(|&(_, v)| v & 0x10),
+            Some(0)
+        );
+        let mut be_err = PartialForceClkPriErr {
+            fail_reg: BE_FORCE_CLK,
+            writes: Vec::new(),
+        };
+        assert_eq!(ctxsw_reset(&mut be_err), TIMEOUT);
+        assert_eq!(
+            be_err
+                .writes
+                .iter()
+                .rev()
+                .find(|&&(r, _)| r == GPCCS_FORCE_CLK)
+                .map(|&(_, v)| v & 0x10),
+            Some(0)
+        );
+        assert_eq!(
+            be_err
+                .writes
+                .iter()
+                .rev()
+                .find(|&&(r, _)| r == FECS_FORCE_CLK)
+                .map(|&(_, v)| v & 0x10),
+            Some(0)
+        );
+
+        // Force-clock read returning 0xbad0_0000 after healthy halt poll must bail without writing.
+        struct ForceClkPriErr {
+            writes: Vec<(u32, u32)>,
+        }
+        impl Io for ForceClkPriErr {
+            fn read32(&mut self, offset: u32) -> u32 {
+                if offset == FE_CTXSW_USER_STATE {
+                    0
+                } else {
+                    0xbad0_0000
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.writes.push((offset, value));
+            }
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        let mut fc_err = ForceClkPriErr { writes: Vec::new() };
+        assert_eq!(ctxsw_reset(&mut fc_err), TIMEOUT);
+        assert!(!fc_err.writes.iter().any(|&(r, _)| r == FECS_FORCE_CLK));
+        assert_eq!(
+            fc_err
+                .writes
+                .iter()
+                .rev()
+                .find(|&&(r, _)| r == FE_CTXSW_USER_STATE),
+            Some(&(FE_CTXSW_USER_STATE, 0x10))
+        );
+
+        // Final FE_CTXSW_USER_STATE reset poll returning 0xbad0_0000 must return TIMEOUT, not OK.
+        struct FinalPollPriErr {
+            fe_reads: u32,
+        }
+        impl Io for FinalPollPriErr {
+            fn read32(&mut self, offset: u32) -> u32 {
+                if offset == FE_CTXSW_USER_STATE {
+                    self.fe_reads += 1;
+                    if self.fe_reads == 1 {
+                        0
+                    } else {
+                        0xbad0_0000
+                    }
+                } else {
+                    0
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        let mut final_err = FinalPollPriErr { fe_reads: 0 };
+        assert_eq!(ctxsw_reset(&mut final_err), TIMEOUT);
+
+        // Initial halt-state poll returning 0xbad0_0000 after writing 0x12 must still issue 0x10 unhalt.
+        struct HaltPollPriErr {
+            writes: Vec<(u32, u32)>,
+        }
+        impl Io for HaltPollPriErr {
+            fn read32(&mut self, _offset: u32) -> u32 {
+                0xbad0_0000
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.writes.push((offset, value));
+            }
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        let mut halt_err = HaltPollPriErr { writes: Vec::new() };
+        assert_eq!(ctxsw_reset(&mut halt_err), TIMEOUT);
+        assert_eq!(
+            halt_err.writes.as_slice(),
+            &[(FE_CTXSW_USER_STATE, 0x12), (FE_CTXSW_USER_STATE, 0x10)]
+        );
     }
 }

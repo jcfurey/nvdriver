@@ -21,21 +21,25 @@ import json
 from pathlib import Path
 import sys
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_pmu_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
 HERE = Path(__file__).resolve()
 START = HERE.with_name("check_gpu_pmu_ls_start_binary.py")
 _text = START.read_text()
 _end = 'if "--traced" in sys.argv:'
-assert _end in _text
+require(_end in _text)
 __file__ = str(START)
 exec(compile(_text[:_text.index(_end)], str(START), "exec"), globals())  # noqa: S102
 __file__ = str(HERE)
 
 SPACE = PMU + 0xc20
-assert pointer(SPACE + 0x48) == sym("_nv052303rm"), hex(pointer(SPACE + 0x48))
-assert pointer(SPACE + 0x58) == sym("_nv052288rm") and pointer(SPACE + 0x60) == sym("_nv052284rm")
+require(pointer(SPACE + 0x48) == sym("_nv052303rm"), hex(pointer(SPACE + 0x48)))
+require(pointer(SPACE + 0x58) == sym("_nv052288rm") and pointer(SPACE + 0x60) == sym("_nv052284rm"))
 LOADED = pmu_snapshot()
 GPU_SAVED = {offset: byte(GPU + offset) for offset in (0x917, 0x918, 0x919, 0x926, 0x4de4, 0x998)}
-assert GPU_SAVED[0x998] == 0
+require(GPU_SAVED[0x998] == 0)
 urows = []
 
 
@@ -68,7 +72,7 @@ def unbind(reads, checks=(), **settings):
 
 
 DONE = {0x10a0a4: [0], 0x10ac0c: [1], 0x10a0dc: [0xe003f]}
-assert unbind(DONE) == 0
+require(unbind(DONE) == 0)
 # The request word keeps its other bits.
 for value in (1, 0xfffffffe, 0xffffffff, 0x80000000, 0x12345678):
     unbind({**DONE, 0x10a0a4: [value]})
@@ -92,12 +96,13 @@ for mode in (0, 2, 3, 4):
     unbind(DONE, f650=mode)
     unbind({0x10a0a4: [0], 0x10ac0c: [0], 0x10a0dc: [0x2000, 0x2002]}, (0,), f650=mode)
 # GPU+4de4 alone (the space object's byte +80 is clear) changes nothing.
-assert byte(SPACE + 0x80) == 0
+require(byte(SPACE + 0x80) == 0)
 unbind(DONE, g4de4=1)
 
+CHECK_MODE = "--check" in sys.argv
 oracle = "\n".join(urows) + "\n"
 out = ROOT / "target/gpu-stage"
-(out / "original-pmu-unbind.txt").write_text(oracle)
+write_or_check_text(out / "original-pmu-unbind.txt", oracle, check=CHECK_MODE)
 report = {
     "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,
     "function": "_nv052303rm(gpu, PMU+c20) with _nv052288rm, _nv052284rm, _nv052215rm",
@@ -106,5 +111,5 @@ report = {
     "oracle_sha256": hashlib.sha256(oracle.encode()).hexdigest(),
     "statuses": sorted({row.split("|")[4] for row in urows}),
 }
-(ROOT / "reports/gpu-pmu-unbind-original.json").write_text(json.dumps(report, indent=2) + "\n")
+write_or_check_json(ROOT / "reports/gpu-pmu-unbind-original.json", report, check=CHECK_MODE)
 print(f"{len(urows)} cases; oracle sha256 {report['oracle_sha256']}")

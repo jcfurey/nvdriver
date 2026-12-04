@@ -7,9 +7,10 @@
 
 use crate::gpu::registers::RegisterIo;
 use crate::gpu::vbios_devinit::{
-    inforom_verify_checksum, parse_inforom_directory, parse_inforom_ecc, parse_inforom_img,
-    parse_inforom_obd, parse_inforom_oem, parse_inforom_pbl, parse_inforom_pwr, parse_inforom_rrl,
-    InfoRomEcc, InfoRomImg, InfoRomObd, InfoRomOem, InfoRomPbl, InfoRomPwr, InfoRomRrl,
+    inforom_validate_object_header, inforom_verify_checksum, parse_inforom_directory,
+    parse_inforom_ecc, parse_inforom_header, parse_inforom_img, parse_inforom_obd,
+    parse_inforom_oem, parse_inforom_pbl, parse_inforom_pwr, parse_inforom_rrl, InfoRomEcc,
+    InfoRomImg, InfoRomObd, InfoRomOem, InfoRomPbl, InfoRomPwr, InfoRomRrl,
 };
 
 /// Base of the BAR0 PROM window (`NV_PROM_DATA`).
@@ -54,6 +55,24 @@ impl LiveInfoRom {
             bbx_version: 0,
             bbx_subversion: 0,
         }
+    }
+
+    /// Resets every field in place without triggering bulk `memset`/`memcpy` in `no_std` kernel builds.
+    #[inline(never)]
+    pub fn clear(&mut self) {
+        self.valid = false;
+        self.rom_offset = 0;
+        self.object_count = 0;
+        let _ = self.img.take();
+        let _ = self.obd.take();
+        let _ = self.oem.take();
+        let _ = self.ecc.take();
+        let _ = self.pbl.take();
+        let _ = self.rrl.take();
+        let _ = self.pwr.take();
+        self.bbx_present = false;
+        self.bbx_version = 0;
+        self.bbx_subversion = 0;
     }
 
     /// Formats `IMG` version into a 16-byte NUL-terminated buffer (`"G503.0203.00.04\0"`).
@@ -223,7 +242,11 @@ pub fn scan_inforom_from_bytes(rom: &[u8]) -> LiveInfoRom {
                 }
                 b"BBX" => {
                     let sz = u16::from_le_bytes([slice[5], slice[6]]) as usize;
-                    if sz >= 8 && sz <= slice.len() && inforom_verify_checksum(&slice[..sz]) {
+                    if &slice[0..3] == b"BBX"
+                        && sz >= 8
+                        && sz <= slice.len()
+                        && inforom_verify_checksum(&slice[..sz])
+                    {
                         info.bbx_present = true;
                         info.bbx_version = slice[3];
                         info.bbx_subversion = slice[4];
@@ -259,9 +282,37 @@ pub fn read_prom_bytes<R: RegisterIo>(regs: &mut R, prom_offset: usize, out: &mu
     true
 }
 
+/// Reusable caller-owned scratch storage for `scan_inforom_from_prom_with_scratch`.
+/// Keeping the 256-byte directory buffer, 512-byte object buffer, and `LiveInfoRom`
+/// output in static/heap scratch eliminates kernel stack usage and avoids compiler
+/// `memset` calls on large stack arrays.
+pub struct InfoRomScanScratch {
+    pub info: LiveInfoRom,
+    pub dir_buf: [u8; 256],
+    pub obj_buf: [u8; 512],
+}
+
+impl InfoRomScanScratch {
+    pub const fn new() -> Self {
+        Self {
+            info: LiveInfoRom::empty(),
+            dir_buf: [0u8; 256],
+            obj_buf: [0u8; 512],
+        }
+    }
+}
+
+impl Default for InfoRomScanScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[inline(never)]
-fn find_prom_dir_base<R: RegisterIo>(regs: &mut R) -> Option<(usize, usize)> {
-    let mut hdr_buf = [0u8; 256];
+fn find_prom_dir_base_with_buf<R: RegisterIo>(
+    regs: &mut R,
+    hdr_buf: &mut [u8; 256],
+) -> Option<(usize, usize)> {
     let mut off = 0usize;
     while off + 16 <= NV_PROM_WINDOW_BYTES {
         let w0 = regs.read32((NV_PROM_DATA_BASE + off) as u32).ok()?;
@@ -282,22 +333,29 @@ fn find_prom_dir_base<R: RegisterIo>(regs: &mut R) -> Option<(usize, usize)> {
     None
 }
 
+#[inline]
+fn copy_bytes_novecc(dst: &mut [u8], src: &[u8]) {
+    let len = dst.len().min(src.len());
+    let mut i = 0usize;
+    while i < len {
+        dst[i] = core::hint::black_box(src[i]);
+        i += 1;
+    }
+}
+
 #[inline(never)]
-fn parse_prom_object<R: RegisterIo>(
+fn parse_prom_object_with_buf<R: RegisterIo>(
     regs: &mut R,
     obj_off: usize,
     tag: &[u8; 3],
+    obj_buf: &mut [u8; 512],
     info: &mut LiveInfoRom,
 ) {
-    if obj_off + 8 > NV_PROM_WINDOW_BYTES {
+    let mut hdr = [0u8; 8];
+    if !read_prom_bytes(regs, obj_off, &mut hdr) || &hdr[0..3] != tag {
         return;
     }
-    let ow1 = match regs.read32((NV_PROM_DATA_BASE + obj_off + 4) as u32) {
-        Ok(w) => w,
-        Err(_) => return,
-    };
-    let obj_sz = ((ow1 >> 8) & 0xffff) as usize;
-    let mut obj_buf = [0u8; 512];
+    let obj_sz = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
     if obj_sz < 8
         || obj_sz > obj_buf.len()
         || !read_prom_bytes(regs, obj_off, &mut obj_buf[..obj_sz])
@@ -312,13 +370,34 @@ fn parse_prom_object<R: RegisterIo>(
             }
         }
         b"OBD" => {
-            if let Ok(v) = parse_inforom_obd(slice) {
-                info.obd = Some(v);
+            if let Ok(header) = parse_inforom_header(slice) {
+                if &header.object_type == b"OBD" && header.size >= 128 && slice.len() >= 72 {
+                    let build_date = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+                    let dst = info.obd.insert(InfoRomObd {
+                        header,
+                        build_date,
+                        marketing_name: [core::hint::black_box(0u8); 24],
+                        serial_number: [core::hint::black_box(0u8); 16],
+                        part_number: [core::hint::black_box(0u8); 20],
+                    });
+                    copy_bytes_novecc(&mut dst.marketing_name, &slice[12..36]);
+                    copy_bytes_novecc(&mut dst.serial_number, &slice[36..52]);
+                    copy_bytes_novecc(&mut dst.part_number, &slice[52..72]);
+                }
             }
         }
         b"OEM" => {
-            if let Ok(v) = parse_inforom_oem(slice) {
-                info.oem = Some(v);
+            if let Ok(header) = parse_inforom_header(slice) {
+                if inforom_validate_object_header(b"OEM", 512, slice) == nv_rs_abi::NvStatus::OK
+                    && slice.len() >= 72
+                {
+                    let dst = info.oem.insert(InfoRomOem {
+                        header,
+                        oem_info_prefix: [core::hint::black_box(0u8); 64],
+                        payload_len: 504,
+                    });
+                    copy_bytes_novecc(&mut dst.oem_info_prefix, &slice[8..72]);
+                }
             }
         }
         b"ECC" => {
@@ -327,8 +406,35 @@ fn parse_prom_object<R: RegisterIo>(
             }
         }
         b"PBL" => {
-            if let Ok(v) = parse_inforom_pbl(slice) {
-                info.pbl = Some(v);
+            if let Ok(header) = parse_inforom_header(slice) {
+                if &header.object_type == b"PBL" && header.size >= 16 && slice.len() >= 12 {
+                    let page_size_log2 = slice[8];
+                    let retired_count = slice[9];
+                    let max_entries = u16::from_le_bytes([slice[10], slice[11]]);
+                    let dst = info.pbl.insert(InfoRomPbl {
+                        header,
+                        page_size_log2,
+                        retired_count,
+                        max_entries,
+                        sample_pages: [core::hint::black_box(0u64); 8],
+                    });
+                    let mut i = 0usize;
+                    let mut pos = 12usize;
+                    while i < (retired_count as usize).min(8) && pos + 8 <= slice.len() {
+                        dst.sample_pages[i] = core::hint::black_box(u64::from_le_bytes([
+                            slice[pos],
+                            slice[pos + 1],
+                            slice[pos + 2],
+                            slice[pos + 3],
+                            slice[pos + 4],
+                            slice[pos + 5],
+                            slice[pos + 6],
+                            slice[pos + 7],
+                        ]));
+                        i += 1;
+                        pos += 8;
+                    }
+                }
             }
         }
         b"RRL" => {
@@ -351,36 +457,82 @@ fn parse_prom_object<R: RegisterIo>(
 }
 
 /// Scans live BAR0 `NV_PROM_DATA` (`0x300000..0x3fffff`) for the InfoROM `ROM` directory
-/// without allocating heap memory or exceeding the 1,024-byte kernel stack budget.
+/// using caller-owned scratch storage (zero heap, minimal kernel stack, zero `memset`/`memcpy`).
 #[inline(never)]
-pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveInfoRom) {
-    *info = LiveInfoRom::empty();
-    let (base, dir_sz) = match find_prom_dir_base(regs) {
+pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
+    regs: &mut R,
+    scratch: &mut InfoRomScanScratch,
+) {
+    scratch.info.clear();
+    let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut scratch.dir_buf) {
         Some(v) => v,
         None => return,
     };
 
-    let mut dir_buf = [0u8; 256];
-    if !read_prom_bytes(regs, base, &mut dir_buf[..dir_sz]) {
+    if !read_prom_bytes(regs, base, &mut scratch.dir_buf[..dir_sz])
+        || !inforom_verify_checksum(&scratch.dir_buf[..dir_sz])
+        || dir_sz < 14
+        || &scratch.dir_buf[0..3] != b"ROM"
+    {
         return;
     }
 
-    let dir = match parse_inforom_directory(&dir_buf[..dir_sz]) {
-        Ok(d) => d,
-        Err(_) => return,
-    };
+    scratch.info.valid = true;
+    scratch.info.rom_offset = base as u32;
+    let mut count = 0u8;
+    let mut pos = 14usize;
+    while pos + 5 <= dir_sz && (count as usize) < 19 {
+        let tag = [
+            scratch.dir_buf[pos],
+            scratch.dir_buf[pos + 1],
+            scratch.dir_buf[pos + 2],
+        ];
+        if tag == [0, 0, 0] || tag == [0xff, 0xff, 0xff] {
+            break;
+        }
+        let rel_off = u16::from_le_bytes([scratch.dir_buf[pos + 3], scratch.dir_buf[pos + 4]]);
+        let obj_off = base.saturating_add(rel_off as usize);
+        parse_prom_object_with_buf(regs, obj_off, &tag, &mut scratch.obj_buf, &mut scratch.info);
+        count += 1;
+        pos += 5;
+    }
+    scratch.info.object_count = count;
+}
 
+/// Scans live BAR0 `NV_PROM_DATA` (`0x300000..0x3fffff`) for the InfoROM `ROM` directory
+/// without allocating heap memory or exceeding the 1,024-byte kernel stack budget.
+#[inline(never)]
+pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveInfoRom) {
+    let mut dir_buf = [0u8; 256];
+    let mut obj_buf = [0u8; 512];
+    info.clear();
+    let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut dir_buf) {
+        Some(v) => v,
+        None => return,
+    };
+    if !read_prom_bytes(regs, base, &mut dir_buf[..dir_sz])
+        || !inforom_verify_checksum(&dir_buf[..dir_sz])
+        || dir_sz < 14
+        || &dir_buf[0..3] != b"ROM"
+    {
+        return;
+    }
     info.valid = true;
     info.rom_offset = base as u32;
-    info.object_count = dir.count;
-
-    let mut i = 0usize;
-    while i < dir.count as usize && i < dir.entries.len() {
-        let entry = dir.entries[i];
-        let obj_off = base.saturating_add(entry.offset as usize);
-        parse_prom_object(regs, obj_off, &entry.object_type, info);
-        i += 1;
+    let mut count = 0u8;
+    let mut pos = 14usize;
+    while pos + 5 <= dir_sz && (count as usize) < 19 {
+        let tag = [dir_buf[pos], dir_buf[pos + 1], dir_buf[pos + 2]];
+        if tag == [0, 0, 0] || tag == [0xff, 0xff, 0xff] {
+            break;
+        }
+        let rel_off = u16::from_le_bytes([dir_buf[pos + 3], dir_buf[pos + 4]]);
+        let obj_off = base.saturating_add(rel_off as usize);
+        parse_prom_object_with_buf(regs, obj_off, &tag, &mut obj_buf, info);
+        count += 1;
+        pos += 5;
     }
+    info.object_count = count;
 }
 
 #[cfg(test)]
@@ -447,5 +599,59 @@ mod tests {
         let mut ver = [0u8; 16];
         assert!(parsed.format_image_version(&mut ver));
         assert_eq!(&ver[..15], b"G503.0203.00.04");
+    }
+
+    #[test]
+    fn prom_scan_handles_unaligned_object_offsets_and_rejects_mismatched_bbx_tag() {
+        struct AlignedPromIo {
+            rom: [u8; 2048],
+        }
+        impl RegisterIo for AlignedPromIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                assert_eq!(offset & 3, 0, "BAR0 PROM read must be 4-byte aligned");
+                let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+                if rel + 4 > self.rom.len() {
+                    return Ok(0);
+                }
+                Ok(u32::from_le_bytes([
+                    self.rom[rel],
+                    self.rom[rel + 1],
+                    self.rom[rel + 2],
+                    self.rom[rel + 3],
+                ]))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
+        }
+
+        let mut io = AlignedPromIo { rom: [0u8; 2048] };
+        let dir_base = 256;
+        let mut dir = [0u8; 0x40];
+        // Place IMG at an unaligned relative offset (+65) and a mismatched tag at BBX (+160).
+        dir[0x0e..0x11].copy_from_slice(b"IMG");
+        dir[0x11..0x13].copy_from_slice(&65u16.to_le_bytes());
+        dir[0x13..0x16].copy_from_slice(b"BBX");
+        dir[0x16..0x18].copy_from_slice(&160u16.to_le_bytes());
+        finish_obj(&mut dir, b"ROM", 1, 0);
+        io.rom[dir_base..dir_base + dir.len()].copy_from_slice(&dir);
+
+        let mut img = [0u8; 64];
+        img[8..23].copy_from_slice(b"G503.0203.00.04");
+        finish_obj(&mut img, b"IMG", 1, 0);
+        io.rom[dir_base + 65..dir_base + 65 + 64].copy_from_slice(&img);
+
+        let mut wrong = [0u8; 32];
+        finish_obj(&mut wrong, b"FOO", 1, 0);
+        io.rom[dir_base + 160..dir_base + 192].copy_from_slice(&wrong);
+
+        let mut parsed = LiveInfoRom::empty();
+        scan_inforom_from_prom_into(&mut io, &mut parsed);
+        assert!(parsed.valid);
+        assert!(parsed.img.is_some());
+        assert!(!parsed.bbx_present);
+
+        let byte_parsed = scan_inforom_from_bytes(&io.rom);
+        assert!(!byte_parsed.bbx_present);
     }
 }

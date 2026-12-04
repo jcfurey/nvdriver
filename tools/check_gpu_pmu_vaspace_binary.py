@@ -77,12 +77,16 @@ import json
 from pathlib import Path
 import sys
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_pmu_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
 HERE = Path(__file__).resolve()
 FALCON = HERE.with_name("check_gpu_falcon_vaspace_binary.py")
 _text = FALCON.read_text()
 _end = "# ------------------------------------------------- the traced V100 case"
 _update = "HANDLERS.update({  # noqa: F821"
-assert _text.count(_end) == 1 and _text.count(_update) == 1
+require(_text.count(_end) == 1 and _text.count(_update) == 1)
 __file__ = str(FALCON)
 exec(compile(_text[:_text.index(_update)], str(FALCON), "exec"), globals())  # noqa: S102
 
@@ -92,7 +96,7 @@ exec(compile(_text[:_text.index(_update)], str(FALCON), "exec"), globals())  # n
 # Its unmap fixture flushes the bus whatever the flags. These four are replaced
 # before the handler table is built.
 _falcon_fill, _falcon_copy = fill, copy  # noqa: F821
-assert "framebuffer_free" in globals()
+require("framebuffer_free" in globals())
 
 
 def fill(a):
@@ -112,7 +116,7 @@ def copy(a):
     destination, size = a[0], a[2] & 0xffffffff
     if not falcon() or not in_bar2(destination):  # noqa: F821
         return _falcon_copy(a)
-    assert not in_bar2(a[1])  # noqa: F821
+    require(not in_bar2(a[1]))  # noqa: F821
     data = bytes(cpu.mem_read(a[1], size))  # noqa: F821
     offset, done = destination - BAR2, 0  # noqa: F821
     while done < size:
@@ -133,7 +137,7 @@ def unmap_descriptor(a):
     flags = a[2] & 0xffffffff
     if not falcon() or flags & 0x10 or not flags & 1:  # noqa: F821
         return _falcon_unmap(a)
-    assert a[1] in state["mapped"] and a[1] not in state["cached"]  # noqa: F821
+    require(a[1] in state["mapped"] and a[1] not in state["cached"])  # noqa: F821
     emit("f")  # noqa: F821
     state["cached"].add(a[1])  # noqa: F821
     return 0
@@ -195,7 +199,7 @@ def pmu_case(name, record=False, **changes):  # noqa: C901
     case.update(changes)
     status, unused, unused = run("bar2", **V100)  # noqa: F821
     rows.pop()
-    assert status == 0
+    require(status == 0)
     hook = None
     if record:
         cpu.ctl_flush_tb()  # noqa: F821
@@ -204,18 +208,18 @@ def pmu_case(name, record=False, **changes):  # noqa: C901
     wq(externals["os_page_size"], 0x1000)  # noqa: F821
     wq(by_name["_nv029075rm"], SYSTEM)  # noqa: F821
     wq(GPU + 0x1e60, OBJ_1E60)  # noqa: F821
-    assert call("_nv040666rm", GPU, MMU) & 0xffffffff == 0  # noqa: F821
+    require(call("_nv040666rm", GPU, MMU) & 0xffffffff == 0)  # noqa: F821
     fifo, object_22d8, slot = allocate(0x4000), allocate(0x1000), allocate(16)  # noqa: F821
     for binder in ("_nv005912rm", "_nv005792rm"):
         call(binder, fifo, CHIP, RM)  # noqa: F821
     # Subcontexts supported (property initializer), and the cached count of _nv040326rm.
-    assert cpu.mem_read(fifo + 0x44d, 1)[0] == 1  # noqa: F821
-    assert q(fifo + 0x170) == by_name["_nv040326rm"]  # noqa: F821
+    require(cpu.mem_read(fifo + 0x44d, 1)[0] == 1)  # noqa: F821
+    require(q(fifo + 0x170) == by_name["_nv040326rm"])  # noqa: F821
     wd(fifo + 0x3c0, case["subcontexts"])  # noqa: F821
     wq(GPU + 0x22d0, fifo)  # noqa: F821
     wq(GPU + 0x22d8, object_22d8)  # noqa: F821
-    assert d(by_name["_nv003171rm"] + 4) == 0xa030ab  # noqa: F821
-    assert call("_nv006057rm", slot, 0, by_name["_nv003171rm"], 0) & 0xffffffff == 0  # noqa: F821
+    require(d(by_name["_nv003171rm"] + 4) == 0xa030ab)  # noqa: F821
+    require(call("_nv006057rm", slot, 0, by_name["_nv003171rm"], 0) & 0xffffffff == 0)  # noqa: F821
     vmm = q(slot)  # noqa: F821
     wq(SYSTEM + 0x230, vmm)  # noqa: F821
     wd(GPU + 0xc9c, 0)  # noqa: F821
@@ -229,8 +233,8 @@ def pmu_case(name, record=False, **changes):  # noqa: C901
     wq(kernel, kernel + 0x10)  # noqa: F821
     wq(kernel + 0x10 + 0x58, by_name["_nv052296rm"])  # noqa: F821  (answers 0)
     call("_nv006033rm", pmu + 0xc20, CHIP)  # noqa: F821
-    assert q(pmu + 0xc20 + 0x48) == by_name["_nv052303rm"]  # noqa: F821
-    assert q(pmu + 0xc20 + 0x78) == by_name["_nv052298rm"]  # noqa: F821
+    require(q(pmu + 0xc20 + 0x48) == by_name["_nv052303rm"])  # noqa: F821
+    require(q(pmu + 0xc20 + 0x78) == by_name["_nv052298rm"])  # noqa: F821
     wq(GPU + 0x2120, pmu)  # noqa: F821
     state["case"].update(pages=[], bar2_base=case["bar2_base"], mmu=list(case["mmu"]))  # noqa: F821
     state.update(falcon=True, events=[], phases=[], address={}, map_flags=None)  # noqa: F821
@@ -241,7 +245,7 @@ def pmu_case(name, record=False, **changes):  # noqa: C901
         rest = state["case"]["pages"]  # noqa: F821
         state["case"]["pages"] = [address]  # noqa: F821
         status = call("_nv052601rm", GPU, obj) & 0xffffffff  # noqa: F821
-        assert not state["case"]["pages"]  # noqa: F821
+        require(not state["case"]["pages"])  # noqa: F821
         state["case"]["pages"] = rest  # noqa: F821
         return status
 
@@ -266,7 +270,7 @@ def pmu_case(name, record=False, **changes):  # noqa: C901
     state["case"]["pages"] = list(case["levels"])  # noqa: F821
     statuses.append(call("_nv052610rm", GPU, surface) & 0xffffffff)  # noqa: F821
     addresses = [q(surface + 0x70)]  # noqa: F821
-    assert cpu.mem_read(surface + 0x78, 1)[0] == 1  # noqa: F821
+    require(cpu.mem_read(surface + 0x78, 1)[0] == 1)  # noqa: F821
     out = allocate(16)  # noqa: F821
     statuses.append(call("_nv052575rm", GPU, entry + 0x38, out, 0) & 0xffffffff)  # noqa: F821
     mapping = q(out) - BAR2  # noqa: F821
@@ -303,14 +307,14 @@ def pmu_case(name, record=False, **changes):  # noqa: C901
     call("_nv052609rm", surface)  # noqa: F821
     call("_nv052609rm", instance)  # noqa: F821
     call("_nv052641rm", GPU, pmu + 0xda8, vmm)  # noqa: F821
-    assert not state["continuations"] and not state["case"]["pages"]  # noqa: F821
-    assert not state["address"] and state["mapped"] == kept, state["mapped"]  # noqa: F821
-    assert q(pmu + 0xda8) == 0  # noqa: F821
+    require(not state["continuations"] and not state["case"]["pages"])  # noqa: F821
+    require(not state["address"] and state["mapped"] == kept, state["mapped"])  # noqa: F821
+    require(q(pmu + 0xda8) == 0)  # noqa: F821
     if hook is not None:
         cpu.hook_del(hook)  # noqa: F821
     state["falcon"] = False  # noqa: F821
     events = list(state["events"])  # noqa: F821
-    assert not any(token.startswith("e:") for token in events), events
+    require(not any(token.startswith("e:") for token in events), events)
     inputs = [case["instance"], case["surface"], case["surface_bytes"], case["subcontexts"],
               case["bar2_base"], len(case["levels"]), *case["levels"]]
     for size, where in case["buffers"]:
@@ -341,9 +345,9 @@ def levels(count, top=0x7fdf7d000):
 executed.clear()  # noqa: F821
 LOGGER, SHARED = (0x19d0, 0x12345000), (0x1f5b0, 0x23450000)
 traced = pmu_case("v100", record=True, buffers=[LOGGER, SHARED])
-assert not any(traced["statuses"]), traced["statuses"]
-assert (traced["start"], traced["extent"]) == (0x4000000, 0x20000000)
-assert traced["addresses"] == [0x4000000, 0x4208000, 0x420a000], traced["addresses"]
+require(not any(traced["statuses"]), traced["statuses"])
+require((traced["start"], traced["extent"]) == (0x4000000, 0x20000000))
+require(traced["addresses"] == [0x4000000, 0x4208000, 0x420a000], traced["addresses"])
 pmu_executed = sorted(executed - set(HOOKED) - set(ADDED))  # noqa: F821
 entries = {
     "instance_block": stores(traced["events"], 0x7fdf7e000)[:8],
@@ -399,10 +403,10 @@ pmu_case("poll", mmu=[0, 0x10000, 0, 0x8000] * 64, surface_bytes=0x3000, levels=
          buffers=[LOGGER])
 pmu_case("poll", mmu=[0x10000, 0x8000] * 64, surface_bytes=0x3000, levels=levels(5))
 
+CHECK_MODE = "--check" in sys.argv
 out = ROOT / "target/gpu-stage"  # noqa: F821
-out.mkdir(parents=True, exist_ok=True)
 oracle = "\n".join(rows) + "\n"
-(out / "original-pmu-vaspace.txt").write_text(oracle)
+write_or_check_text(out / "original-pmu-vaspace.txt", oracle, check=CHECK_MODE)
 digest = hashlib.sha256(oracle.encode()).hexdigest()
 kinds = {}
 for row in rows:
@@ -435,7 +439,6 @@ report = {
              "the subcontext count, register values and the bind/unbind register sequences "
              "are fixture-supplied; no hardware executed. Not covered: allocation failures, "
              "an instance block outside the framebuffer, mappings made after an unmapping."}
-(ROOT / "reports/gpu-pmu-vaspace-original.json").write_text(  # noqa: F821
-    json.dumps(report, indent=2) + "\n")
+write_or_check_json(ROOT / "reports/gpu-pmu-vaspace-original.json", report, check=CHECK_MODE)  # noqa: F821
 print(f"{len(rows)} original PMU address-space cases {kinds}; executed {len(pmu_executed)} "
       f"original functions after the BAR2 bring-up; oracle SHA-256 {digest}")

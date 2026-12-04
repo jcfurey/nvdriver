@@ -129,6 +129,7 @@ impl<'a, B: Pool> Tree<'a, B> {
             arch,
             Architecture::Pascal
                 | Architecture::Volta
+                | Architecture::VoltaIntegrated
                 | Architecture::Turing
                 | Architecture::Ampere
         ) || nodes.is_empty()

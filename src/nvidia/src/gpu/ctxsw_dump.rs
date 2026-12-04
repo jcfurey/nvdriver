@@ -48,9 +48,14 @@ impl CtxswTimeoutSnapshot {
         })
     }
 
-    /// Returns true if PGRAPH reports busy/stalled state (`NV_PGRAPH_STATUS != 0`).
+    /// Returns true if the GPU appears fallen off the PCIe bus (`0xffff_ffff` reads).
+    pub const fn is_gpu_lost(&self) -> bool {
+        self.pgraph_status == 0xffff_ffff || self.fecs_ctxsw_status_1 == 0xffff_ffff
+    }
+
+    /// Returns true if PGRAPH reports busy/stalled state (`NV_PGRAPH_STATUS != 0` and not bus-lost).
     pub const fn is_pgraph_busy(&self) -> bool {
-        self.pgraph_status != 0
+        self.pgraph_status != 0 && !self.is_gpu_lost()
     }
 }
 
@@ -79,7 +84,17 @@ mod tests {
         let mut regs = MockDumpRegs;
         let snap = CtxswTimeoutSnapshot::capture(&mut regs).unwrap();
         assert!(snap.is_pgraph_busy());
+        assert!(!snap.is_gpu_lost());
         assert_eq!(snap.fecs_ctxsw_status_1, 0x42);
         assert_eq!(snap.fecs_mailbox[0], 0xdead_0001);
+
+        let lost = CtxswTimeoutSnapshot {
+            pgraph_status: 0xffff_ffff,
+            activity: [0xffff_ffff; 4],
+            fecs_ctxsw_status_1: 0xffff_ffff,
+            fecs_mailbox: [0xffff_ffff; 4],
+        };
+        assert!(lost.is_gpu_lost());
+        assert!(!lost.is_pgraph_busy());
     }
 }

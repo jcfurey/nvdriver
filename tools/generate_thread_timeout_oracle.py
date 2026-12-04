@@ -1,22 +1,57 @@
 #!/usr/bin/env python3
-"""Extract unchanged original-public thread policy; run against test services."""
+"""Run unchanged exact-version public thread timeout policy against mocked services."""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
 from pathlib import Path
-import argparse,hashlib,json,subprocess,tempfile
-R=Path(__file__).resolve().parent.parent
-p=argparse.ArgumentParser();p.add_argument('--check',action='store_true');args=p.parse_args()
-source=Path('/home/geodd/nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04/src/nvidia/src/kernel/core/thread_state.c')
-text=source.read_text()
-def function(name,prefix):
- # Use function definitions rather than earlier explanatory comments/calls.
- start=text.index(prefix+name)
- brace=text.index('{',start);depth=1;i=brace+1
- while depth:
-  depth+=(text[i]=='{')-(text[i]=='}');i+=1
- return text[start:i]+'\n'
-functions=''.join([function('_threadStateSetNextCpuYieldTime','static void '),function('_threadNodeInitTime','static NV_STATUS '),function('_getTimeoutDataFromGpuMode','static void '),function('_threadNodeCheckTimeout','static NV_STATUS '),function('threadStateResetTimeout','NV_STATUS ')])
-header=source.parents[3]/'inc/kernel/gpu/gpu_timeout.h'
-defines='\n'.join(l for l in header.read_text().splitlines() if l.startswith('#define GPU_TIMEOUT_'))
-harness=r'''
+
+ROOT = Path(__file__).resolve().parent.parent
+REL_SOURCE = Path("src/nvidia/src/kernel/core/thread_state.c")
+
+
+def _discover_thread_state_source(explicit=None) -> Path:
+    if explicit is not None:
+        p = Path(explicit).expanduser()
+        return (p / REL_SOURCE if p.is_dir() else p).resolve()
+    candidates = []
+    for env_var in ("NV_RS_OPEN_GPU_SRC", "OPEN_GPU_ROOT"):
+        val = os.environ.get(env_var)
+        if val:
+            candidates.append(Path(val).expanduser() / REL_SOURCE)
+    env_analysis = os.environ.get("NV_RS_ANALYSIS_ROOT")
+    if env_analysis:
+        candidates.append(
+            Path(env_analysis).expanduser()
+            / "reference/open-gpu-kernel-modules-580.178.04"
+            / REL_SOURCE
+        )
+    candidates.append(
+        Path.home()
+        / "nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04"
+        / REL_SOURCE
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return candidates[0].resolve()
+
+
+def _extract_function(text: str, name: str, prefix: str) -> str:
+    # Use function definitions rather than earlier explanatory comments/calls.
+    start = text.index(prefix + name)
+    brace = text.index("{", start)
+    depth = 1
+    i = brace + 1
+    while depth:
+        depth += (text[i] == "{") - (text[i] == "}")
+        i += 1
+    return text[start:i] + "\n"
+
+
+HARNESS = r"""
 int main(void){
  threadStateDatabase.timeout.nonComputeTimeoutMsecs=1;
  threadStateDatabase.timeout.computeTimeoutMsecs=2;
@@ -38,19 +73,130 @@ int main(void){
   printf("C %u,%u,%u,%u,%u,%u,%u,%llu,%u,%llu,%llu,%llu,%llu\n",modes[m],setups[s],rem[r],mask,attached,present,status,(unsigned long long)elapsed,n.flags,(unsigned long long)n.timeout.enterTime,(unsigned long long)n.timeout.nonComputeTime,(unsigned long long)n.timeout.computeTime,(unsigned long long)n.timeout.nextCpuYieldTime);
  }
 }
-'''
-with tempfile.TemporaryDirectory(prefix='nv-rs-thread-oracle-') as temp:
- c=Path(temp)/'oracle.c';binary=Path(temp)/'oracle'
- c.write_text('#include "'+str(R/'tests/oracles/thread-timeout-shim.h')+'"\n'+defines+'\n'+functions+'\n'+harness)
- subprocess.run(['cc','-std=c11','-Werror',str(c),'-o',str(binary)],check=True)
- rows=subprocess.check_output([str(binary)],text=True).splitlines()
- generated='// Unchanged original-public thread policy; service calls are mocked.\n'
- for kind,name,width in [('I','INIT',9),('C','CHECK',13)]:
-  generated+='pub const '+name+': &[[u64; '+str(width)+']] = &[\n'+''.join('['+r[2:]+'],\n' for r in rows if r.startswith(kind)) +'];\n'
- out=R/'tests/oracles/thread-timeout-vectors.rs';report_path=R/'reports/gpu-thread-timeout-oracle.json'
- report={'cases':len(rows),'source':str(source),'source_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'extracted_functions_sha256':hashlib.sha256(functions.encode()).hexdigest(),'vectors_sha256':hashlib.sha256(generated.encode()).hexdigest(),'test_service_sha256':{f:hashlib.sha256((R/f).read_bytes()).hexdigest() for f in ['tests/oracles/thread-timeout-shim.h','tests/oracles/timeout-shim.h']},'compiler_version':subprocess.check_output(['cc','--version'],text=True),'compile_flags':['-std=c11','-Werror'],'limitations':['Unchanged matching public policy functions with mocked clock/current-node/logging services.','No original RM code or physical GPU is executed.','Independent REA checks corroborate the proprietary node policy.']}
- if args.check:
-  if out.read_text()!=generated or json.loads(report_path.read_text())!=report:raise SystemExit('Thread timeout oracle differs')
- else:
-  out.write_text(generated);report_path.write_text(json.dumps(report,indent=2)+'\n')
- print(json.dumps(report,indent=2))
+"""
+
+_INVARIANT_REPORT_KEYS = (
+    "cases",
+    "source_sha256",
+    "extracted_functions_sha256",
+    "vectors_sha256",
+    "test_service_sha256",
+    "compile_flags",
+    "limitations",
+)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate or verify thread timeout C-oracle vectors."
+    )
+    parser.add_argument(
+        "--source",
+        type=Path,
+        default=None,
+        help="Path to open-gpu-kernel-modules-580.178.04 root or thread_state.c",
+    )
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args(argv)
+
+    source = _discover_thread_state_source(args.source)
+    if not source.is_file():
+        raise SystemExit(
+            f"Missing open-gpu-kernel-modules source file: {source} "
+            "(set NV_RS_OPEN_GPU_SRC, OPEN_GPU_ROOT, NV_RS_ANALYSIS_ROOT, or --source)"
+        )
+    if len(source.parents) <= 3:
+        raise SystemExit(
+            f"Cannot locate inc/kernel/gpu/gpu_timeout.h relative to {source}"
+        )
+    header = source.parents[3] / "inc/kernel/gpu/gpu_timeout.h"
+    if not header.is_file():
+        raise SystemExit(
+            f"Missing open-gpu-kernel-modules source file: {header} "
+            "(set NV_RS_OPEN_GPU_SRC, OPEN_GPU_ROOT, NV_RS_ANALYSIS_ROOT, or --source)"
+        )
+
+    text = source.read_text()
+    functions = "".join(
+        [
+            _extract_function(text, "_threadStateSetNextCpuYieldTime", "static void "),
+            _extract_function(text, "_threadNodeInitTime", "static NV_STATUS "),
+            _extract_function(text, "_getTimeoutDataFromGpuMode", "static void "),
+            _extract_function(text, "_threadNodeCheckTimeout", "static NV_STATUS "),
+            _extract_function(text, "threadStateResetTimeout", "NV_STATUS "),
+        ]
+    )
+    defines = "\n".join(
+        line
+        for line in header.read_text().splitlines()
+        if line.startswith("#define GPU_TIMEOUT_")
+    )
+
+    with tempfile.TemporaryDirectory(prefix="nv-rs-thread-oracle-") as temp:
+        c = Path(temp) / "oracle.c"
+        binary = Path(temp) / "oracle"
+        c.write_text(
+            '#include "'
+            + str(ROOT / "tests/oracles/thread-timeout-shim.h")
+            + '"\n'
+            + defines
+            + "\n"
+            + functions
+            + "\n"
+            + HARNESS
+        )
+        subprocess.run(
+            ["cc", "-std=c11", "-Werror", str(c), "-o", str(binary)], check=True
+        )
+        rows = subprocess.check_output([str(binary)], text=True).splitlines()
+
+    generated = "// Unchanged original-public thread policy; service calls are mocked.\n"
+    for kind, name, width in (("I", "INIT", 9), ("C", "CHECK", 13)):
+        generated += (
+            f"pub const {name}: &[[u64; {width}]] = &[\n"
+            + "".join("[" + r[2:] + "],\n" for r in rows if r.startswith(kind))
+            + "];\n"
+        )
+    out = ROOT / "tests/oracles/thread-timeout-vectors.rs"
+    report_path = ROOT / "reports/gpu-thread-timeout-oracle.json"
+    report = {
+        "cases": len(rows),
+        "source": str(source),
+        "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "extracted_functions_sha256": hashlib.sha256(functions.encode()).hexdigest(),
+        "vectors_sha256": hashlib.sha256(generated.encode()).hexdigest(),
+        "test_service_sha256": {
+            f: hashlib.sha256((ROOT / f).read_bytes()).hexdigest()
+            for f in (
+                "tests/oracles/thread-timeout-shim.h",
+                "tests/oracles/timeout-shim.h",
+            )
+        },
+        "compiler_version": subprocess.check_output(["cc", "--version"], text=True),
+        "compile_flags": ["-std=c11", "-Werror"],
+        "limitations": [
+            "Unchanged matching public policy functions with mocked clock/current-node/logging services.",
+            "No original RM code or physical GPU is executed.",
+            "Independent REA checks corroborate the proprietary node policy.",
+        ],
+    }
+    if args.check:
+        if not out.is_file() or out.read_text() != generated:
+            raise SystemExit("Thread timeout oracle vectors differ")
+        if not report_path.is_file():
+            raise SystemExit(f"Missing thread timeout oracle report: {report_path}")
+        existing = json.loads(report_path.read_text())
+        for key in _INVARIANT_REPORT_KEYS:
+            if existing.get(key) != report[key]:
+                raise SystemExit(
+                    f"Thread timeout oracle provenance differs for {key!r}"
+                )
+    else:
+        out.write_text(generated)
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

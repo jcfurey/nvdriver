@@ -47,10 +47,13 @@ static void nv_rs_dmabuf_detach(struct dma_buf *dmabuf,
 static struct sg_table *nv_rs_dmabuf_map(struct dma_buf_attachment *attachment,
                                          enum dma_data_direction dir)
 {
-    struct nv_rs_dmabuf_priv *priv = attachment->dmabuf->priv;
+    struct nv_rs_dmabuf_priv *priv = attachment ? attachment->dmabuf->priv : NULL;
     struct sg_table *sgt;
     dma_addr_t dma_addr;
     int err;
+
+    if (!priv || !priv->pdev || !pci_device_is_present(priv->pdev))
+        return ERR_PTR(-ENODEV);
 
     sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
     if (!sgt)
@@ -80,7 +83,7 @@ static void nv_rs_dmabuf_unmap(struct dma_buf_attachment *attachment,
                                struct sg_table *sgt,
                                enum dma_data_direction dir)
 {
-    if (!sgt)
+    if (!attachment || !sgt || !sgt->sgl)
         return;
     dma_unmap_resource(attachment->dev, sg_dma_address(sgt->sgl),
                        sg_dma_len(sgt->sgl), dir, DMA_ATTR_SKIP_CPU_SYNC);

@@ -1,0 +1,430 @@
+diff --git a/src/nvidia/kernel/gp107_firmware.rs b/src/nvidia/kernel/gp107_firmware.rs
+index 74a4adb9ea6b8dbbeeac30940262527aaff97a94..c159a74f1a5a760965d9513020ac83559fa6a3bd 100644
+--- a/src/nvidia/kernel/gp107_firmware.rs
++++ b/src/nvidia/kernel/gp107_firmware.rs
+@@ -376,12 +376,17 @@ pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
+     (0x10, 0), (0x14, 0), (0x18, 0), (0x1c, 1), (0x20, 0),
+     (0x28, 0), (0x2c, 0), (0xf4, 0), (0xf8, 0),
+ ];
+-const CONTEXT_LIMIT: usize = 0x180000; // original + clone of a GP104 main image (0xb8b00 measured on a GTX 1070)
++// The P104-100 reports a 0xd5800-byte MAIN image. Its page-aligned clone
++// shares this region with the original image, ahead of the GPFIFO.
++const CONTEXT_LIMIT: usize = 0x1b0000;
+ const GPFIFO_BYTES: usize = 2 * PAGE as usize;
+ const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
+ const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
++const SMALL_PAGE_LEAF_BYTES: u64 = 512 * PAGE;
++const GRAPHICS_LEAVES: u64 =
++    (GRAPHICS_VA % SMALL_PAGE_LEAF_BYTES + SCRATCH_MAPPED_BYTES as u64).div_ceil(SMALL_PAGE_LEAF_BYTES);
+ const INSTANCE_BYTES: usize = 6 * PAGE as usize;
+-const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + 2 * PAGE as usize; // 3 leaf page tables: the GP104/GP106 context area and golden buffer
++const GRAPHICS_INSTANCE_BYTES: usize = (5 + GRAPHICS_LEAVES as usize) * PAGE as usize;
+ const MMU_BUFFER_BYTES: usize = 0x20000;
+ const USERD_CHANNELS: u32 = 4096;
+ const USERD_POOL_BYTES: usize = USERD_CHANNELS as usize * USERD_STRIDE as usize;
+@@ -659,11 +664,11 @@ fn instance_image(
+     instance: u64, data: u64, virtual_base: u64, bytes: usize, engine_pointer: u64,
+     image: &mut [u8],
+ ) -> Result<(), i32> {
+-    const REGION: u64 = 0x200000;
++    const REGION: u64 = SMALL_PAGE_LEAF_BYTES;
+     let offset = virtual_base % REGION;
+     let leaves = (offset + bytes as u64).div_ceil(REGION);
+     if (instance | data | virtual_base) & (PAGE - 1) != 0
+-        || virtual_base >= 0x20000000 || bytes == 0 || leaves > 3
++        || virtual_base >= 0x20000000 || bytes == 0 || leaves > GRAPHICS_LEAVES
+         || virtual_base / REGION + leaves > 256
+         || image.len() != (5 + leaves as usize) * PAGE as usize
+     {
+@@ -1417,27 +1422,38 @@ fn verify_context_transfer(
+     let interrupt = aperture.guard.read(FECS_HOST_INTERRUPT_ENABLE)?;
+     unsafe { nv_rs_bringup_note(pci, 0x4c47_006e, interrupt) };
+     let instance_word = inst_block_word_vidmem(channel.instance);
+-    context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x20)?;
+-    aperture.write(channel.data + 0x1c, 1)?;
+-    if aperture.read(channel.data + 0x1c)? != 1 {
+-        return Err(-5);
+-    }
+-    graphics.initialize_context(aperture.guard, GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64)?;
+-    context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 1, 2)?;
+-    masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)?;
+-
+-    let mut changed = 0;
+-    let image = channel.data + CONTEXT_PREFIX as u64;
+-    for offset in (0..main_bytes).step_by(4) {
+-        if aperture.read(image + offset as u64)? != 0 {
+-            changed += 1;
++    let mut trace = crate::gp107_gr::P104PrefixTrace::before_bind(aperture.guard);
++    let result = (|| {
++        context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x20)?;
++        aperture.write(channel.data + 0x1c, 1)?;
++        if aperture.read(channel.data + 0x1c)? != 1 {
++            return Err(-5);
++        }
++        graphics.initialize_context(
++            aperture.guard, GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64, trace.as_mut(),
++        )?;
++        context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 1, 2)?;
++        masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)?;
++
++        let mut changed = 0;
++        let image = channel.data + CONTEXT_PREFIX as u64;
++        for offset in (0..main_bytes).step_by(4) {
++            if aperture.read(image + offset as u64)? != 0 {
++                changed += 1;
++            }
++        }
++        unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, changed) };
++        if changed == 0 {
++            return Err(-5);
++        }
++        verify_context_reuse(aperture, channel, main_bytes)
++    })();
++    if result.is_err() {
++        if let Some(trace) = &trace {
++            trace.log_failure(aperture.guard);
+         }
+     }
+-    unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, changed) };
+-    if changed == 0 {
+-        return Err(-5);
+-    }
+-    verify_context_reuse(aperture, channel, main_bytes)
++    result
+ }
+ 
+ /// Exercise a real GR operation using a private copy of the saved MAIN image.
+@@ -1455,6 +1471,7 @@ fn verify_context_reuse(
+     let image = channel.data + CONTEXT_PREFIX as u64;
+     let clone_offset = CONTEXT_PREFIX as u64 + (main_bytes as u64).div_ceil(PAGE) * PAGE;
+     let ring_offset = (GOLDEN_BUFFER_OFFSET - GPFIFO_BYTES) as u64;
++    unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_00d3, (clone_offset + main_bytes as u64) as u32) };
+     if clone_offset + main_bytes as u64 > ring_offset {
+         return Err(-22);
+     }
+diff --git a/src/nvidia/kernel/gp107_gr.rs b/src/nvidia/kernel/gp107_gr.rs
+index e10769ca5ddbacd292af26f92d1ddd234f5085a5..cc49cc29c6c10a52bdb90fb6864c836dc4dd1a05 100644
+--- a/src/nvidia/kernel/gp107_gr.rs
++++ b/src/nvidia/kernel/gp107_gr.rs
+@@ -10,6 +10,10 @@ const FIFO_ACCESS: u32 = 0x400500;
+ const FIFO_ACCESS_ENABLE: u32 = 0x0001_0001;
+ const GR_STATUS: u32 = 0x40060c;
+ const GR_ACTIVITY: u32 = 0x400700;
++const FIFO_ENGINE_STATUS: u32 = nv_rs_core::fifo::load::ENGINE_STATUS;
++const NOTE_GO_IDLE_INDEX: u32 = 0x4c47_0250;
++const NOTE_GO_IDLE_BEFORE: u32 = 0x4c47_0251;
++const NOTE_GO_IDLE_TIMEOUT: u32 = 0x4c47_0254;
+ const HUB_MMU_CONTROL: u32 = 0x100c80;
+ const GPC_MMU_CONTROL: u32 = 0x418880;
+ 
+@@ -43,9 +47,12 @@ impl NonContextInit {
+     }
+ 
+     pub(crate) fn initialize_context(
+-        &self, guard: &mut LockedGpuRegisters, buffer_base: u64,
++        &self,
++        guard: &mut LockedGpuRegisters,
++        buffer_base: u64,
++        trace: Option<&mut P104PrefixTrace>,
+     ) -> Result<(), i32> {
+-        self.golden.as_ref().ok_or(-22)?.program(guard, buffer_base)
++        self.golden.as_ref().ok_or(-22)?.program(guard, buffer_base, trace)
+     }
+ 
+     /// Run under the GPU register lock immediately after resetting GR. The
+@@ -131,12 +138,132 @@ const MAX_TPCS: usize = MAX_GPCS * MAX_TPCS_PER_GPC as usize;
+ const ATTR_RECORD_BYTES: u32 = 32;
+ pub(crate) const BUNDLE_BYTES: u32 = 0x3000;
+ pub(crate) const PAGEPOOL_BYTES: u32 = 0x20000;
+-/// Bundle + pagepool + attribute buffer, measured: GP107 0x162000; 10-TPC GP106 0x22ac00; 15-TPC GP104
+-/// (GTX 1070) 0x32ea00. One size for all chips keeps the scratch layout fixed, and the whole mapping
+-/// (context area + this) must stay within the 3 leaf page tables instance_image builds (6 MiB).
+-pub(crate) const GOLDEN_BUFFER_BYTES: usize = 0x340000;
++/// Bundle, pagepool and attribute buffer. The P104-100 has four GPCs and
++/// fifteen active TPCs; reserve room for its largest possible PPC in this
++/// topology rather than assuming the GTX 1070 layout.
++pub(crate) const GOLDEN_BUFFER_BYTES: usize = 0x5f0000;
+ const IDLE_TIMEOUT: u32 = 0x404154;
+ 
++/// Match the retained owner, independently of the global firmware directory.
++fn p104_snapshot_target(guard: &LockedGpuRegisters) -> bool {
++    use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_pmc_boot};
++    guard.probe_inputs().is_ok_and(|(pci, boot)| {
++        (pci.domain, pci.bus, pci.slot, pci.function) == (0, 3, 0, 0)
++            && !pci.is_virtfn
++            && profile_for_pmc_boot(boot.boot0, boot.boot42)
++                .is_some_and(|profile| profile.id == ChipId::Gp104)
++    })
++}
++
++/// GR_ACTIVITY refreshes the FIFO engine status. Capture the three raw words
++/// without changing the fence predicates or turning a diagnostic read into an error.
++fn go_idle_before(guard: &mut LockedGpuRegisters) -> [u32; 3] {
++    let activity = guard.read(GR_ACTIVITY).unwrap_or(u32::MAX);
++    let status = guard.read(GR_STATUS).unwrap_or(u32::MAX);
++    let fifo = guard.read(FIFO_ENGINE_STATUS).unwrap_or(u32::MAX);
++    [status, activity, fifo]
++}
++
++fn log_go_idle_pair(
++    guard: &LockedGpuRegisters,
++    index: usize,
++    before: [u32; 3],
++    timeout: [u32; 3],
++) {
++    let pci = guard.pci_token();
++    unsafe {
++        nv_rs_bringup_note(pci, NOTE_GO_IDLE_INDEX, index as u32);
++        for (i, value) in before.into_iter().enumerate() {
++            nv_rs_bringup_note(pci, NOTE_GO_IDLE_BEFORE + i as u32, value);
++        }
++        for (i, value) in timeout.into_iter().enumerate() {
++            nv_rs_bringup_note(pci, NOTE_GO_IDLE_TIMEOUT + i as u32, value);
++        }
++    }
++}
++
++const P104_PREFIX_RECORDS: usize = 17;
++const NOTE_PRE_BIND: u32 = 0x4c47_0260;
++const NOTE_PRE_ENABLE: u32 = 0x4c47_0263;
++const NOTE_POST_ENABLE: u32 = 0x4c47_0266;
++const NOTE_PREFIX_SAMPLED: u32 = 0x4c47_0269;
++const NOTE_PREFIX_FIRST_BUSY: u32 = 0x4c47_026c;
++
++struct PrefixBusy {
++    index: u32,
++    address: u32,
++    data: u32,
++    words: [u32; 3],
++}
++
++/// One bounded, local capture. It observes busy at ordinary fence boundaries
++/// and never adds a new wait or attributes a transition to a specific write.
++pub(crate) struct P104PrefixTrace {
++    pre_bind: [u32; 3],
++    enable: Option<([u32; 3], [u32; 3])>,
++    attempted: u32,
++    valid: u32,
++    busy: u32,
++    first_busy: Option<PrefixBusy>,
++}
++
++impl P104PrefixTrace {
++    pub(crate) fn before_bind(guard: &mut LockedGpuRegisters) -> Option<Self> {
++        p104_snapshot_target(guard).then(|| Self {
++            pre_bind: go_idle_before(guard),
++            enable: None,
++            attempted: 0,
++            valid: 0,
++            busy: 0,
++            first_busy: None,
++        })
++    }
++
++    fn after_record(&mut self, guard: &mut LockedGpuRegisters, index: usize, address: u32, data: u32) {
++        let bit = 1u32 << index;
++        self.attempted |= bit;
++        let Ok(status) = guard.read(GR_STATUS) else {
++            return;
++        };
++        // Same PRI error encoding used by gpu/gp107_voltage.rs.
++        if status == u32::MAX || status & 0xfff0_0000 == 0xbad0_0000 {
++            return;
++        }
++        self.valid |= bit;
++        if status & 1 == 0 {
++            return;
++        }
++        self.busy |= bit;
++        if self.first_busy.is_none() {
++            let activity = guard.read(GR_ACTIVITY).unwrap_or(u32::MAX);
++            let fifo = guard.read(FIFO_ENGINE_STATUS).unwrap_or(u32::MAX);
++            self.first_busy = Some(PrefixBusy {
++                index: index as u32, address, data, words: [status, activity, fifo],
++            });
++        }
++    }
++
++    #[inline(never)]
++    pub(crate) fn log_failure(&self, guard: &LockedGpuRegisters) {
++        let pci = guard.pci_token();
++        let log_words = |base: u32, words: &[u32; 3]| {
++            for (i, &word) in words.iter().enumerate() {
++                unsafe { nv_rs_bringup_note(pci, base + i as u32, word) };
++            }
++        };
++        log_words(NOTE_PRE_BIND, &self.pre_bind);
++        if let Some((before, after)) = &self.enable {
++            log_words(NOTE_PRE_ENABLE, before);
++            log_words(NOTE_POST_ENABLE, after);
++        }
++        log_words(NOTE_PREFIX_SAMPLED, &[self.attempted, self.valid, self.busy]);
++        if let Some(hit) = &self.first_busy {
++            log_words(NOTE_PREFIX_FIRST_BUSY, &[hit.index, hit.address, hit.data]);
++            log_words(NOTE_PREFIX_FIRST_BUSY + 3, &hit.words);
++        }
++    }
++}
++
+ struct GoldenInit {
+     context: FirmwareBytes,
+     bundles: FirmwareBytes,
+@@ -179,7 +306,12 @@ impl GoldenInit {
+     }
+ 
+     #[inline(never)]
+-    fn program(&self, guard: &mut LockedGpuRegisters, buffer_base: u64) -> Result<(), i32> {
++    fn program(
++        &self,
++        guard: &mut LockedGpuRegisters,
++        buffer_base: u64,
++        trace: Option<&mut P104PrefixTrace>,
++    ) -> Result<(), i32> {
+         let topology = Topology::read(guard)?;
+         let (records, _) = self.context.bytes().as_chunks::<12>();
+         for record in records {
+@@ -189,9 +321,15 @@ impl GoldenInit {
+         let saved_timeout = guard.read(IDLE_TIMEOUT)?;
+         guard.write(IDLE_TIMEOUT, 0)?;
+         let setup = topology.program_context_buffers(guard, buffer_base)
+-            .and_then(|()| topology.program_context_topology(guard))
+-            .and_then(|()| wait_graphics(guard, GR_STATUS, 1))
+-            .and_then(|()| self.program_bundles(guard));
++            .and_then(|()| {
++                unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_00d4, 1) };
++                topology.program_context_topology(guard)
++            })
++            .and_then(|()| {
++                unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_00d4, 2) };
++                wait_graphics(guard, GR_STATUS, 1)
++            })
++            .and_then(|()| self.program_bundles(guard, trace));
+         let timeout_restore = guard.write(IDLE_TIMEOUT, saved_timeout);
+         timeout_restore.and(setup)?;
+ 
+@@ -221,23 +359,58 @@ impl GoldenInit {
+     }
+ 
+     #[inline(never)]
+-    fn program_bundles(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
++    fn program_bundles(
++        &self, guard: &mut LockedGpuRegisters, mut trace: Option<&mut P104PrefixTrace>,
++    ) -> Result<(), i32> {
++        if let Some(trace) = trace.as_deref_mut() {
++            trace.enable = Some((go_idle_before(guard), [u32::MAX; 3]));
++        }
+         guard.write(0x400208, 0x8000_0000)?;
++        if let Some((_, after)) = trace.as_deref_mut().and_then(|trace| trace.enable.as_mut()) {
++            *after = go_idle_before(guard);
++        }
+         let result = (|| {
+             let (records, _) = self.bundles.bytes().as_chunks::<8>();
+             let mut previous = None;
+-            for record in records {
++            let mut snapshot_armed = p104_snapshot_target(guard);
++            for (index, record) in records.iter().enumerate() {
+                 let address = word(&record[..4]);
+                 let data = word(&record[4..]);
+                 if previous != Some(data) {
+                     guard.write(0x400204, data)?;
+                     previous = Some(data);
+                 }
++                let go_idle = address as u16 == 0xe100;
++                let before = if snapshot_armed && go_idle {
++                    snapshot_armed = false;
++                    Some(go_idle_before(guard))
++                } else {
++                    None
++                };
+                 guard.write(0x400200, address)?;
+-                if address as u16 == 0xe100 {
+-                    wait_graphics(guard, GR_STATUS, 1)?;
++                let mut timeout = None;
++                let result = if go_idle {
++                    wait_graphics_capture(guard, GR_STATUS, 1, before.as_ref().map(|_| &mut timeout))
++                } else {
++                    Ok(())
++                };
++                if let Err(error) = result.and_then(|()| {
++                    wait_graphics_capture(guard, GR_ACTIVITY, 4, before.as_ref().map(|_| &mut timeout))
++                }) {
++                    unsafe {
++                        nv_rs_bringup_note(guard.pci_token(), 0x4c47_00d5, index as u32);
++                        nv_rs_bringup_note(guard.pci_token(), 0x4c47_00d6, address);
++                    }
++                    if let (Some(before), Some(timeout)) = (before, timeout) {
++                        log_go_idle_pair(guard, index, before, timeout);
++                    }
++                    return Err(error);
++                }
++                if index < P104_PREFIX_RECORDS && snapshot_armed {
++                    if let Some(trace) = trace.as_deref_mut() {
++                        trace.after_record(guard, index, address, data);
++                    }
+                 }
+-                wait_graphics(guard, GR_ACTIVITY, 4)?;
+             }
+             Ok(())
+         })();
+@@ -251,13 +424,45 @@ fn word(bytes: &[u8]) -> u32 {
+ 
+ #[inline(never)]
+ fn wait_graphics(guard: &mut LockedGpuRegisters, status: u32, busy: u32) -> Result<(), i32> {
++    wait_graphics_capture(guard, status, busy, None)
++}
++
++#[inline(never)]
++fn wait_graphics_capture(
++    guard: &mut LockedGpuRegisters,
++    status: u32,
++    busy: u32,
++    mut snapshot: Option<&mut Option<[u32; 3]>>,
++) -> Result<(), i32> {
+     let mut clock = LinuxClock;
+     let start = clock.monotonic_ns();
+     loop {
+-        if guard.read(status)? & busy == 0 {
++        // Nouveau gf100_gr_wait_idle refreshes the FIFO engine state
++        // through GR_ACTIVITY before sampling the GR busy bit.
++        if status == GR_STATUS {
++            let _ = guard.read(GR_ACTIVITY)?;
++        }
++        let value = guard.read(status)?;
++        if value & busy == 0 {
+             return Ok(());
+         }
+         if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
++            let activity = guard.read(GR_ACTIVITY).unwrap_or(u32::MAX);
++            let engine = guard.read(FIFO_ENGINE_STATUS).unwrap_or(u32::MAX);
++            if let Some(snapshot) = snapshot.as_deref_mut() {
++                let gr = if status == GR_STATUS {
++                    value
++                } else {
++                    guard.read(GR_STATUS).unwrap_or(u32::MAX)
++                };
++                *snapshot = Some([gr, activity, engine]);
++            }
++            unsafe {
++                nv_rs_bringup_note(guard.pci_token(), 0x4c47_00d7, status);
++                nv_rs_bringup_note(guard.pci_token(), 0x4c47_00d8, value);
++                nv_rs_bringup_note(guard.pci_token(), 0x4c47_00d9, activity);
++                nv_rs_bringup_note(guard.pci_token(), 0x4c47_00da, engine);
++            }
+             return Err(-110);
+         }
+         unsafe { nv_rs_os_schedule_tick() };
+@@ -474,7 +679,13 @@ impl Topology {
+         let c = chip_gr();
+         let attr_bytes = self.attr_bytes();
+         let attr_offset = BUNDLE_BYTES + PAGEPOOL_BYTES;
+-        if base & 0xfff != 0 || (attr_offset + attr_bytes) as usize > GOLDEN_BUFFER_BYTES {
++        let total_bytes = attr_offset + attr_bytes;
++        let pci = guard.pci_token();
++        unsafe {
++            nv_rs_bringup_note(pci, 0x4c47_00d1, total_bytes);
++            nv_rs_bringup_note(pci, 0x4c47_00d2, u32::from(self.ppc_tpc_max));
++        }
++        if base & 0xfff != 0 || total_bytes as usize > GOLDEN_BUFFER_BYTES {
+             return Err(-22);
+         }
+         let bundle = (base >> 8) as u32;

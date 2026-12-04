@@ -70,13 +70,21 @@ pub enum Source {
 pub struct Event {
     pub client: u32,
     pub handle: u32,
+    /// Event class (`0x79` OS event, `0x78` kernel callback, `0x7e` kernel callback ex).
+    pub class: u32,
     /// `hSrcResource`.
     pub source: u32,
     pub notify_index: u32,
-    /// The OS event record the event posts to.
+    /// The OS event record the event posts to (`0` for kernel callback events).
     pub record: u64,
+    /// Kernel callback function pointer (`0x78`: `data`, `0x7e`: `NVOS10_EVENT_KERNEL_CALLBACK_EX.func`).
+    pub callback_fn: u64,
+    /// Kernel callback opaque arg (`0x7e`: `NVOS10_EVENT_KERNEL_CALLBACK_EX.arg`).
+    pub callback_arg: u64,
     /// With `NONSTALL_INTR`: the event is also on the non-stall list of an engine.
     pub nonstall: bool,
+    /// GPU id of `source`, cached at event construction so IRQ dispatch never scans `GpuClasses`.
+    pub gpu_id: u32,
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -159,6 +167,9 @@ pub struct Request<'a> {
     pub client: u32,
     pub handle: u32,
     pub class: u32,
+    pub kernel: bool,
+    /// Decoded `(func, arg)` for `CLASS_KERNEL_CALLBACK_EX` (`0x7e`) when `kernel == true`.
+    pub kernel_cb_ex: Option<(u64, u64)>,
     pub params: &'a mut [u8],
 }
 
@@ -204,18 +215,27 @@ impl<A: RmAlloc> Table<A> {
         let result = if self.record(client, fd).is_some() {
             status::INSUFFICIENT_RESOURCES
         } else {
-            match self.os.ensure_slot() {
-                Some(slot) => {
-                    self.serial += 1;
-                    *slot = Some(OsEvent {
-                        client,
-                        fd,
-                        file,
-                        serial: self.serial,
-                    });
-                    status::OK
+            let mut serial = self.serial;
+            loop {
+                serial = serial.wrapping_add(1);
+                if serial == 0 {
+                    serial = 1;
                 }
-                None => status::INSUFFICIENT_RESOURCES,
+                if !self.os.iter().flatten().any(|r| r.serial == serial) {
+                    break;
+                }
+            }
+            if let Some(slot) = self.os.ensure_slot() {
+                self.serial = serial;
+                *slot = Some(OsEvent {
+                    client,
+                    fd,
+                    file,
+                    serial,
+                });
+                status::OK
+            } else {
+                status::INSUFFICIENT_RESOURCES
             }
         };
         put(top, 12, result.0);
@@ -225,18 +245,24 @@ impl<A: RmAlloc> Table<A> {
     /// `NV_ESC_FREE_OS_EVENT`: the record of (client, descriptor) leaves the list. Events
     /// that reference it keep their registration (the original defers the release of the
     /// record until they are gone).
-    pub fn free_os_event(&mut self, top: &mut [u8]) -> Result<(), NvStatus> {
+    pub fn free_os_event(
+        &mut self,
+        file: u64,
+        admin: bool,
+        top: &mut [u8],
+    ) -> Result<(), NvStatus> {
         if top.len() != ESCAPE_BYTES {
             return Err(status::INVALID_ARGUMENT);
         }
         let (client, fd) = (word(top, 0), word(top, 8));
-        let result = match self
-            .os
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|record| record.client == client && record.fd == fd))
-        {
-            Some(slot) => {
-                *slot = None;
+        let idx = self.os.iter().position(|slot| {
+            slot.is_some_and(|record| {
+                record.client == client && record.fd == fd && (admin || record.file == file)
+            })
+        });
+        let result = match idx {
+            Some(i) => {
+                let _ = self.os.clear_slot(i);
                 status::OK
             }
             None => status::INVALID_EVENT,
@@ -248,9 +274,10 @@ impl<A: RmAlloc> Table<A> {
     /// `rm_client_free_os_events`: a root client was freed.
     pub fn purge_client(&mut self, client: u32) -> usize {
         let mut purged = 0;
-        for slot in self.os.iter_mut() {
-            if slot.is_some_and(|record| record.client == client) {
-                *slot = None;
+        let len = self.os.len();
+        for idx in 0..len {
+            if self.os[idx].is_some_and(|record| record.client == client) {
+                let _ = self.os.clear_slot(idx);
                 purged += 1;
             }
         }
@@ -261,22 +288,23 @@ impl<A: RmAlloc> Table<A> {
     /// original's test also matches records whose client handle is 0.
     pub fn purge_file(&mut self, file: u64) -> usize {
         let mut purged = 0;
-        for slot in self.os.iter_mut() {
-            if slot.is_some_and(|record| record.file == file || record.client == 0) {
-                *slot = None;
+        let len = self.os.len();
+        for idx in 0..len {
+            if self.os[idx].is_some_and(|record| record.file == file || record.client == 0) {
+                let _ = self.os.clear_slot(idx);
                 purged += 1;
             }
         }
         purged
     }
 
-    /// The Event constructor for a caller without kernel privilege, after
-    /// [`fixup`]. `source` says what `hSrcResource` of the client is: `None` when it does
-    /// not exist or does not implement `INotifier`.
+    /// The Event constructor (`eventConstruct_IMPL`, 580.178.04), after [`fixup`].
+    /// `source` says what `hSrcResource` of the client is: `None` when it does not exist
+    /// or does not implement `INotifier`.
     pub fn construct(
         &mut self,
         request: &mut Request,
-        source: &dyn Fn(u32) -> Option<Source>,
+        source: &dyn Fn(u32) -> Option<(Source, u32)>,
     ) -> NvStatus {
         let params = &mut *request.params;
         if params.len() < PARAMS {
@@ -284,8 +312,12 @@ impl<A: RmAlloc> Table<A> {
         }
         match request.class {
             CLASS_OS_EVENT => {}
-            // Kernel callbacks need a kernel caller.
-            CLASS_KERNEL_CALLBACK | CLASS_KERNEL_CALLBACK_EX => return status::ILLEGAL_ACTION,
+            // Kernel callbacks require RS_PRIV_LEVEL_KERNEL (`eventConstruct_IMPL` 0x326ef3).
+            CLASS_KERNEL_CALLBACK | CLASS_KERNEL_CALLBACK_EX => {
+                if !request.kernel {
+                    return status::ILLEGAL_ACTION;
+                }
+            }
             _ => return status::INVALID_CLASS,
         }
         let (notifier_client, source_handle, notify_index) =
@@ -295,18 +327,40 @@ impl<A: RmAlloc> Table<A> {
             return status::NOT_SUPPORTED;
         }
         // eventInit.
-        let Some(kind) = source(source_handle) else {
+        let Some((kind, gpu_id)) = source(source_handle) else {
             return status::INVALID_OBJECT;
         };
-        // osUserHandleToKernelPtr: the descriptor names an OS event record of the client.
-        let fd = u64::from_le_bytes(params[16..24].try_into().unwrap());
-        let Some(record) = u32::try_from(fd)
-            .ok()
-            .and_then(|fd| self.record(request.client, fd))
-        else {
-            return status::OBJECT_NOT_FOUND;
+        let (record_serial, callback_fn, callback_arg) = match request.class {
+            CLASS_OS_EVENT => {
+                // osUserHandleToKernelPtr: the descriptor names an OS event record of the client.
+                let fd = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                let Some(record) = u32::try_from(fd)
+                    .ok()
+                    .and_then(|fd| self.record(request.client, fd))
+                else {
+                    return status::OBJECT_NOT_FOUND;
+                };
+                params[16..24].copy_from_slice(&record.serial.to_le_bytes());
+                (record.serial, 0, 0)
+            }
+            CLASS_KERNEL_CALLBACK => {
+                let func = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                if func == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
+                (0, func, 0)
+            }
+            CLASS_KERNEL_CALLBACK_EX => {
+                let Some((func, arg)) = request.kernel_cb_ex else {
+                    return status::INVALID_ARGUMENT;
+                };
+                if func == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
+                (0, func, arg)
+            }
+            _ => return status::INVALID_CLASS,
         };
-        params[16..24].copy_from_slice(&record.serial.to_le_bytes());
         // registerEventNotification.
         let nonstall = notify_index & FLAG_NONSTALL_INTR != 0;
         if nonstall {
@@ -323,20 +377,57 @@ impl<A: RmAlloc> Table<A> {
         *slot = Some(Event {
             client: request.client,
             handle: request.handle,
+            class: request.class,
             source: source_handle,
             notify_index,
-            record: record.serial,
+            record: record_serial,
+            callback_fn,
+            callback_arg,
             nonstall,
+            gpu_id,
         });
         status::OK
     }
 
     /// `eventDestruct_IMPL`: the registration leaves the source's list.
-    pub fn destruct(&mut self, client: u32, handle: u32) {
-        for slot in self.events.iter_mut() {
-            if slot.is_some_and(|event| event.client == client && event.handle == handle) {
-                *slot = None;
+    /// Returns the removed [`Event`] (if any) so callers can cancel/drain any queued
+    /// kernel callbacks for that registration.
+    pub fn destruct(&mut self, client: u32, handle: u32) -> Option<Event> {
+        let mut removed = None;
+        let len = self.events.len();
+        for idx in 0..len {
+            if self.events[idx]
+                .is_some_and(|event| event.client == client && event.handle == handle)
+            {
+                removed = self.events.clear_slot(idx).or(removed);
             }
         }
+        removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alloc_os_event_serial_wraps_safely_skipping_zero_and_active() {
+        let mut table = Table::<DefaultAlloc>::new();
+        let mut top1 = [0u8; ESCAPE_BYTES];
+        put(&mut top1, 0, 0xc1d0_0001);
+        put(&mut top1, 8, 10);
+        table.alloc_os_event(1, &mut top1).unwrap();
+        assert_eq!(word(&top1, 12), status::OK.0);
+        let first_serial = table.record(0xc1d0_0001, 10).unwrap().serial;
+        assert_eq!(first_serial, 1);
+
+        // Simulate u64::MAX wrap: must skip 0 and active serial 1, picking 2.
+        table.serial = u64::MAX;
+        let mut top2 = [0u8; ESCAPE_BYTES];
+        put(&mut top2, 0, 0xc1d0_0001);
+        put(&mut top2, 8, 11);
+        table.alloc_os_event(1, &mut top2).unwrap();
+        assert_eq!(word(&top2, 12), status::OK.0);
+        assert_eq!(table.record(0xc1d0_0001, 11).unwrap().serial, 2);
     }
 }

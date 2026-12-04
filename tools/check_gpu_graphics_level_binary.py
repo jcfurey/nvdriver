@@ -33,9 +33,15 @@ import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-ARGUMENTS = sys.argv[1:]
+from _gpu_graphics_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
+ARGUMENTS = list(sys.argv[1:])
+_saved_argv = list(sys.argv)
 sys.argv = sys.argv[:1]
-import check_gpu_graphics_load_binary as h  # noqa: E402
+try:
+    import check_gpu_graphics_load_binary as h  # noqa: E402
+finally:
+    sys.argv = _saved_argv
 from unicorn.x86_const import UC_X86_REG_RIP, UC_X86_REG_RSI  # noqa: E402
 
 ROOT = h.ROOT
@@ -86,7 +92,7 @@ def engine_status(random):
     table, count = h.q(h.KFIFO + 0x348), h.d(h.KFIFO + 0x340)
     rows.append(f"T;{count:x};" + bytes(h.cpu.mem_read(table, 100 * count)).hex())
     descriptors = [h.d(table + 100 * index) for index in range(count)]
-    assert 0xd334df00 in descriptors
+    require(0xd334df00 in descriptors, "expected 0xd334df00 descriptor")
     busy = h.allocate(8)
     cases = [(0xd334df00, 0, 0, 0)] + [
         (random.pick(descriptors + [0xd334df00] * 6 + [0xd334df01, 0, 0x12345600]),
@@ -104,13 +110,13 @@ def engine_status(random):
 def fuse(random):
     h.call("_nv005974rm", h.FUSE, h.CHIP, h.RM)
     slots = tuple(h.function_at(h.q(h.FUSE + offset)) for offset in (0x100, 0x118, 0x168))
-    assert slots == ("_nv029045rm", "_nv029006rm", "_nv029047rm"), slots
+    require(slots == ("_nv029045rm", "_nv029006rm", "_nv029047rm"), slots)
     # The Jtag object as its creation _nv006537rm leaves it for chip HAL 0x23
     # (reports/gpu-lsfm-mask-validation.json): function +100 and byte +108.
     h.cpu.mem_write(JTAG, bytes(0x1000))
     h.wq(JTAG + 0x100, h.by_name["_nv039060rm"])
     h.wq(GPU + 0x1e70, JTAG)
-    assert h.q(h.FUSE + 0x2f0) == 0 and h.b(GPU + 0x4de4) == 0
+    require(h.q(h.FUSE + 0x2f0) == 0 and h.b(GPU + 0x4de4) == 0, "unexpected FUSE/GPU state")
     out = h.allocate(8)
     offsets = [0xc38 + 4 * index for index in range(6)] + [0xc1c, 0x434, 0x1c38, 0xffc, 0]
     for number in range(96):
@@ -133,8 +139,8 @@ def fuse(random):
 
 def falcons(random):
     fecs, gpccs = h.q(GR + 0x15e8), h.q(GR + 0x15f0)
-    assert h.function_at(h.q(gpccs + 0x80)) == "_nv029884rm"
-    assert h.function_at(h.q(gpccs + 0x88)) == "_nv029887rm"
+    require(h.function_at(h.q(gpccs + 0x80)) == "_nv029884rm", "unexpected GPCCS+0x80")
+    require(h.function_at(h.q(gpccs + 0x88)) == "_nv029887rm", "unexpected GPCCS+0x88")
     inner = {name: h.q(outer + 0x58) for name, outer in (("fecs", fecs), ("gpccs", gpccs))}
     falcon = {name: h.q(address + 0x18) for name, address in inner.items()}
     state = {}
@@ -148,10 +154,13 @@ def falcons(random):
                        "Falcon+650": h.d(falcon[name] + 0x650),
                        "Falcon+5ec": f"{h.d(falcon[name] + 0x5ec):#x}",
                        "Falcon+90": h.function_at(h.q(falcon[name] + 0x90))}
-        assert (state[name]["F+10"], state[name]["F+11"], state[name]["Falcon+3a2"],
-                state[name]["Falcon+3b7"], state[name]["Falcon+548 before the load"],
-                state[name]["Falcon+650"]) == (1, 1, 1, 0, 0, 1), state
-    assert h.b(fecs + 0x1f8) == 0
+        require(
+            (state[name]["F+10"], state[name]["F+11"], state[name]["Falcon+3a2"],
+             state[name]["Falcon+3b7"], state[name]["Falcon+548 before the load"],
+             state[name]["Falcon+650"]) == (1, 1, 1, 0, 0, 1),
+            state,
+        )
+    require(h.b(fecs + 0x1f8) == 0, "expected FECS+0x1f8 == 0")
     calls = {("L", "fecs"): lambda flags: h.call("_nv027641rm", GPU, fecs),
              ("L", "gpccs"): lambda flags: h.call(h.q(gpccs + 0x80), GPU, gpccs),
              ("U", "fecs"): lambda flags: h.call("_nv027643rm", GPU, fecs, flags),
@@ -215,7 +224,7 @@ def lpwr():
         h.wb(h.LPWR + 0x228, lpwr_228)
         status = h.call("_nv021616rm", GPU, h.LPWR) & 0xffffffff
         control = h.q(h.LPWR + 0x11c0)
-        assert status == 0 and control == PG, (status, control)
+        require(status == 0 and control == PG, (status, control))
         # Past the entry instruction, where the load harness has its fixture hook.
         answer = h.call(h.by_name["_nv042917rm"] + 4, GPU, control, 0, 2) & 0xff
         rows.append(f"P;{present:x};{int(0x5de in bytes_set):x};"
@@ -227,7 +236,7 @@ def lpwr():
 def entry_order():
     conventions = json.loads((ROOT / "reports/gv100-engine-hal-bindings.json").read_text())
     entry = [item for item in conventions["classes"] if item["class_label"] == "Pmgr"][0]
-    assert entry["property_binders"] == ["_nv005851rm"], entry["property_binders"]
+    require(entry["property_binders"] == ["_nv005851rm"], entry["property_binders"])
     return entry["argument_conventions"]["_nv005851rm"]["order"]
 
 
@@ -235,7 +244,7 @@ def pmgr():
     """_nv051499rm(gpu, GPU+22e8 object) on the object as its property initializer
     _nv005851rm(object, RM, chip) leaves it; a script call would reach _nv000303rm."""
     order = entry_order()
-    assert order == "RM, chip", order
+    require(order == "RM, chip", order)
     reached = []
     h.hook("_nv000303rm", lambda a: reached.append(a[1] & 0xffffffff) or 0)
     for byte_21c0, byte_2c8 in ((0, None), (1, None), (0, 0), (1, 0), (0, 1), (1, 1)):
@@ -381,7 +390,8 @@ def physical():
                             "count": result[2]}}
 
 
-def main():
+def main(check=False):
+    rows.clear()
     random = h.Random(0x27871)
     h.prepare(h.default_load())
     h.state["real"] = True
@@ -400,7 +410,7 @@ def main():
 
     out = ROOT / "target/gpu-stage"
     oracle = "\n".join(rows) + "\n"
-    (out / "original-graphics-level.txt").write_text(oracle)
+    write_or_check_text(out / "original-graphics-level.txt", oracle, check=check)
     kinds = {}
     for row in rows:
         kinds[row.split(";", 1)[0]] = kinds.get(row.split(";", 1)[0], 0) + 1
@@ -429,11 +439,10 @@ def main():
         "oracle_sha256": hashlib.sha256(oracle.encode()).hexdigest(),
         "scope": "Original functions of other objects that Graphics InitLocked, StateLoad and "
                  "StateUnload call on a GV100. No hardware executed."}
-    (ROOT / "reports/gpu-graphics-level-original.json").write_text(
-        json.dumps(report, indent=1) + "\n")
+    write_or_check_json(ROOT / "reports/gpu-graphics-level-original.json", report, check=check)
     print(f"{len(rows)} original rows {kinds}")
     print(report["oracle_sha256"])
 
 
 if __name__ == "__main__":
-    main()
+    main(check="--check" in ARGUMENTS)

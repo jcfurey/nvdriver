@@ -1,0 +1,161 @@
+diff --git a/src/nvidia/kernel/gp107_firmware.rs b/src/nvidia/kernel/gp107_firmware.rs
+index f171e7c2..1832c76c 100644
+--- a/src/nvidia/kernel/gp107_firmware.rs
++++ b/src/nvidia/kernel/gp107_firmware.rs
+@@ -1401,7 +1401,11 @@ fn reset_context_switch(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+
+ #[inline(never)]
+ fn verify_context_transfer(
+-    aperture: &mut Aperture<'_>, channel: &ScratchChannel, main_bytes: usize, graphics: &NonContextInit,
++    aperture: &mut Aperture<'_>,
++    channel: &ScratchChannel,
++    main_bytes: usize,
++    graphics: &NonContextInit,
++    gpc_mask: u32,
+ ) -> Result<(), i32> {
+     use nv_rs_core::gpu::gr_golden::{
+         inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE,
+@@ -1426,9 +1430,13 @@ fn verify_context_transfer(
+         aperture.guard,
+         channel.instance,
+         GRAPHICS_VA..GRAPHICS_VA + SCRATCH_MAPPED_BYTES as u64,
++        gpc_mask,
+     );
+     let result = (|| {
+         context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x20)?;
++        if let Some(trace) = trace.as_mut() {
++            trace.capture_after_bind(aperture.guard);
++        }
+         aperture.write(channel.data + 0x1c, 1)?;
+         if aperture.read(channel.data + 0x1c)? != 1 {
+             return Err(-5);
+@@ -2032,7 +2040,8 @@ fn start_graphics(
+         prepared.bind_userd_bar(aperture)?;
+         prepared.publish(aperture.guard)?;
+     }
+-    state.floorsweeping = Some(non_context.initialize(aperture.guard)?);
++    let floorsweeping = non_context.initialize(aperture.guard)?;
++    state.floorsweeping = Some(floorsweeping);
+     let main_bytes = if let Some(pmu) = pmu {
+         pmu.start_graphics(aperture)?;
+         start_graphics_falcons(aperture.guard)?
+@@ -2040,7 +2049,9 @@ fn start_graphics(
+         verify_graphics_falcons(aperture.guard)?
+     };
+     if let Some(prepared) = state.channel.as_ref() {
+-        let result = verify_context_transfer(aperture, prepared, main_bytes, non_context);
++        let result = verify_context_transfer(
++            aperture, prepared, main_bytes, non_context, floorsweeping.gpc_mask,
++        );
+         if let Err(error) = result {
+             unsafe { nv_rs_bringup_note(pci, 0x4c47_005b, error as u32) };
+             for (code, register) in [
+diff --git a/src/nvidia/kernel/gp107_gr.rs b/src/nvidia/kernel/gp107_gr.rs
+index 73db6dbe..0d35b24e 100644
+--- a/src/nvidia/kernel/gp107_gr.rs
++++ b/src/nvidia/kernel/gp107_gr.rs
+@@ -196,11 +196,62 @@ struct PrefixBusy {
+     words: [u32; 3],
+ }
+
++const P104_CTXCTL_GPCS: usize = 4;
++const NOTE_CTXCTL_AFTER_BIND: u32 = 0x4c47_02c0;
++const NOTE_CTXCTL_BEFORE_CLEANUP: u32 = 0x4c47_02d0;
++
++/// Read-only subset of the Linux v6.8 Nouveau gf100_gr_ctxctl_debug and
++/// gf100_gr_ctxctl_isr registers. The signed firmware's words are kept raw.
++struct P104CtxctlSample {
++    valid: u32,
++    words: [u32; 3 + 2 * P104_CTXCTL_GPCS],
++}
++
++impl P104CtxctlSample {
++    fn read_word(&mut self, guard: &mut LockedGpuRegisters, index: usize, reg: u32) {
++        if let Some(value) = trace_read(guard, reg) {
++            self.words[index] = value;
++            self.valid |= 1 << index;
++        }
++    }
++
++    #[inline(never)]
++    fn capture(guard: &mut LockedGpuRegisters, gpc_mask: u32) -> Self {
++        let mut sample = Self { valid: 0, words: [0; 3 + 2 * P104_CTXCTL_GPCS] };
++        sample.read_word(guard, 0, 0x409c18);
++        sample.read_word(guard, 1, 0x409400);
++        if sample.valid & 1 != 0 && sample.words[0] != 0 {
++            sample.read_word(guard, 2, 0x409818);
++        }
++        for gpc in 0..P104_CTXCTL_GPCS {
++            if gpc_mask & (1 << gpc) != 0 {
++                let base = gpc_register(gpc, 0x2000);
++                sample.read_word(guard, 3 + 2 * gpc, base + 0x400);
++                sample.read_word(guard, 4 + 2 * gpc, base + 0x800);
++            }
++        }
++        sample
++    }
++
++    #[inline(never)]
++    fn log(&self, guard: &LockedGpuRegisters, base: u32) {
++        let pci = guard.pci_token();
++        unsafe { nv_rs_bringup_note(pci, base, self.valid) };
++        for (index, &value) in self.words.iter().enumerate() {
++            if self.valid & (1 << index) != 0 {
++                unsafe { nv_rs_bringup_note(pci, base + 1 + index as u32, value) };
++            }
++        }
++    }
++}
++
+ /// One bounded, local capture. It observes busy at ordinary fence boundaries
+ /// and never adds a new wait or attributes a transition to a specific write.
+ pub(crate) struct P104PrefixTrace {
+     instance: u64,
+     scratch_va: Range<u64>,
++    gpc_mask: u32,
++    ctxctl_after_bind: Option<P104CtxctlSample>,
+     pre_bind: [u32; 3],
+     enable: Option<([u32; 3], [u32; 3])>,
+     attempted: u32,
+@@ -214,10 +265,13 @@ impl P104PrefixTrace {
+         guard: &mut LockedGpuRegisters,
+         instance: u64,
+         scratch_va: Range<u64>,
++        gpc_mask: u32,
+     ) -> Option<Self> {
+         p104_snapshot_target(guard).then(|| Self {
+             instance,
+             scratch_va,
++            gpc_mask,
++            ctxctl_after_bind: None,
+             pre_bind: go_idle_before(guard),
+             enable: None,
+             attempted: 0,
+@@ -227,6 +281,19 @@ impl P104PrefixTrace {
+         })
+     }
+
++    pub(crate) fn capture_after_bind(&mut self, guard: &mut LockedGpuRegisters) {
++        self.ctxctl_after_bind = Some(P104CtxctlSample::capture(guard, self.gpc_mask));
++    }
++
++    #[inline(never)]
++    fn log_ctxctl_failure(&self, guard: &mut LockedGpuRegisters) {
++        if let Some(after_bind) = &self.ctxctl_after_bind {
++            let failure = P104CtxctlSample::capture(guard, self.gpc_mask);
++            after_bind.log(guard, NOTE_CTXCTL_AFTER_BIND);
++            failure.log(guard, NOTE_CTXCTL_BEFORE_CLEANUP);
++        }
++    }
++
+     fn after_record(&mut self, guard: &mut LockedGpuRegisters, index: usize, address: u32, data: u32) {
+         let bit = 1u32 << index;
+         self.attempted |= bit;
+@@ -520,6 +587,7 @@ impl GoldenInit {
+                     wait_graphics_capture(guard, GR_ACTIVITY, 4, before.as_ref().map(|_| &mut timeout))
+                 }) {
+                     if let Some(trace) = trace.as_deref() {
++                        trace.log_ctxctl_failure(guard);
+                         let bytes = BUNDLE_BYTES + PAGEPOOL_BYTES + topology.attr_bytes();
+                         let buffers = buffer_base..buffer_base + u64::from(bytes);
+                         trace.log_fault_trap(guard, &buffers, topology.gpcs);

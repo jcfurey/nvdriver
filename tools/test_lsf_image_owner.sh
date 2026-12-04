@@ -16,6 +16,7 @@ nv-rs-core={path="$repo/src/nvidia"}
 name="owner"
 path="$repo/tests/lsf-image/owned.rs"
 EOF
-export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --features codegen_audit --manifest-path "$work/Cargo.toml"
-cargo clippy --features codegen_audit --manifest-path "$work/Cargo.toml" --all-targets -- -D warnings
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.cargo/bin:$PATH"
+CARGO=${CARGO:-cargo}
+"$CARGO" test --features codegen_audit --manifest-path "$work/Cargo.toml"
+"$CARGO" clippy --features codegen_audit --manifest-path "$work/Cargo.toml" --all-targets -- -D warnings

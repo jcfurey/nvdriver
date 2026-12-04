@@ -12,7 +12,6 @@ set -u
 cd "$(dirname "$0")/../.." || exit 2
 STOCK_SRC=${STOCK_SRC:-$(pwd)/../nvidia-open-620.73.04/kernel-open}
 SHIM_DIR=captures/.build
-mkdir -p captures "$SHIM_DIR"
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
     t=$1; shift
@@ -29,12 +28,14 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
 
 case "${1:-}" in
 swap)
+    [ "$#" -eq 1 ] || { echo "usage: $0 swap"; exit 2; }
     # Opt-in: the swap unbinds a GPU from nvidia_rs and loads the stock modules. Name the one device.
     CAPTURE_BDF=${NV_RS_CAPTURE_BDF:-}
     case "$CAPTURE_BDF" in
-    *:*:*.*) ;;
-    *) echo "refusing: set NV_RS_CAPTURE_BDF=<domain:bus:dev.fn> (the one GPU the swap may unbind)"; exit 2 ;;
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
+    *) echo "refusing: set NV_RS_CAPTURE_BDF=<domain:bus:dev.fn> (lowercase hex, the one GPU the swap may unbind)"; exit 2 ;;
     esac
+    [ -d "/sys/bus/pci/devices/$CAPTURE_BDF" ] || { echo "refusing: PCI device $CAPTURE_BDF does not exist"; exit 2; }
     for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
         [ -e "$d" ] || continue
         [ "${d##*/}" = "$CAPTURE_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}"; exit 2; }
@@ -46,7 +47,7 @@ swap)
     sudo systemctl stop nvidia-persistenced 2>/dev/null
     for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
         [ -e "$d" ] || continue
-        bounded 60 sh -c "echo ${d##*/} | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null" || exit 1
+        bounded 60 sh -c 'printf "%s\n" "$1" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null' _ "${d##*/}" || exit 1
     done
     for m in nvidia_rs nvidia_uvm nvidia; do
         [ -e "/sys/module/$m" ] || continue
@@ -58,27 +59,74 @@ swap)
     ls -l /dev/nvidia* && cat /proc/driver/nvidia/version
     ;;
 run)
-    name=${2:?capture name}; shift 2
+    [ "$#" -ge 2 ] || { echo "usage: $0 run NAME -- CMD..."; exit 2; }
+    name=$2; shift 2
     [ "${1:-}" = "--" ] && shift
-    gcc -shared -fPIC -O1 -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
+    case "$name" in
+    ""|/*|*/|..|../*|*/..|*/../*|*[![:alnum:]._/-]*)
+        echo "invalid capture name: $name"; exit 2 ;;
+    esac
+    [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
+    mkdir -p captures "$SHIM_DIR"
+    gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
     out=captures/$name.jsonl
+    mkdir -p "$(dirname "$out")"
     : > "$out"
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 120 "$@" \
+    if [ -n "${CAPTURE_SUDO:-}" ]; then
+        if ! ${CAPTURE_SUDO} true; then
+            echo "CAPTURE_SUDO (${CAPTURE_SUDO}) failed; refusing to run capture" >&2
+            exit 1
+        fi
+    fi
+    timeout_s=${CAPTURE_TIMEOUT:-120}
+    case "$timeout_s" in
+    ""|*[!0-9]*|0)
+        echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
+        exit 2 ;;
+    esac
+    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "captures/$name.stdout" 2> "captures/$name.stderr"
-    echo "exit=$? records=$(wc -l < "$out")"
+    rc=$?
+    records=$(wc -l < "$out")
+    echo "exit=$rc records=$records"
+    # Keep launch failures (125/126/127), timeouts (124), and signal kills (>=128) fatal
+    # even when NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits expected non-zero driver exits.
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 125 ] || [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ] || [ "$rc" -ge 128 ]; then
+        echo "capture launch/timeout/signal failure (exit=$rc); refusing to accept result" >&2
+        exit "$rc"
+    fi
+    if [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" = "1" ]; then
+        if [ "$rc" -ne 0 ] && [ "$records" -eq 0 ]; then
+            echo "capture exited non-zero ($rc) with 0 ioctl records; refusing to accept empty capture" >&2
+            exit "$rc"
+        fi
+        exit 0
+    fi
+    exit "$rc"
     ;;
 restore)
+    [ "$#" -eq 1 ] || { echo "usage: $0 restore"; exit 2; }
+    if [ -n "${NV_RS_CAPTURE_BDF:-}" ]; then
+        case "$NV_RS_CAPTURE_BDF" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
+        *) echo "refusing: invalid NV_RS_CAPTURE_BDF=$NV_RS_CAPTURE_BDF"; exit 2 ;;
+        esac
+    fi
     sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
     for m in nvidia_uvm nvidia; do
         [ -e "/sys/module/$m" ] || continue
         bounded 120 sudo rmmod "$m" || exit 1
     done
     # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
-    sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia0 /dev/nvidiactl
+    sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidiactl
+    for n in /dev/nvidia[0-9]*; do
+        [ -e "$n" ] || [ -L "$n" ] || continue
+        sudo rm -f "$n"
+    done
     # Reloading nvidia_rs needs tools/dev_reload.sh (development-mode tooling, separate PR).
     if [ -f tools/dev_reload.sh ]; then
-        NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh
+        NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh || exit 1
     else
         echo "stock modules unloaded; load nvidia_rs yourself (tools/dev_reload.sh is not in this tree)"
     fi

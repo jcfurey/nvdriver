@@ -155,6 +155,7 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
             self.arch,
             Architecture::Pascal
                 | Architecture::Volta
+                | Architecture::VoltaIntegrated
                 | Architecture::Turing
                 | Architecture::Ampere
         )

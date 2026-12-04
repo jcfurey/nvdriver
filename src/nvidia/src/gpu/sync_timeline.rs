@@ -64,7 +64,7 @@ impl SyncTimeline {
                 return Ok(false);
             }
         }
-        Err(NvStatus(0x28)) // NV_ERR_INSUFFICIENT_RESOURCES
+        Err(NvStatus(0x1a)) // NV_ERR_INSUFFICIENT_RESOURCES
     }
 
     /// Advances the timeline to `new_value` (from GPU semaphore payload) and collects
@@ -80,8 +80,11 @@ impl SyncTimeline {
                     if count < signaled_out.len() {
                         signaled_out[count] = w.fence_token;
                         count += 1;
+                        *slot = None;
+                    } else {
+                        // Keep overflowed ready waiters queued for the caller's next drain.
+                        break;
                     }
-                    *slot = None;
                 }
             }
         }
@@ -107,5 +110,22 @@ mod tests {
 
         assert_eq!(tl.advance(10, &mut out), 1);
         assert_eq!(out[0], 0x202);
+    }
+
+    #[test]
+    fn timeline_advance_preserves_ready_waiters_when_output_slice_is_full() {
+        let mut tl = SyncTimeline::new();
+        assert!(!tl.register_waiter(5, 0x111).unwrap());
+        assert!(!tl.register_waiter(6, 0x222).unwrap());
+        assert!(!tl.register_waiter(7, 0x333).unwrap());
+
+        let mut small = [0u64; 1];
+        assert_eq!(tl.advance(10, &mut small), 1);
+        assert_eq!(small[0], 0x111);
+        assert_eq!(tl.advance(10, &mut small), 1);
+        assert_eq!(small[0], 0x222);
+        assert_eq!(tl.advance(10, &mut small), 1);
+        assert_eq!(small[0], 0x333);
+        assert_eq!(tl.advance(10, &mut small), 0);
     }
 }

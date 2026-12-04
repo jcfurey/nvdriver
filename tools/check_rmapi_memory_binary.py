@@ -63,6 +63,11 @@ import json
 import struct
 import sys
 
+
+def _require(condition, message=None):
+    if not condition:
+        raise AssertionError(message if message is not None else 'check failed')
+
 import check_rmapi_binary as R
 
 E = R.E
@@ -129,7 +134,7 @@ def kernel_mapping(a):
     """nv_alloc_kernel_mapping(nv, priv, pageIndex, pageOffset, size, &priv): the address."""
     record = os_state["pages"][a[1]]
     if record["backing"] is None:
-        assert record["bytes"] <= 0x100000, "kernel mapping of a large allocation"
+        _require(record["bytes"] <= 0x100000, "kernel mapping of a large allocation")
         record["backing"] = E.allocate(record["bytes"])
     event(f"kernel-map {record['index']:x} {a[2]:x} {a[3] & 0xffffffff:x} {a[4]:x}")
     return record["backing"] + a[2] * PAGE + (a[3] & 0xffffffff)
@@ -297,7 +302,7 @@ def memory_params(owner=CLIENT, kind=0, flags=0x1c101, attr=0x18000000, attr2=0,
                         fmt, compression, zcull, fill)
     block += struct.pack("<QQQQQQQ", low, high, size, alignment, offset, limit, address)
     block += struct.pack("<IIIIII", ctag, space, internal, tag, node, fill)
-    assert len(block) == 128
+    _require(len(block) == 128)
     return block
 
 
@@ -315,14 +320,14 @@ class MemorySequence(R.GpuSequence):
         E.wq(E.externals["os_page_mask"], 0xfffffffffffff000)
         E.wq(E.externals["os_page_shift"], 12)
         os_state["control"] = self.context["nodes"]["ctl"]
-        assert self.alloc(0, 0, 0, 0)[1] == CLIENT
+        _require(self.alloc(0, 0, 0, 0)[1] == CLIENT)
         self.initialized(1)
-        assert self.alloc(CLIENT, CLIENT, 0, 0x80,
-                          params=R.device_params(share=CLIENT, mode=2)) == (0, DEVICE)
-        assert self.alloc(CLIENT, DEVICE, 0, 0x2080, params=bytes(4)) == (0, SUBDEVICE)
+        _require(self.alloc(CLIENT, CLIENT, 0, 0x80,
+                          params=R.device_params(share=CLIENT, mode=2)) == (0, DEVICE))
+        _require(self.alloc(CLIENT, DEVICE, 0, 0x2080, params=bytes(4)) == (0, SUBDEVICE))
         # Device file 3 registers control file 0 (descriptor 10), as libcuda does for the
         # device descriptor it issues NV_ESC_RM_ALLOC_MEMORY on.
-        assert self.register_fd(3, 10) == 0
+        _require(self.register_fd(3, 10) == 0)
         self.sweep()
         self.stage("kms-preinit")
         for stage in MEMORY_STAGES:
@@ -330,10 +335,10 @@ class MemorySequence(R.GpuSequence):
             self.lines += os_state["events"]
             os_state["events"].clear()
         manager = E.q(self.gpu + 0x1ed0)
-        assert E.b(manager + 0x41c) == 1, "PMA is not initialized"
+        _require(E.b(manager + 0x41c) == 1, "PMA is not initialized")
         heap = E.q(manager + 0x468)
         self.pma = E.q(heap + 0x128)
-        assert self.pma and E.b(self.pma + 0x298) == 1 and E.b(self.pma + 0x2b0) == 0
+        _require(self.pma and E.b(self.pma + 0x298) == 1 and E.b(self.pma + 0x2b0) == 0)
         E.wb(self.pma + 0x298, 0)
         # FB_REGION_DESCRIPTOR table: base, limit, reserved size, bRsvdRegion, performance,
         # six flag bytes (compressed, ISO, protected, internal heap, lost and preserved on
@@ -368,8 +373,8 @@ class MemorySequence(R.GpuSequence):
 
     def quiet(self):
         """The request touched no register."""
-        assert not gpu_state["read"] and not gpu_state["written"], (
-            gpu_state["read"], gpu_state["written"])
+        _require(not gpu_state["read"] and not gpu_state["written"], (
+            gpu_state["read"], gpu_state["written"]))
 
     def alloc(self, *arguments, **keywords):
         self.begin()
@@ -478,7 +483,7 @@ def workload_case():
     workload = json.loads(WORKLOAD.read_text())
     case = MemorySequence("mem-workload")
     for holder in (0x5cff0001, 0x5cff0002):
-        assert case.memory(0x40, new=holder, size=0x200000) == (0, holder)
+        _require(case.memory(0x40, new=holder, size=0x200000) == (0, holder))
     # Descriptors of the capture: every mapping uses a fresh file of the node kind the
     # object needs; here descriptor 10 is a control file and 20 a device file.
     compared = dict(alloc=0, osdesc=0, map=0, unmap=0, update=0, control=0, free=0)
@@ -549,7 +554,7 @@ def probe(case, klass, keep=False, parent=DEVICE, **fields):
     """One allocation; released again unless `keep`."""
     result, handle = case.memory(klass, parent=parent, **fields)
     if result == 0 and not keep:
-        assert case.free(CLIENT, 0, handle) == 0
+        _require(case.free(CLIENT, 0, handle) == 0)
     return result, handle
 
 
@@ -603,12 +608,12 @@ def video_rules():
     probe(case, 0x40, parent=CLIENT)
     result, space = case.alloc(CLIENT, DEVICE, 0, 0x90f1,
                                params=R.vaspace_params(flags=0, base=0x5000000))
-    assert result == 0
+    _require(result == 0)
     probe(case, 0x40, parent=space)
     probe(case, 0x40, space=space)
     # A parameter block is required, and a handle the caller chooses is taken.
     case.alloc(CLIENT, DEVICE, 0, 0x40)
-    assert probe(case, 0x40, keep=True)[0] == 0
+    _require(probe(case, 0x40, keep=True)[0] == 0)
     return case
 
 
@@ -623,7 +628,7 @@ def video_placement():
     for step in range(420):
         if live and (generator.below(100) < 42 or len(live) > 40):
             handle = live.pop(generator.below(len(live)))
-            assert case.free(CLIENT, 0, handle) == 0
+            _require(case.free(CLIENT, 0, handle) == 0)
             continue
         size = generator.pick(sizes)
         choice = generator.below(10)
@@ -641,7 +646,7 @@ def video_placement():
         if result == 0:
             live.append(handle)
     for handle in live:
-        assert case.free(CLIENT, 0, handle) == 0
+        _require(case.free(CLIENT, 0, handle) == 0)
     # The whole region and its neighbours, with 64 KiB and with 2 MiB pages.
     for size in (0x7eef60000, 0x7eef50000, 0x7eef70000, 0x7eee00000, 0x7ef000000):
         for page in (2, 3):
@@ -649,7 +654,7 @@ def video_placement():
     held = [case.memory(0x40, flags=0, alignment=0, size=0x7eec00000, attr=0x10000000)[1]]
     for size in (0x200000, 0x200000, 0x200000, 0x10000, 0x150000, 0x10000):
         held.append(case.memory(0x40, flags=0, alignment=0, size=size, attr=0x10000000)[1])
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -694,11 +699,11 @@ def system_rules():
           parent=SUBDEVICE)
     probe(case, 0x3e, flags=0xc001, alignment=0, size=0x3000, attr=0x3a000000, parent=CLIENT)
     # The client goes with live objects: a notifier (kernel mapping) and a buffer.
-    assert probe(case, 0x3e, keep=True, flags=0xc001, alignment=0, size=0x1000,
-                 attr=0x3a000000, kind=13, owner=DEVICE)[0] == 0
-    assert probe(case, 0x3e, keep=True, flags=0xc001, alignment=0, size=0x200000,
-                 attr=0x5a000000)[0] == 0
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(probe(case, 0x3e, keep=True, flags=0xc001, alignment=0, size=0x1000,
+                 attr=0x3a000000, kind=13, owner=DEVICE)[0] == 0)
+    _require(probe(case, 0x3e, keep=True, flags=0xc001, alignment=0, size=0x200000,
+                 attr=0x5a000000)[0] == 0)
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -713,7 +718,7 @@ def virtual_rules():
                          ("high", dict(flags=0, base=0x200000000))):
         result, spaces[name] = case.alloc(CLIENT, DEVICE, 0, 0x90f1,
                                           params=R.vaspace_params(**fields))
-        assert result == 0
+        _require(result == 0)
     managed = spaces["managed"]
     workload = dict(flags=0x8c415, attr=0, alignment=0, size=0xfb000000, offset=0x5000000)
     for space in (0, 0x12345678, DEVICE, spaces["external"], managed, managed):
@@ -769,8 +774,8 @@ def virtual_rules():
         probe(case, 0x50a0, keep=True, flags=flags, attr=0, alignment=0, size=0x200000,
               space=spaces["high"])
     # The space goes while reservations live in it; then everything.
-    assert case.free(CLIENT, 0, spaces["small"]) == 0
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, spaces["small"]) == 0)
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -790,7 +795,7 @@ def mapping_rules():
                                params=R.vaspace_params(flags=0, base=0x5000000))
     _, virtual = case.memory(0x50a0, flags=0x8c415, attr=0, alignment=0, size=0x1000000,
                              offset=0x5000000, space=space)
-    assert case.descriptor(0x5c000071, 0x40001010, 0x7f0000200000, 0x1fffff) == 0
+    _require(case.descriptor(0x5c000071, 0x40001010, 0x7f0000200000, 0x1fffff) == 0)
     for handle in (buffer, combined, contiguous, notifier, video, virtual, space, DEVICE,
                    SUBDEVICE, CLIENT, 0x5c000071, 0x12345678, 0):
         for flags in (0, 0xc0000):
@@ -802,28 +807,28 @@ def mapping_rules():
                            (0x800, 0x4800)):
         result, address, _ = case.map(buffer, offset, length, 0, 10)
         if result == 0:
-            assert case.unmap(buffer, address) == 0
+            _require(case.unmap(buffer, address) == 0)
     # Flags, one bit at a time and the workload's values.
     for flags in [1 << bit for bit in range(32)] + [0xc0000, 0xc8000, 3, 2, 0x6000, 0x18000]:
         result, address, _ = case.map(buffer, 0, 0x5000, flags, 10)
         if result == 0:
-            assert case.unmap(buffer, address) == 0
+            _require(case.unmap(buffer, address) == 0)
     # The object kinds, through a control file and through a device file.
     for handle in (combined, contiguous, notifier, 0x5c000071, virtual, space, video, DEVICE,
                    0x12345678):
         for descriptor in (10, 20):
             result, address, _ = case.map(handle, 0, 0x1000, 0, descriptor)
             if result == 0:
-                assert case.unmap(handle, address) == 0
+                _require(case.unmap(handle, address) == 0)
     # The device handle of the request, the descriptor, the calling node and the size.
     for device in (SUBDEVICE, CLIENT, buffer, 0, 0x12345678):
         result, address, _ = case.map(buffer, 0, 0x5000, 0, 10, device=device)
         if result == 0:
-            assert case.unmap(buffer, address, device=device) == 0
+            _require(case.unmap(buffer, address, device=device) == 0)
     for descriptor in (-1, 0, 99, 11, 20):
         result, address, _ = case.map(buffer, 0, 0x5000, 0, descriptor)
         if result == 0:
-            assert case.unmap(buffer, address) == 0
+            _require(case.unmap(buffer, address) == 0)
     case.map(buffer, 0, 0x5000, 0, 10, node="dev", file=3)
     case.map(buffer, 0, 0x5000, 0, 10, size=0x30)
     case.map(buffer, 0, 0x5000, 0, 10, file=1)
@@ -865,9 +870,9 @@ def mapping_rules():
     # Objects released while mapped: the object, then the client.
     case.map(buffer, 0, 0x5000, 0, 10)
     case.map(buffer, 0, 0x2000, 0, 11)
-    assert case.free(CLIENT, 0, buffer) == 0
+    _require(case.free(CLIENT, 0, buffer) == 0)
     case.map(notifier, 0, 0x1000, 0, 10)
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -877,7 +882,7 @@ def descriptor_rules():
     case = MemorySequence("mem-descriptor-rules")
     address, limit = 0x7f0000200000, 0x1fffff
     for flags in (0x40001010, 0x40041010):
-        assert case.descriptor(0, flags, address, limit) == 0
+        _require(case.descriptor(0, flags, address, limit) == 0)
     for bit in range(32):
         case.descriptor(0, 0x40001010 ^ 1 << bit, address, limit)
     for coherency in range(8):
@@ -901,8 +906,8 @@ def descriptor_rules():
     case.descriptor(0, 0x40001010, address, limit)
     os_state["lock_status"] = 0
     case.lines.append("lock-status 0")
-    assert case.free(CLIENT, 0, 0x5c000071) == 0
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, 0x5c000071) == 0)
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -926,10 +931,13 @@ def main():
         lines += case.lines
     text = "\n".join(lines) + "\n"
     target = OUT / "original-rmapi-memory.txt"
-    OUT.mkdir(parents=True, exist_ok=True)
     if "--check" in sys.argv:
-        assert target.read_text() == text, "memory oracle differs from the checked copy"
-    else:
+        if not target.is_file():
+            raise SystemExit(f"memory oracle missing: {target}")
+        if target.read_text() != text:
+            raise SystemExit(f"memory oracle differs from the checked copy: {target}")
+    elif "--only" not in sys.argv:
+        OUT.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
     kinds = {}
     for line in text.splitlines():

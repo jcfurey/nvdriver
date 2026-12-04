@@ -15,6 +15,7 @@ got as far as its gate; cleanup bits that are absent or incomplete after any reg
 the level; system memory that was kept or leaked; a SEC2 that a failed load left neither
 halted nor confirmed stopped.
 """
+import re
 import sys
 
 ACR_COMPLETED, ACR_UNLOAD_ONLY = 0x00080000, 0x00080001
@@ -22,13 +23,27 @@ PMU_COMPLETED = 0x00090000
 STAGE_WORDS = {0xffff0002: "refused", 0xffff0003: "not run", 0xffff0004: "failed",
                ACR_UNLOAD_ONLY: "unload only"}
 ACR_CLEANUP, PMU_CLEANUP = "00000007", "0000003f"
+BUS_ERROR_WORD = 0xffffffff
+_HEX32_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]{1,8}$")
+
+
+def _parse_hex32(value):
+    """Parse an unsigned 32-bit hex note string, or return None if malformed."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not _HEX32_RE.fullmatch(stripped):
+        return None
+    return int(stripped, 16)
 
 
 def outcome(notes, completed):
-    """`completed`, `refused`, `not run`, `failed`, `unload only`, `missing` or `unknown`."""
+    """`completed`, `refused`, `not run`, `failed`, `unload only`, `missing`, `invalid` or `unknown`."""
     if not notes or "stage" not in notes:
         return "missing"
-    stage = int(notes["stage"], 16)
+    stage = _parse_hex32(notes["stage"])
+    if stage is None:
+        return "invalid"
     if stage == completed:
         return "completed"
     return STAGE_WORDS.get(stage, "unknown")
@@ -70,9 +85,11 @@ def failures(level, acr, pmu, regions_cleared_after_unload):
     if "system_memory_leaked" in acr:
         found.append(f"LEVEL 8: SYSTEM MEMORY LEFT ALLOCATED ({acr['system_memory_leaked']}: "
                      "bit 0 image, bit 1 flush page, bit 2 DMA context with its PCI reference)")
-    if "sec2_stop" in acr and int(acr["sec2_stop"], 16) & 5 != 5:
-        found.append(f"LEVEL 8: SEC2 NOT CONFIRMED STOPPED AFTER A FAILED LOAD "
-                     f"(sec2_stop {acr['sec2_stop']})")
+    if "sec2_stop" in acr:
+        sec2_stop = _parse_hex32(acr["sec2_stop"])
+        if sec2_stop is None or sec2_stop == BUS_ERROR_WORD or (sec2_stop & 5) != 5:
+            found.append(f"LEVEL 8: SEC2 NOT CONFIRMED STOPPED AFTER A FAILED LOAD "
+                         f"(sec2_stop {acr['sec2_stop']})")
     if level >= 9:
         result = outcome(pmu, PMU_COMPLETED)
         if result != "completed":
@@ -120,10 +137,12 @@ def bar1_failures(requested, bar1):
     if bar1.get("init_status") != "00000000":
         found.append(f"BAR1: BRING-UP STATUS {bar1.get('init_status')}")
     block = bar1.get("block_1704_after_bind")
-    if block is None or not int(block, 16) & 0x80000000:
+    block_val = _parse_hex32(block)
+    if block_val is None or block_val == BUS_ERROR_WORD or not (block_val & 0x80000000):
         found.append(f"BAR1: 0x1704 AFTER THE BIND IS {block}")
     status = bar1.get("bind_status_1710")
-    if status is None or int(status, 16) & 3:
+    status_val = _parse_hex32(status)
+    if status_val is None or (status_val & 3):
         found.append(f"BAR1: BIND STATUS 0x1710 IS {status}")
     if bar1.get("written_through_bar1_read_through_bar2") != BAR1_WORD_BAR1:
         found.append("BAR1: THE WORD WRITTEN THROUGH BAR1 WAS NOT READ THROUGH BAR2 "
@@ -135,7 +154,8 @@ def bar1_failures(requested, bar1):
         if bar1.get(name) != "00000000":
             found.append(f"BAR1: {name.upper()} IS {bar1.get(name)}")
     after = bar1.get("block_1704_after_unbind")
-    if after is None or int(after, 16) & 0x80000000:
+    after_val = _parse_hex32(after)
+    if after_val is None or (after_val & 0x80000000):
         found.append(f"BAR1: 0x1704 AFTER THE UNBIND IS {after} (BAR1 MAY STILL BE BOUND TO "
                      "A DESTROYED ADDRESS SPACE)")
     return found
@@ -177,6 +197,11 @@ def check():
           "bind_status_1710": "00000001", "block_1704_after_unbind": "007fffa0"}, 7),
         ("still bound afterwards", True,
          {**good_bar1, "result": "00000005", "block_1704_after_unbind": "807fffa0"}, 2),
+        ("bus error readback on 0x1704 after bind", True,
+         {**good_bar1, "block_1704_after_bind": "ffffffff"}, 1),
+        ("malformed hex notes fail instead of raising", True,
+         {**good_bar1, "block_1704_after_bind": "not-hex",
+          "bind_status_1710": "zzzz", "block_1704_after_unbind": "100000000"}, 3),
     ]
     for name, requested, notes, expected in bar1_cases:
         found = bar1_failures(requested, notes)
@@ -235,11 +260,17 @@ def check():
         ("level 9 out of budget", 9, good_acr,
          {**good_pmu, "stage": "ffff0004", "start_budget_spent_before_step": "00000008"},
          True, 2),
+        ("malformed stage fails cleanly", 8, {**good_acr, "stage": "not-hex"}, {}, True, 1),
+        ("bus error sec2_stop is not treated as stopped", 8,
+         {**good_acr, "sec2_stop": "ffffffff"}, {}, True, 1),
+        ("malformed sec2_stop fails cleanly", 8,
+         {**good_acr, "sec2_stop": "xyz"}, {}, True, 1),
     ]
     for name, level, acr, pmu, cleared, expected in cases:
         found = failures(level, acr, pmu, cleared)
         assert len(found) == expected, (name, found)
     assert outcome({"stage": "12345678"}, ACR_COMPLETED) == "unknown"
+    assert outcome({"stage": "not-hex"}, ACR_COMPLETED) == "invalid"
     print(f"bringup verdict: {len(cases) + len(bar1_cases)} cases passed")
 
 

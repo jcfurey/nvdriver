@@ -41,7 +41,7 @@ int main(void)
         bytes=sizeof(buffer);assert(!nv_rs_registry_read_string(ctx,"suppressclasslist",&status,buffer,&bytes)&&status==0&&bytes==10&&!memcmp(buffer,"c36f 2080",10));
         assert(!nv_rs_registry_write(ctx,true,"SuppressClassList",3,"90f1",5));
         bytes=1;memset(buffer,0xa5,sizeof(buffer));assert(!nv_rs_registry_read_string(ctx,"SUPPRESSCLASSLIST",&status,buffer,&bytes)&&status==0x3a&&bytes==0&&buffer[0]==0&&buffer[1]==0xa5);
-        bytes=0;assert(!nv_rs_registry_read_string(ctx,"SuppressClassList",&status,buffer,&bytes)&&status==0x3a&&bytes==0);
+        bytes=0;buffer[0]=0xa5;assert(!nv_rs_registry_read_string(ctx,"SuppressClassList",&status,buffer,&bytes)&&status==0x3a&&bytes==0&&buffer[0]==0xa5);
         bytes=32;assert(!nv_rs_registry_read_string(ctx,"SuppressClassList",&status,buffer,&bytes)&&status==0&&bytes==5&&!memcmp(buffer,"90f1",5));
         bytes=7;buffer[0]=0xa5;assert(!nv_rs_registry_read_string(ctx,NULL,&status,buffer,&bytes)&&status==0x1f&&bytes==7&&buffer[0]==0xa5);
         assert(!nv_rs_registry_write(ctx,true,"zero",3,NULL,0));bytes=32;assert(!nv_rs_registry_read_string(ctx,"zero",&status,buffer,&bytes)&&status==0&&bytes==0&&buffer[0]==0);

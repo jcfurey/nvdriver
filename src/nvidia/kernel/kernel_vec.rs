@@ -157,3 +157,25 @@ impl<T> KernelVec<T> {
         self.cap = 0;
     }
 }
+
+impl KernelVec<usize> {
+    /// Allocates a zero-initialized slab of `count` `usize` elements (for which the all-zero
+    /// bit pattern is always valid). Returns `None` on zero length, overflow, or OOM.
+    #[inline(never)]
+    pub fn new_zeroed(count: usize) -> Option<Self> {
+        if count == 0 {
+            return None;
+        }
+        let bytes = count.checked_mul(mem::size_of::<usize>())?;
+        // SAFETY: `nv_rs_uvm_kvzalloc` returns zeroed memory or NULL on OOM, and `0usize` is valid.
+        let raw = unsafe { nv_rs_uvm_kvzalloc(bytes) };
+        if raw.is_null() {
+            return None;
+        }
+        Some(Self {
+            ptr: raw.cast::<usize>(),
+            len: count,
+            cap: count,
+        })
+    }
+}

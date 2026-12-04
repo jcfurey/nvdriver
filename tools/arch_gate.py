@@ -33,10 +33,26 @@ def decode(boot42):
 
 def from_inventory(inventory, expect_arch=None, forbid_impl=None):
     """Decode the inventory's `000a00` and apply the caller's expectations."""
+    if not isinstance(inventory, dict):
+        return {"passed": False, "reason": "the inventory is not a mapping"}
     word = inventory.get("000a00")
     if word is None:
         return {"passed": False, "reason": "the inventory has no 000a00 (PMC_BOOT_42)"}
-    result = decode(int(word, 16))
+    if not isinstance(word, str):
+        return {"passed": False, "reason": f"000a00 is not a hex string: {word!r}"}
+    try:
+        raw = int(word.strip(), 16)
+    except ValueError:
+        return {"passed": False, "reason": f"000a00 is not valid hexadecimal: {word!r}"}
+    if raw < 0 or raw > 0xffff_ffff:
+        return {"passed": False, "reason": f"000a00 is out of 32-bit range: {word!r}"}
+    if raw == 0 or raw == 0xffff_ffff or (raw >> 20) == 0xbad:
+        return {
+            "passed": False,
+            "word_000a00": f"{raw:08x}",
+            "reason": f"000a00 is a bus-error/invalid readback ({raw:08x})",
+        }
+    result = decode(raw)
     reasons = []
     if expect_arch is not None and result["arch"] != expect_arch:
         reasons.append(f"arch {result['arch_hex']} is not the expected {expect_arch:02x}")
@@ -57,7 +73,14 @@ def main():
     parser.add_argument("--forbid-impl", type=lambda text: int(text, 0), metavar="N",
                         help="fail if the implementation is N (0xb = GB20y/Tegra)")
     arguments = parser.parse_args()
-    report = json.loads(arguments.report.read_text())
+    try:
+        report = json.loads(arguments.report.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        print(json.dumps({"passed": False, "reason": f"failed to read report: {exc}"}, indent=2))
+        raise SystemExit(1)
+    if not isinstance(report, dict):
+        print(json.dumps({"passed": False, "reason": "report root is not a JSON object"}, indent=2))
+        raise SystemExit(1)
     result = from_inventory(report.get("inventory") or {},
                             arguments.expect_arch, arguments.forbid_impl)
     print(json.dumps(result, indent=2))

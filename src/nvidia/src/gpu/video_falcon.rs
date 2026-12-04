@@ -124,23 +124,37 @@ impl VideoBootReport {
     }
 }
 
-/// Returns true if ACR has authenticated this Falcon into Light-Secure (LS) mode.
+/// Returns true if ACR has authenticated this Falcon into Light-Secure (LS) mode
+/// on the given architecture (`arch_id`, e.g. `0x140` GV100, `0x160` Turing, `0x170` Ampere).
+pub fn is_ls_authenticated_for_arch(
+    io: &mut impl RegisterIo,
+    engine: VideoEngine,
+    arch_id: u32,
+) -> Result<bool, NvStatus> {
+    let sctl = io.read32(engine.base_for_arch(arch_id) + FALCON_SCTL)?;
+    Ok((sctl & FALCON_SCTL_LSMODE) != 0)
+}
+
+/// Returns true if ACR has authenticated this Falcon into Light-Secure (LS) mode on GV100.
 pub fn is_ls_authenticated(
     io: &mut impl RegisterIo,
     engine: VideoEngine,
 ) -> Result<bool, NvStatus> {
-    let sctl = io.read32(engine.base() + FALCON_SCTL)?;
-    Ok((sctl & FALCON_SCTL_LSMODE) != 0)
+    is_ls_authenticated_for_arch(io, engine, 0x140)
 }
 
-/// Starts a Light-Secure (LS) video/security Falcon from `bootvec` and waits for
-/// it to exit halt / report ready (bounded poll, never hangs).
-pub fn start_ls_falcon(
+/// Starts a Light-Secure (LS) video/security Falcon for `arch_id` from `bootvec` and waits
+/// for it to reach ready/idle (bounded poll, never hangs).
+///
+/// If the Falcon halts (`FALCON_CPUCTL_HALTED`), `FALCON_MAILBOX0` must be `0` to report
+/// ready; a non-zero mailbox code reports `Ok(false)`.
+pub fn start_ls_falcon_for_arch(
     io: &mut impl RegisterIo,
     engine: VideoEngine,
+    arch_id: u32,
     bootvec: u32,
 ) -> Result<bool, NvStatus> {
-    let base = engine.base();
+    let base = engine.base_for_arch(arch_id);
     // Mask interrupts during bootstrap and clear mailbox status.
     io.write32(base + FALCON_IRQMCLR, u32::MAX)?;
     io.write32(base + FALCON_MAILBOX0, 0)?;
@@ -150,30 +164,53 @@ pub fn start_ls_falcon(
     io.write32(base + FALCON_BOOTVEC, bootvec)?;
     io.write32(base + FALCON_CPUCTL, FALCON_CPUCTL_STARTCPU)?;
 
-    // Bounded wait for Falcon CPU to run and become idle (or report non-zero mailbox).
+    // Bounded wait for Falcon CPU to run and become idle (or halt cleanly with MAILBOX0 == 0).
     for _ in 0..256 {
-        let idle = io.read32(base + FALCON_IDLESTATE)?;
         let cpuctl = io.read32(base + FALCON_CPUCTL)?;
-        if idle == 0 || (cpuctl & FALCON_CPUCTL_HALTED) != 0 {
+        if (cpuctl & FALCON_CPUCTL_HALTED) != 0 {
+            let mbox0 = io.read32(base + FALCON_MAILBOX0)?;
+            return Ok(mbox0 == 0);
+        }
+        let idle = io.read32(base + FALCON_IDLESTATE)?;
+        if idle == 0 {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Boots all ACR-authenticated video/security Falcons (`NVDEC0`, `NVENC0..2`, `SEC2`).
-pub fn boot_video_engines(io: &mut impl RegisterIo) -> Result<VideoBootReport, NvStatus> {
+/// Starts a Light-Secure (LS) video/security Falcon on GV100 from `bootvec`.
+pub fn start_ls_falcon(
+    io: &mut impl RegisterIo,
+    engine: VideoEngine,
+    bootvec: u32,
+) -> Result<bool, NvStatus> {
+    start_ls_falcon_for_arch(io, engine, 0x140, bootvec)
+}
+
+/// Boots all ACR-authenticated video/security Falcons (`NVDEC0`, `NVENC0..2`, `SEC2`)
+/// using the BAR0 bases for `arch_id`.
+pub fn boot_video_engines_for_arch(
+    io: &mut impl RegisterIo,
+    arch_id: u32,
+) -> Result<VideoBootReport, NvStatus> {
     let mut report = VideoBootReport::empty();
     for engine in VideoEngine::ALL {
-        if is_ls_authenticated(io, engine)? {
+        if is_ls_authenticated_for_arch(io, engine, arch_id)? {
             report.ls_authenticated_mask |= engine.bit();
+            let ready = start_ls_falcon_for_arch(io, engine, arch_id, 0)?;
             report.started_mask |= engine.bit();
-            if start_ls_falcon(io, engine, 0)? {
+            if ready {
                 report.ready_mask |= engine.bit();
             }
         }
     }
     Ok(report)
+}
+
+/// Boots all ACR-authenticated video/security Falcons (`NVDEC0`, `NVENC0..2`, `SEC2`) on GV100.
+pub fn boot_video_engines(io: &mut impl RegisterIo) -> Result<VideoBootReport, NvStatus> {
+    boot_video_engines_for_arch(io, 0x140)
 }
 
 #[cfg(test)]
@@ -230,5 +267,76 @@ mod tests {
         assert_eq!(regs.started, report.ls_authenticated_mask);
         assert_eq!(VideoEngine::Sec2.class_id(), 0xb6b9);
         assert_eq!(VideoEngine::Nvdec0.runlist_id(), 1);
+    }
+
+    #[test]
+    fn halted_falcon_checks_mailbox0_and_supports_arch_bases() {
+        struct ArchVideoRegs {
+            arch_id: u32,
+            sctl_mask: u32,
+            halted_mask: u32,
+            mailbox_err_mask: u32,
+            started: u32,
+        }
+        impl RegisterIo for ArchVideoRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                for eng in VideoEngine::ALL {
+                    let base = eng.base_for_arch(self.arch_id);
+                    if offset == base + FALCON_SCTL {
+                        return Ok(if (self.sctl_mask & eng.bit()) != 0 {
+                            FALCON_SCTL_LSMODE
+                        } else {
+                            0
+                        });
+                    }
+                    if offset == base + FALCON_CPUCTL {
+                        return Ok(if (self.halted_mask & eng.bit()) != 0 {
+                            FALCON_CPUCTL_HALTED
+                        } else {
+                            0
+                        });
+                    }
+                    if offset == base + FALCON_MAILBOX0 {
+                        return Ok(if (self.mailbox_err_mask & eng.bit()) != 0 {
+                            0xbad0_0001
+                        } else {
+                            0
+                        });
+                    }
+                    if offset == base + FALCON_IDLESTATE {
+                        return Ok(0);
+                    }
+                }
+                Ok(0)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                for eng in VideoEngine::ALL {
+                    if offset == eng.base_for_arch(self.arch_id) + FALCON_CPUCTL
+                        && value == FALCON_CPUCTL_STARTCPU
+                    {
+                        self.started |= eng.bit();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        // Ampere arch 0x170: NVDEC0 at 0x848000 halts with error in MAILBOX0 -> NOT ready;
+        // SEC2 at 0x840000 halts cleanly with MAILBOX0 == 0 -> ready.
+        let mut regs = ArchVideoRegs {
+            arch_id: 0x170,
+            sctl_mask: VideoEngine::Nvdec0.bit() | VideoEngine::Sec2.bit(),
+            halted_mask: VideoEngine::Nvdec0.bit() | VideoEngine::Sec2.bit(),
+            mailbox_err_mask: VideoEngine::Nvdec0.bit(),
+            started: 0,
+        };
+        let report = boot_video_engines_for_arch(&mut regs, 0x170).unwrap();
+        assert_eq!(
+            report.ls_authenticated_mask,
+            VideoEngine::Nvdec0.bit() | VideoEngine::Sec2.bit()
+        );
+        assert_eq!(report.started_mask, report.ls_authenticated_mask);
+        assert_eq!(regs.started, report.ls_authenticated_mask);
+        assert_eq!(report.ready_mask, VideoEngine::Sec2.bit());
     }
 }

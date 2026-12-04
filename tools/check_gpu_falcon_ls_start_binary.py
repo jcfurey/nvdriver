@@ -53,6 +53,10 @@ import json
 from pathlib import Path
 import sys
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_acr_falcon_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
 HERE = Path(__file__).resolve()
 ACR_HARNESS = HERE.with_name("check_gpu_acr_load_binary.py")
 WPR_HARNESS = HERE.with_name("check_gpu_wpr_blob_binary.py")
@@ -60,13 +64,17 @@ CUT = "# The image the original uploaded for the traced values"
 BINDER = '    call("_nv005876rm", falcon, CHIP, RM)\n'
 LOADER = "source = SOURCE.read_text()\n"
 _acr, _wpr = ACR_HARNESS.read_text(), WPR_HARNESS.read_text()
-assert CUT in _acr and _acr.count(LOADER) == 1 and _wpr.count(BINDER) == 1
+require(CUT in _acr and _acr.count(LOADER) == 1 and _wpr.count(BINDER) == 1)
 PATCHED_IMAGE_HARNESS = _wpr.replace(BINDER, BINDER + '    call("_nv005778rm", falcon, CHIP, RM)\n')
 _acr = _acr[:_acr.index(CUT)].replace(LOADER, "source = PATCHED_IMAGE_HARNESS\n")
 __file__ = str(ACR_HARNESS)
+_saved_argv = list(sys.argv)
 _arguments, sys.argv = sys.argv[1:], sys.argv[:1]
-exec(compile(_acr, str(ACR_HARNESS), "exec"), globals())  # noqa: S102
-__file__ = str(HERE)
+try:
+    exec(compile(_acr, str(ACR_HARNESS), "exec", optimize=0), globals())  # noqa: S102
+finally:
+    sys.argv = _saved_argv
+    __file__ = str(HERE)
 
 FALCON = {"SEC2": F_SEC2, "FECS": F_FECS, "GPCCS": F_GPCCS}
 OBJECT = {"SEC2": SEC2, "FECS": FECS, "GPCCS": GPCCS, "GPU": GPU, "ACR": ACR}
@@ -103,13 +111,13 @@ def registry_string(a, low):
 
 @hook("_nv049086rm")
 def ancestor(a, low):
-    assert low[1] == 0x7ef3cb, a
+    require(low[1] == 0x7ef3cb, a)
     return GPU
 
 
 @hook("_nv000333rm")
 def graphics_of(a, low):
-    assert a[0] == GPU
+    require(a[0] == GPU)
     return GRAPHICS
 
 
@@ -125,7 +133,7 @@ def class_of_owner(a, low):
 
 @hook("_nv028817rm")
 def falcon_on_this_gpu(a, low):
-    assert a[0] == GPU
+    require(a[0] == GPU)
     return pointer(a[1] + 0x18)
 
 
@@ -145,7 +153,7 @@ cpu.hook_add(UC_HOOK_CODE, gpu_cast, begin=text("_nv005245rm"), end=text("_nv005
 
 @service("Graphics register object, vtable +40")
 def graphics_write(a, low):
-    assert a[0] == REGISTER_OBJECT
+    require(a[0] == REGISTER_OBJECT)
     emit(f"w:{low[1]:x}:{low[2]:x}")
     return 0
 
@@ -168,22 +176,22 @@ q(GRAPHICS + 0x17a8, REGISTER_OBJECT)
 q(REGISTER_OBJECT, REGISTER_OBJECT + 0x100)
 q(REGISTER_OBJECT + 0x140, graphics_write)
 d(GRAPHICS + 0x1858, 0x400000)
-assert pointer(GPU + 0x23c0) == 0
+require(pointer(GPU + 0x23c0) == 0)
 # The base object of class _nv003131rm inside OBJSEC2; FECS and GPCCS have none.
 SERVICE = {name: call64("_nv005245rm", pointer(falcon + 0x5d8), SERVICE_CLASS)
            for name, falcon in FALCON.items()}
-assert SERVICE["SEC2"] and not SERVICE["FECS"] and not SERVICE["GPCCS"], SERVICE
+require(SERVICE["SEC2"] and not SERVICE["FECS"] and not SERVICE["GPCCS"], SERVICE)
 q(SERVICE["SEC2"] + 0x38, 0xffffffffffffffff)
 b(F_SEC2 + 0x3a6, 1)
 # A GPU that is initialised and attached: GPU+915 set, bits 23:8 of GPU+908 clear.
 b(GPU + 0x915, 1)
-assert word(GPU + 0x908) & 0xffff00 == 0
+require(word(GPU + 0x908) & 0xffff00 == 0)
 # Graphics StateLoad's Falcon calls: register bases, status 0xffff, no access.
 state.update(reads={}, lsfm=0, fs=0, cmd=0, falcon="FECS")
 del trace[:]
 LOAD_CALLS = (call("_nv027641rm", GPU, FECS),
               call(function_of(pointer(GPCCS + 0x80)), GPU, GPCCS))
-assert LOAD_CALLS == (0xffff, 0xffff) and not trace, (LOAD_CALLS, trace)
+require(LOAD_CALLS == (0xffff, 0xffff) and not trace, (LOAD_CALLS, trace))
 SLOTS = {
     "OBJSEC2+0x3f0": function_of(pointer(SEC2 + 0x3f0)),
     "OBJSEC2+0x3f8": function_of(pointer(SEC2 + 0x3f8)),
@@ -195,15 +203,15 @@ SLOTS = {
     "GPCCS+0x98": function_of(pointer(GPCCS + 0x98)),
     "GPU+0x5c8": function_of(pointer(GPU + 0x5c8)),
 }
-assert SLOTS == {"OBJSEC2+0x3f0": "_nv055933rm", "OBJSEC2+0x3f8": "_nv055940rm",
+require(SLOTS == {"OBJSEC2+0x3f0": "_nv055933rm", "OBJSEC2+0x3f8": "_nv055940rm",
                  "OBJSEC2+0x258": "_nv055947rm", "OBJSEC2+0x1e8": "_nv055604rm",
                  "FECS+0x70": "_nv027634rm", "FECS+0x80": "_nv027343rm",
                  "FECS+0x88": "_nv027611rm", "GPCCS+0x88": "_nv029887rm",
-                 "GPCCS+0x98": "_nv029620rm", "GPU+0x5c8": "_nv030977rm"}, SLOTS
+                 "GPCCS+0x98": "_nv029620rm", "GPU+0x5c8": "_nv030977rm"}, SLOTS)
 FALCON_SLOTS = {name: {f"+{offset:#x}": function_of(pointer(falcon + offset)) for offset in (
     0x60, 0x90, 0xb8, 0xd0, 0x108, 0x110, 0x120, 0x128, 0x1a0, 0x1c8, 0x1d0, 0x1e0, 0x198, 0x208,
     0x218, 0x368, 0x370)} for name, falcon in FALCON.items()}
-assert FALCON_SLOTS["SEC2"] == FALCON_SLOTS["FECS"] == FALCON_SLOTS["GPCCS"]
+require(FALCON_SLOTS["SEC2"] == FALCON_SLOTS["FECS"] == FALCON_SLOTS["GPCCS"])
 INTERFACE_SLOTS = {name: {f"+{offset:#x}": function_of(pointer(pointer(pointer(
     falcon + 0x5d8)) + offset)) for offset in (0x20, 0x28, 0x40, 0x58, 0x68, 0x70, 0xc8)}
     for name, falcon in FALCON.items()}
@@ -222,8 +230,8 @@ def falcon_fields(falcon):
 BEFORE = {name: falcon_fields(falcon) for name, falcon in FALCON.items()}
 SEC2_BYTES = {f"+{offset:#x}": byte(SEC2 + offset) for offset in (
     0x50, 0x508, 0x509, 0x50a, 0x50c, 0x50e, 0x513, 0x514, 0x516, 0x520)}
-assert SEC2_BYTES == {"+0x50": 0, "+0x508": 0, "+0x509": 1, "+0x50a": 1, "+0x50c": 0,
-                      "+0x50e": 1, "+0x513": 0, "+0x514": 0, "+0x516": 0, "+0x520": 1}, SEC2_BYTES
+require(SEC2_BYTES == {"+0x50": 0, "+0x508": 0, "+0x509": 1, "+0x50a": 1, "+0x50c": 0,
+                      "+0x50e": 1, "+0x513": 0, "+0x514": 0, "+0x516": 0, "+0x520": 1}, SEC2_BYTES)
 for name, (base, identifier, mask) in {"SEC2": (0x87000, 7, 0xfff2), "FECS": (0x409000, 2, 0xffd2),
                                         "GPCCS": (0x41a000, 3, 0xffd2)}.items():
     expected = {"+0x3a2": 1, "+0x3a3": 0, "+0x3a4": 0, "+0x3a5": 0, "+0x3a6": 1, "+0x3a7": 1,
@@ -232,16 +240,16 @@ for name, (base, identifier, mask) in {"SEC2": (0x87000, 7, 0xfff2), "FECS": (0x
                 "+0x568": "0xfff2", "+0x578": "0x0", "+0x5f8": "0x0", "+0x608": hex(identifier),
                 "+0x650": "0x1", "+0x3d8": "0x0"}
     found = {key: BEFORE[name][key] for key in expected}
-    assert found == expected, (name, found)
+    require(found == expected, (name, found))
 # The OS word _nv028398rm writes: dword +c of the record at Falcon+3e8, which is the
 # decoded loader descriptor of the SEC2 image (packed record at .rodata 0x1153b50).
 q(SCRATCH, 0)
-assert call("_nv017879rm", rodata(0x1153b50), SCRATCH) == 0
+require(call("_nv017879rm", rodata(0x1153b50), SCRATCH) == 0)
 SEC2_LOADER_BYTES = call("_nv017874rm", rodata(0x1153b50))
 # (_nv028614rm inserts a zero dword at +50 of a record whose version word is below 4, so
 # only the first 0x50 bytes are the record's own.)
-assert SEC2_LOADER_BYTES >= 0x50 and bytes(cpu.mem_read(pointer(SCRATCH), 0x50)) == bytes(
-    cpu.mem_read(pointer(F_SEC2 + 0x3e8), 0x50))
+require(SEC2_LOADER_BYTES >= 0x50 and bytes(cpu.mem_read(pointer(SCRATCH), 0x50)) == bytes(
+    cpu.mem_read(pointer(F_SEC2 + 0x3e8), 0x50)))
 SEC2_OS_WORD = word(pointer(F_SEC2 + 0x3e8) + 0xc)
 READY = loaded_state()
 
@@ -359,7 +367,7 @@ def unload_case(name, started, reads=None, patches="", flags=0, checks=(), **inp
     restore_loaded(READY)
     if started:
         prepare_case(name, DEFAULT_READS[name], "", {})
-        assert start(name) == 0
+        require(start(name) == 0)
     prepare_case(name, {**UNLOAD_READS[name], **(reads or {})}, patches, inputs, checks)
     try:
         status = unload(name, flags)
@@ -400,10 +408,10 @@ for name, (first, last, base) in {"SEC2": (164966, 165083, 0x87000),
     status = start(name)
     events = record("T", name, "", {}, status)
     track(False)
-    assert status == 0
+    require(status == 0)
     registers = [token for token in events if token[:2] in ("r:", "w:")]
-    assert registers == expected, (name, registers, expected)
-    assert not any(values[1:] for values in state["reads"].values()), state["reads"]
+    require(registers == expected, (name, registers, expected))
+    require(not any(values[1:] for values in state["reads"].values()), state["reads"])
     TRACED[name] = {"lines": [first, last], "register_accesses": len(registers),
                     "executed": sorted(executed),
                     "state_after": falcon_fields(FALCON[name])}
@@ -486,9 +494,10 @@ for started in (True, False):
     unload_case("SEC2", started, {0x87100: [0, 0, 0]}, "s.520=0", checks=(0, 0x65))
     unload_case("SEC2", started, {0x87100: [0x10]}, "s.520=0", cmd=0x65)
 
+CHECK_MODE = "--check" in sys.argv
 out = ROOT / "target/gpu-stage"
 oracle = "\n".join(out_rows) + "\n"
-(out / "original-falcon-ls-start.txt").write_text(oracle)
+write_or_check_text(out / "original-falcon-ls-start.txt", oracle, check=CHECK_MODE)
 report = {
     "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,
     "environment": "tools/check_gpu_acr_load_binary.py up to and including its traced OBJACR "
@@ -508,6 +517,11 @@ report = {
     "scope": "Original instructions of the light-secure start and unload of SEC2, FECS and "
              "GPCCS on a GV100. No hardware executed.",
 }
-(ROOT / "reports/gpu-falcon-ls-start-original.json").write_text(json.dumps(report, indent=1) + "\n")
+write_or_check_json(
+    ROOT / "reports/gpu-falcon-ls-start-original.json",
+    report,
+    check=CHECK_MODE,
+    indent=1,
+)
 print(f"{len(out_rows)} original rows {out_counts}")
 print(report["oracle_sha256"])

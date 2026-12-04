@@ -17,9 +17,15 @@ import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-ARGUMENTS = sys.argv[1:]
+from _gpu_graphics_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
+ARGUMENTS = list(sys.argv[1:])
+_saved_argv = list(sys.argv)
 sys.argv = sys.argv[:1]
-import check_gpu_graphics_load_binary as h  # noqa: E402
+try:
+    import check_gpu_graphics_load_binary as h  # noqa: E402
+finally:
+    sys.argv = _saved_argv
 
 ROOT = h.ROOT
 SYS, VGPU, RC = (h.OBJ + 0x10000 * index for index in (23, 24, 25))
@@ -61,7 +67,7 @@ def dump():
 def prepare(case):
     """Load preparation, then the MemorySystem state InitLocked leaves for ZBC."""
     block = h.prepare(case)
-    assert h.function_at(h.by_name["_nv045299rm"]) == "_nv045299rm"
+    require(h.function_at(h.by_name["_nv045299rm"]) == "_nv045299rm", "unexpected _nv045299rm")
     h.wq(M + 0xfa8, h.by_name["_nv045299rm"])
     h.wq(h.by_name["_nv029075rm"], SYS)
     h.wq(SYS + 0x1f0, VGPU)
@@ -69,9 +75,9 @@ def prepare(case):
     h.cpu.mem_write(RC, bytes(0x1000))
     h.wd(RC + 0x164, case.get("rc", (0, 0))[0])
     h.wd(RC + 0x168, case.get("rc", (0, 0))[1])
-    assert h.call("_nv044445rm", h.GPU, M) & 0xffffffff == 0
-    assert h.call("_nv045302rm", h.GPU, M) & 0xffffffff == 0
-    assert not [event for event in h.state["events"] if event[0] in "rw"]
+    require(h.call("_nv044445rm", h.GPU, M) & 0xffffffff == 0, "_nv044445rm failed")
+    require(h.call("_nv045302rm", h.GPU, M) & 0xffffffff == 0, "_nv045302rm failed")
+    require(not [event for event in h.state["events"] if event[0] in "rw"], "unexpected rw events")
     for offset, value in case.get("memsys", {}).items():
         h.wb(M + offset, value)
     h.state["events"].clear()
@@ -123,7 +129,7 @@ def service(kind="Z", runs=1, **changes):
             setup = configuration(case)
             h.state["events"].clear()
         status = h.call("_nv045299rm", h.GPU, M, 0) & 0xffffffff
-    assert not h.state["continuations"]
+    require(not h.state["continuations"], "unexpected pending continuations")
     events = list(h.state["events"])
     rows.append(f"{kind};" + ";".join(fields) + f";{setup};{before};{status:x};{dump()};"
                 + " ".join(kept(events)))
@@ -142,7 +148,7 @@ def load(kind, **changes):
     before, setup = dump(), configuration(case)
     h.state["events"].clear()
     status = h.call("_nv033665rm", h.GPU, h.GR, case["flags"]) & 0xffffffff
-    assert not h.state["continuations"]
+    require(not h.state["continuations"], "unexpected pending continuations")
     events = list(h.state["events"])
     info = h.q(h.GRMGR + 0x2b0)
     outputs = ([f"{h.b(info + offset):x}" for offset in h.FLAGS]
@@ -157,7 +163,8 @@ def registers(events):
     return [event for event in events if event[0] in "rw" and event[1] == ":"]
 
 
-def main():
+def main(check=False):
+    rows.clear()
     # The traced V100: the whole StateLoad, every body original except time, diagnostics,
     # the VBIOS table and the LPWR query.
     reads, tokens = h.transcript_range(h.FIRST_LINE, h.LAST_LINE)
@@ -167,16 +174,19 @@ def main():
     h.trace_functions(False)
     got = registers(physical)
     for number, (left, right) in enumerate(zip(got, tokens)):
-        assert left == right, (number, left, right, status, physical[number - 6:number + 30])
-    assert status == 0 and got == tokens, ("transcript", status, len(got))
-    assert not any(event[0] in "eAS" and event[1] == ":" for event in physical)
+        require(left == right, (number, left, right, status, physical[number - 6:number + 30]))
+    require(status == 0 and got == tokens, ("transcript", status, len(got)))
+    require(
+        not any(event[0] in "eAS" and event[1] == ":" for event in physical),
+        "unexpected error/assert events in physical trace",
+    )
     executed = sorted(name for name in h.executed if name.startswith("_nv04")
                       or name in ("_nv013328rm", "_nv013330rm", "_nv013332rm", "_nv000902rm",
                                   "_nv033614rm", "_nv033722rm", "_nv033729rm"))
     # The service alone on the lines the transcript shows for it.
     zbc_reads, zbc_tokens = h.transcript_range(ZBC_FIRST, ZBC_LAST)
     status, alone = service("T", real=True, reads=zbc_reads)
-    assert status == 0 and registers(alone) == zbc_tokens, "service transcript"
+    require(status == 0 and registers(alone) == zbc_tokens, "service transcript")
     # The default tables are constants of the object: read where the three loaders read them.
     data = h.sections[".rodata"]
     defaults = {"colour": [list(struct.unpack_from("<9I", data, 0x4c53e60 + 0x24 * entry))
@@ -197,9 +207,9 @@ def main():
     # Wait for idle inside the colour, depth and final steps.
     for current in ([0], [0x80000000, 0], [0x80000000] * 3 + [0x7fffffff], [0xffffffff] * 40):
         for pending, busy in (([0], []), ([1, 0], []), ([0], [1, 0]), ([1], [1])):
-            for check in ([], [0, 0x65], [0x65]):
+            for checks in ([], [0, 0x65], [0x65]):
                 service(reads={0x409b00: list(current), 0x40060c: list(pending)},
-                        busy=list(busy), check=list(check) + [0x65] * 40)
+                        busy=list(busy), check=list(checks) + [0x65] * 40)
     for position in range(1, 7):
         # The wait of one step never ends: the service stops there.
         service(reads={0x409b00: [0] * (position - 1) + [0x80000000] * 40, 0x40060c: [1]},
@@ -257,9 +267,8 @@ def main():
              reads={0x409660: [random.pick((0, 0x3f100, 0x7000, 0x21000))], 0x409b00: [0]})
 
     out = ROOT / "target/gpu-stage"
-    out.mkdir(parents=True, exist_ok=True)
     oracle = "\n".join(rows) + "\n"
-    (out / "original-graphics-zbc.txt").write_text(oracle)
+    write_or_check_text(out / "original-graphics-zbc.txt", oracle, check=check)
     kinds = {}
     for row in rows:
         kinds[row.split(";", 1)[0]] = kinds.get(row.split(";", 1)[0], 0) + 1
@@ -295,7 +304,7 @@ def main():
                  "GPU+90c clear, no vGPU guest, MemorySystem+8cf8 zero), with MemorySystem+1339 "
                  "and +8cd0 clear as the GV100 initializer leaves them and Graphics not yet "
                  "loaded (+1591 clear). No hardware executed."}
-    (ROOT / "reports/gpu-graphics-zbc-original.json").write_text(json.dumps(report, indent=1) + "\n")
+    write_or_check_json(ROOT / "reports/gpu-graphics-zbc-original.json", report, check=check)
     print(f"{len(rows)} original ZBC rows {kinds}; transcript lines {ZBC_FIRST}-{ZBC_LAST} and "
           f"{h.FIRST_LINE}-{h.LAST_LINE} equal")
     print(report["oracle_sha256"])
@@ -307,4 +316,4 @@ if __name__ == "__main__":
             print(f"== {name}")
             print(h.disassemble(name))
     else:
-        main()
+        main(check="--check" in ARGUMENTS)

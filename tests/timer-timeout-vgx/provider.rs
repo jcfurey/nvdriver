@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 #[path = "../../src/nvidia/kernel/hypervisor.rs"]
 mod hypervisor;
 

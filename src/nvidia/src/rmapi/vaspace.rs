@@ -108,7 +108,7 @@ impl VaSpace {
         fault_capable: false,
     };
     pub const fn size(&self) -> u64 {
-        self.limit - self.start + 1
+        self.limit.saturating_sub(self.start).saturating_add(1)
     }
 }
 
@@ -307,6 +307,9 @@ impl P2p {
     /// names a resource of the client. Deviation: the fixed table answers NO_MEMORY when
     /// full, where the original allocates.
     pub fn register(&mut self, params: &mut [u8], exists: bool) -> NvStatus {
+        if params.len() < 16 {
+            return status::INVALID_ARGUMENT;
+        }
         let handle = word(params, 0);
         let Some(token) = (TOKEN_FIRST..TOKEN_END).find(|token| !self.is_registered(*token)) else {
             return status::INSUFFICIENT_RESOURCES;
@@ -329,6 +332,9 @@ impl P2p {
     }
     /// 0x503c0103 `NV503C_CTRL_CMD_UNREGISTER_VA_SPACE` (4 bytes).
     pub fn unregister(&mut self, params: &[u8]) -> NvStatus {
+        if params.len() < 4 {
+            return status::INVALID_ARGUMENT;
+        }
         let handle = word(params, 0);
         match self
             .registered
@@ -418,5 +424,8 @@ mod tests {
             status::OBJECT_NOT_FOUND
         );
         assert!(p2p.depends_on(0x10));
+        let mut short = [0u8; 8];
+        assert_eq!(p2p.register(&mut short, false), status::INVALID_ARGUMENT);
+        assert_eq!(p2p.unregister(&[0u8; 2]), status::INVALID_ARGUMENT);
     }
 }

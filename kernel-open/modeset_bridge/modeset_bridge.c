@@ -9,14 +9,15 @@
 
 #include "nv_modeset_abi.h"
 
-extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
 extern int nv_rs_modeset_alloc_stack(void **sp);
 extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
 #ifdef NV_RS_MODESET_615
+extern u32 nv_rs_modeset_get_rm_ops_615(void *rm_ops);
 extern int nv_rs_modeset_open_gpu_615(u32 gpu_id, u8 reset_aware);
 extern void nv_rs_modeset_close_gpu_615(u32 gpu_id, u8 reset_aware);
 #else
+extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 #endif
@@ -156,13 +157,10 @@ NV_STATUS nvidia_get_rm_ops(nvidia_modeset_rm_ops_t *rm_ops)
 	NV_STATUS status;
 
 #ifdef NV_RS_MODESET_615
-	if (rm_ops && rm_ops->version_string &&
-	    strcmp(rm_ops->version_string, NV_RS_MODESET_VERSION) != 0) {
-		rm_ops->version_string = NV_RS_MODESET_VERSION;
-		return 0xffffU; /* NV_ERR_GENERIC */
-	}
-#endif
+	status = nv_rs_modeset_get_rm_ops_615((void *)rm_ops);
+#else
 	status = nv_rs_modeset_get_rm_ops((void *)rm_ops);
+#endif
 
 	if (status == 0 && rm_ops) {
 		rm_ops->alloc_stack = bridge_alloc_stack;
@@ -193,6 +191,6 @@ static void __exit nv_rs_modeset_bridge_exit(void)
 module_init(nv_rs_modeset_bridge_init);
 module_exit(nv_rs_modeset_bridge_exit);
 
-MODULE_LICENSE("MIT");
+MODULE_LICENSE("Dual MIT/GPL");
 MODULE_VERSION(NV_RS_MODESET_VERSION);
 MODULE_DESCRIPTION("Clean-room Rust nvidia_rs RM<->Modeset symbol bridge for stock nvidia-modeset.ko");

@@ -37,8 +37,8 @@ MODULE_PARM_DESC(NVreg_EnableMSI,"Default cold interrupt policy (1 enables MSI/M
 
 u32 nv_rs_registry_msi_options(const char **global, const char **per_device)
 {
-    *global = registry_dwords;
-    *per_device = registry_dwords_per_device;
+    if (global) *global = registry_dwords;
+    if (per_device) *per_device = registry_dwords_per_device;
     return enable_msi;
 }
 #endif
@@ -115,7 +115,8 @@ int nv_rs_registry_read_string(struct nv_rs_registry *context,const char *key,
     if(!context||!nv_status)return -EINVAL;
     if(!nv_rs_clock_store_process_context())return -EWOULDBLOCK;
     if(!key||!buffer||!bytes){*nv_status=0x1f;return 0;}
-    available=*bytes;*bytes=0;*(unsigned char*)buffer=0;
+    available=*bytes;*bytes=0;
+    if(available)*(unsigned char*)buffer=0;
     entry=find(context->local,key,3);if(!entry)entry=find(context->global,key,3);
     if(!entry){*nv_status=0xffff;return 0;}
     if(available<entry->bytes){*nv_status=0x3a;return 0;}

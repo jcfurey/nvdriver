@@ -1,0 +1,211 @@
+diff --git a/src/nvidia/kernel/gp107_firmware.rs b/src/nvidia/kernel/gp107_firmware.rs
+index f062f598..c1fac1fd 100644
+--- a/src/nvidia/kernel/gp107_firmware.rs
++++ b/src/nvidia/kernel/gp107_firmware.rs
+@@ -1,4 +1,4 @@
+ //! Linux firmware ownership and image preparation for the GP107 ACR loader.
+-use core::{ffi::c_void, num::NonZeroUsize, ptr::NonNull};
++use core::{cell::Cell, ffi::c_void, num::NonZeroUsize, ptr::NonNull};
+ use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
+ use nv_rs_core::gpu::{
+@@ -979,4 +979,7 @@ struct ScratchChannel {
+     userd_bar_va: u64,
+     runlist: u32,
++    runlists: u32,
++    defer_pfifo: bool,
++    pfifo_publish_attempted: Cell<bool>,
+     copy_runlists: [u8; 4],
+     runlist_address: u64,
+@@ -1044,5 +1047,6 @@ impl ScratchChannel {
+         }
+         Ok(Self {
+-            instance, data, chid: chid.ok_or(-16)?, userd_bar_va, runlist, copy_runlists,
++            instance, data, chid: chid.ok_or(-16)?, userd_bar_va, runlist, runlists, copy_runlists,
++            defer_pfifo: false, pfifo_publish_attempted: Cell::new(false),
+             runlist_address,
+             previous_runlist_base, previous_runlist_block, previous_bar1, previous_userd_bar,
+@@ -1263,4 +1267,51 @@ impl ScratchChannel {
+     }
+
++    fn unpublished_direct(&self) -> bool {
++        self.defer_pfifo && !self.pfifo_publish_attempted.get()
++    }
++
++    #[inline(never)]
++    fn check_direct_fifo_idle(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
++        use crate::gp107_gr::valid_trace_word;
++
++        let pci = guard.pci_token();
++        let control = 0x800000 + self.chid * 8;
++        let instance = guard.read(control)?;
++        let state = guard.read(control + 4)?;
++        unsafe {
++            nv_rs_bringup_note(pci, 0x4c47_0310, instance);
++            nv_rs_bringup_note(pci, 0x4c47_0311, state);
++        }
++        if !valid_trace_word(instance) || !valid_trace_word(state) {
++            return Err(-5);
++        }
++        if instance != 0 || state & 1 != 0 {
++            return Err(-16);
++        }
++
++        // Recheck the same TOP runlists as locate, with the scratch channel
++        // still unpublished. Neither a pending update nor a live entry is ours.
++        for id in 0..16 {
++            if self.runlists & (1 << id) == 0 {
++                continue;
++            }
++            let status = guard.read(0x2284 + id * 8)?;
++            let valid = valid_trace_word(status);
++            if id == self.runlist || !valid || status & 0x0010_ffff != 0 {
++                unsafe {
++                    nv_rs_bringup_note(pci, 0x4c47_0312, id);
++                    nv_rs_bringup_note(pci, 0x4c47_0313, status);
++                }
++            }
++            if !valid {
++                return Err(-5);
++            }
++            if status & 0x0010_ffff != 0 {
++                return Err(-16);
++            }
++        }
++        Ok(())
++    }
++
+     fn publish(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+         self.publish_instance(guard, self.instance)
+@@ -1271,4 +1322,7 @@ impl ScratchChannel {
+
+         let control = 0x800000 + self.chid * 8;
++        // Cleanup owns PFIFO from the first attempted mutation, including
++        // a failure partway through publication.
++        self.pfifo_publish_attempted.set(true);
+         // The outgoing driver may leave the graphics runlist blocked. Enable
+         // only this runlist while the probe owns it (Nouveau gk104_runl_allow).
+@@ -1324,6 +1378,12 @@ impl ScratchChannel {
+     #[inline(never)]
+     fn stop(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+-        let stopped = self.preempt_and_detach(guard);
+-        let runlist = masked_write(guard, 0x2630, 1 << self.runlist, self.previous_runlist_block);
++        let unpublished = self.unpublished_direct();
++        let pfifo = if unpublished {
++            Ok(())
++        } else {
++            let stopped = self.preempt_and_detach(guard);
++            let runlist = masked_write(guard, 0x2630, 1 << self.runlist, self.previous_runlist_block);
++            stopped.and(runlist)
++        };
+         let userd = guard.write(FIFO_USERD_BAR, self.previous_userd_bar);
+         let bar = guard.write(BAR1_BLOCK, self.previous_bar1)
+@@ -1338,5 +1398,9 @@ impl ScratchChannel {
+                 Ok(())
+             });
+-        stopped.and(runlist).and(userd).and(bar)
++        let result = pfifo.and(userd).and(bar);
++        if unpublished && result.is_ok() {
++            unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0316, self.chid) };
++        }
++        result
+     }
+
+@@ -1465,5 +1529,19 @@ fn verify_context_transfer(
+     );
+     let result = (|| {
++        let direct = channel.unpublished_direct();
++        if direct {
++            channel.check_direct_fifo_idle(aperture.guard)?;
++        }
+         context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x20)?;
++        if direct {
++            let current = aperture.guard.read(FECS + 0xb00)?;
++            unsafe {
++                nv_rs_bringup_note(pci, 0x4c47_0314, current);
++                nv_rs_bringup_note(pci, 0x4c47_0315, instance_word);
++            }
++            if !crate::gp107_gr::valid_trace_word(current) || current & 0x8fff_ffff != instance_word {
++                return Err(-5);
++            }
++        }
+         if let Some(trace) = trace.as_mut() {
+             trace.capture_after_bind(aperture.guard);
+@@ -1520,5 +1598,9 @@ fn verify_context_reuse(
+     }
+
+-    channel.preempt_and_detach(aperture.guard)?;
++    if channel.unpublished_direct() {
++        channel.check_direct_fifo_idle(aperture.guard)?;
++    } else {
++        channel.preempt_and_detach(aperture.guard)?;
++    }
+     let mut original = ImageBuffer::allocate(main_bytes)?;
+     read_snapshot(aperture, image, original.bytes_mut())?;
+@@ -2061,15 +2143,18 @@ fn start_graphics(
+     let _ = aperture.guard.read(PMC_ENABLE)?;
+     unsafe { nv_rs_os_busy_us(2) };
+-    if let Some(prepared) = channel {
++    if let Some(mut prepared) = channel {
+         // On GP107, NVIDIA's _nv043609rm enables the MC engines after the
+         // FIFO/GR reset, before publishing graphics runlists.
+         state.enable_controller_engines(aperture.guard)?;
+-        let privileged_globals = crate::gp107_gr::p104_snapshot_target(aperture.guard);
+-        prepared.stage(aperture, privileged_globals)?;
++        let p104 = crate::gp107_gr::p104_snapshot_target(aperture.guard);
++        prepared.defer_pfifo = p104;
++        prepared.stage(aperture, p104)?;
+         state.channel = Some(prepared);
+         let prepared = state.channel.as_ref().ok_or(-5)?;
+         prepared.configure_mmu(aperture.guard)?;
+-        prepared.bind_userd_bar(aperture, privileged_globals)?;
+-        prepared.publish(aperture.guard)?;
++        prepared.bind_userd_bar(aperture, p104)?;
++        if !prepared.defer_pfifo {
++            prepared.publish(aperture.guard)?;
++        }
+     }
+     let floorsweeping = non_context.initialize(aperture.guard)?;
+@@ -2132,16 +2217,26 @@ fn restore_acr_transaction(
+         Ok(())
+     };
+-    let stop_channel = if let Some(prepared) = state.channel.as_ref() {
+-        prepared.stop(aperture.guard)
+-    } else {
+-        Ok(())
+-    };
++    let unpublished = state.channel.as_ref().filter(|channel| channel.unpublished_direct());
++    let stop_published = state.channel.as_ref().filter(|channel| !channel.unpublished_direct())
++        .map_or(Ok(()), |channel| channel.stop(aperture.guard));
+     let stop_graphics = if let Some((mask, _)) = state.graphics_state {
+         let stop = masked_write(aperture.guard, PMC_ENABLE, mask, 0);
+-        let flush = aperture.guard.read(PMC_ENABLE).map(|_| ());
++        let flush = aperture.guard.read(PMC_ENABLE).and_then(|enabled| {
++            if unpublished.is_some() && (!crate::gp107_gr::valid_trace_word(enabled) || enabled & mask != 0) {
++                return Err(-5);
++            }
++            Ok(())
++        });
+         stop.and(flush)
+     } else {
+         Ok(())
+     };
++    // A direct FECS context may still be current without a PFIFO channel.
++    // Confirm GR is in reset before returning its apertures to the prior owner.
++    let stop_channel = if let Some(channel) = unpublished {
++        stop_graphics.and_then(|()| channel.stop(aperture.guard))
++    } else {
++        stop_published
++    };
+     let restore_mmu = stop_graphics.and_then(|()| {
+         if let Some(prepared) = state.channel.as_ref() {
+diff --git a/src/nvidia/kernel/gp107_gr.rs b/src/nvidia/kernel/gp107_gr.rs
+index d93c7037..1493702c 100644
+--- a/src/nvidia/kernel/gp107_gr.rs
++++ b/src/nvidia/kernel/gp107_gr.rs
+@@ -429,5 +429,5 @@ impl P104PrefixTrace {
+
+ // The existing P104 prefix probe uses this PRI error mask as well.
+-fn valid_trace_word(word: u32) -> bool {
++pub(super) fn valid_trace_word(word: u32) -> bool {
+     word != u32::MAX && word & 0xfff0_0000 != 0xbad0_0000
+ }

@@ -48,11 +48,41 @@ def check_health() -> tuple[int, bool]:
     return taint, (ps == "")
 
 
+DMESG_TS_RE = re.compile(r"^\[\s*([0-9]+\.[0-9]+)\]")
+TAINT_DIE_BIT = 1 << 7
+
+
+def last_dmesg_timestamp(dmesg_text: str) -> float:
+    for line in reversed(dmesg_text.splitlines()):
+        m = DMESG_TS_RE.match(line)
+        if m:
+            return float(m.group(1))
+    return 0.0
+
+
+def filter_dmesg_since(dmesg_text: str, since_ts: float, bdf: str) -> str:
+    kept = []
+    for line in dmesg_text.splitlines():
+        m = DMESG_TS_RE.match(line)
+        if m and float(m.group(1)) > since_ts and ("nvidia_rs" in line or bdf in line):
+            kept.append(line)
+    return ("\n".join(kept) + "\n") if kept else ""
+
+
+def has_new_oops_taint(taint_before: int, taint_after: int) -> bool:
+    return bool((taint_after & ~taint_before) & TAINT_DIE_BIT)
+
+
 def parse_last_json(stdout: str) -> dict:
     for line in reversed(stdout.strip().splitlines()):
         line = line.strip()
         if line.startswith("{") and line.endswith("}"):
-            return json.loads(line)
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                return parsed
     raise ValueError(f"No JSON line in stdout:\n{stdout}")
 
 
@@ -70,6 +100,39 @@ def diff_dicts(a: dict, b: dict, prefix: str = "") -> list[dict]:
         elif a[k] != b[k]:
             diffs.append({"field": path, "stock": a[k], "rust": b[k]})
     return diffs
+
+
+def teardown_nvidia_rs(
+    bdf: str,
+    insmod_done: bool,
+    run_cmd=sh,
+    path_exists=lambda p: Path(p).exists(),
+) -> list[str]:
+    """Attempt every nvidia_rs teardown step and return any failure descriptions."""
+    errors: list[str] = []
+
+    def _run_step(label: str, cmd: str) -> bool:
+        try:
+            proc = run_cmd(cmd, check=False)
+        except (subprocess.SubprocessError, OSError) as exc:
+            errors.append(f"{label} raised {type(exc).__name__}: {exc}")
+            return False
+        if proc.returncode != 0:
+            errors.append(f"{label} failed (rc={proc.returncode})")
+            return False
+        return True
+
+    driver_link = f"/sys/bus/pci/drivers/nvidia_rs/{bdf}"
+    if path_exists(driver_link):
+        if _run_step(f"unbind {bdf}", f"echo {bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null") and path_exists(driver_link):
+            errors.append(f"unbind {bdf} left {driver_link} present")
+    override_path = f"/sys/bus/pci/devices/{bdf}/driver_override"
+    if path_exists(override_path):
+        _run_step(f"clearing {override_path}", f"echo '' | sudo tee {override_path} >/dev/null")
+    if insmod_done and path_exists("/sys/module/nvidia_rs"):
+        if _run_step("rmmod nvidia_rs", "sudo rmmod nvidia_rs") and path_exists("/sys/module/nvidia_rs"):
+            errors.append("rmmod nvidia_rs left /sys/module/nvidia_rs loaded")
+    return errors
 
 
 def main() -> int:
@@ -107,35 +170,41 @@ def main() -> int:
 
     # 2. Bind 0000:b3:00.0 to nvidia_rs and run the EXACT same binary in private mount namespace
     print(f"=== Running parity suite on RUST nvidia_rs ({RUST_BDF}) ===")
-    dmesg_ts = sh("sudo dmesg | awk 'END { if (match($0, /^\\[[ ]*([0-9]+\\.[0-9]+)\\]/, m)) print m[1]; else print 0 }'").stdout.strip()
+    dmesg_ts = last_dmesg_timestamp(sh("sudo dmesg").stdout)
     if Path(f"/sys/bus/pci/devices/{RUST_BDF}/driver").exists():
         sh(f"sudo python3 {ROOT}/tools/gpu_binding.py release {RUST_BDF}")
-    sh(f"sudo insmod {ROOT}/kernel-open/nvidia_rs.ko pci_target={RUST_BDF} runtime_engines=1")
-    if not Path(f"/sys/bus/pci/devices/{RUST_BDF}/driver").exists():
-        sh(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{RUST_BDF}/driver_override >/dev/null")
-        sh(f"echo {RUST_BDF} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")
-
     strace_out = OUT_DIR / "dual-gpu-parity.strace"
     dmesg_out = OUT_DIR / "dual-gpu-parity.dmesg"
-    t1 = time.monotonic()
-    rust_proc = sh(
-        f"sudo timeout -k 5 45 python3 {ROOT}/tools/rmapi_namespace_launcher.py "
-        f"--gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0={RUST_BDF} "
-        f"--strace-out {strace_out} -- {SUITE_BIN} {CUBIN} {RUST_BDF}",
-        check=False,
-        timeout=60,
-    )
-    rust_ms = round((time.monotonic() - t1) * 1000.0, 1)
+    insmod_done = False
+    rust_proc = None
+    rust_ms = 0.0
+    cleanup_errors: list[str] = []
+    try:
+        sh(f"sudo insmod {ROOT}/kernel-open/nvidia_rs.ko pci_target={RUST_BDF} runtime_engines=1")
+        insmod_done = True
+        if not Path(f"/sys/bus/pci/devices/{RUST_BDF}/driver").exists():
+            sh(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{RUST_BDF}/driver_override >/dev/null")
+            sh(f"echo {RUST_BDF} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")
 
-    # Unbind before rmmod
-    sh(f"echo {RUST_BDF} | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null")
-    sh(f"echo '' | sudo tee /sys/bus/pci/devices/{RUST_BDF}/driver_override >/dev/null")
-    sh("sudo rmmod nvidia_rs")
+        t1 = time.monotonic()
+        rust_proc = sh(
+            f"sudo timeout -k 5 45 python3 {ROOT}/tools/rmapi_namespace_launcher.py "
+            f"--gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0={RUST_BDF} "
+            f"--strace-out {strace_out} -- {SUITE_BIN} {CUBIN} {RUST_BDF}",
+            check=False,
+            timeout=60,
+        )
+        rust_ms = round((time.monotonic() - t1) * 1000.0, 1)
+    finally:
+        # Always attempt every cleanup step even if bind or the workload raised,
+        # record any failures, and persist DIRTY_SENTINEL before any setup error propagates.
+        cleanup_errors = teardown_nvidia_rs(RUST_BDF, insmod_done)
+        if cleanup_errors:
+            DIRTY_SENTINEL.parent.mkdir(parents=True, exist_ok=True)
+            DIRTY_SENTINEL.write_text(current_boot_id() + "\n")
 
-    dmesg_text = sh(
-        f"sudo dmesg | awk -v ts='{dmesg_ts}' '{{ if (match($0, /^\\[[ ]*([0-9]+\\.[0-9]+)\\]/, m) && (m[1] + 0) > (ts + 0)) print }}' "
-        f"| grep -E 'nvidia_rs|{RUST_BDF}' || true"
-    ).stdout
+    cleanup_ok = len(cleanup_errors) == 0
+    dmesg_text = filter_dmesg_since(sh("sudo dmesg").stdout, dmesg_ts, RUST_BDF)
     dmesg_out.write_text(dmesg_text)
 
     clean_unload = "4752001a 00000000" in dmesg_text
@@ -144,38 +213,59 @@ def main() -> int:
         if not clean_unload:
             DIRTY_SENTINEL.write_text(current_boot_id() + "\n")
             print(f"NOTE: clean GR unload marker not seen (marked {DIRTY_SENTINEL}); keeping {RUST_BDF} unbound from stock nvidia.")
+        if not cleanup_ok:
+            print(f"ERROR: nvidia_rs teardown failed: {'; '.join(cleanup_errors)}")
     else:
-        if not clean_unload:
+        if not clean_unload or not cleanup_ok:
             DIRTY_SENTINEL.write_text(current_boot_id() + "\n")
-            print("UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) NOT observed!")
+            if not clean_unload:
+                print("UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) NOT observed!")
+            if not cleanup_ok:
+                print(f"UNSAFE TO REBIND STOCK NVIDIA: teardown failed: {'; '.join(cleanup_errors)}")
             print(f"Marked {DIRTY_SENTINEL}; reboot before rebinding stock nvidia. See {dmesg_out}")
             return 2
         sh(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {RUST_BDF}")
         post_base_out = sh(f"timeout 20 {ROOT}/target/hardware-hello/native-hello {CUBIN} {RUST_BDF} 317866785").stdout.strip()
     taint_after, healthy_after = check_health()
+    no_new_oops = not has_new_oops_taint(taint_before, taint_after)
 
     print(f"rust  rc={rust_proc.returncode} ({rust_ms} ms)")
     if rust_proc.stderr.strip():
         print("RUST STDERR:", rust_proc.stderr.strip())
-    rust_json = parse_last_json(rust_proc.stdout) if "{" in rust_proc.stdout else {"passed": False, "raw": rust_proc.stdout[-500:]}
+    try:
+        rust_json = parse_last_json(rust_proc.stdout)
+    except ValueError:
+        rust_json = {"passed": False, "raw": rust_proc.stdout[-500:]}
     diffs = diff_dicts(stock_json, rust_json)
 
     report = {
-        "passed": (stock_proc.returncode == 0 and rust_proc.returncode == 0 and len(diffs) == 0 and clean_unload and healthy_after),
+        "passed": (
+            stock_proc.returncode == 0
+            and rust_proc.returncode == 0
+            and len(diffs) == 0
+            and clean_unload
+            and cleanup_ok
+            and healthy_after
+            and no_new_oops
+        ),
         "stock_bdf": STOCK_BDF,
         "rust_bdf": RUST_BDF,
         "no_rebind": args.no_rebind,
         "stock_ms": stock_ms,
         "rust_ms": rust_ms,
         "clean_unload": clean_unload,
+        "cleanup_ok": cleanup_ok,
+        "cleanup_errors": cleanup_errors,
         "taint_before": taint_before,
         "taint_after": taint_after,
+        "no_new_oops": no_new_oops,
         "healthy_after": healthy_after,
         "post_run_baseline": post_base_out,
         "stock_result": stock_json,
         "rust_result": rust_json,
         "diffs": diffs,
     }
+    REPORT_OUT.parent.mkdir(parents=True, exist_ok=True)
     REPORT_OUT.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({"passed": report["passed"], "stock_ms": stock_ms, "rust_ms": rust_ms, "diff_count": len(diffs), "diffs": diffs}, indent=2))
     return 0 if report["passed"] else 1

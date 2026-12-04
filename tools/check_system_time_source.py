@@ -1,17 +1,48 @@
 #!/usr/bin/env python3
 """Compare unchanged shipped OS time conversion with the Linux adapter body."""
-import hashlib,json,subprocess
+import hashlib
+import json
+import os
+import subprocess
 from pathlib import Path
-R=Path(__file__).resolve().parents[1]
-original=Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/os-interface.c')
-replacement=R/'kernel-open/nvidia/clock_adapter.c'
-def body(text,signature):
-    start=text.index(signature);pos=text.index('{',start);depth=0
-    for end in range(pos,len(text)):
-        depth+=(text[end]=='{')-(text[end]=='}')
-        if depth==0:return text[start:end+1]
+
+R = Path(__file__).resolve().parents[1]
+REPLACEMENT = R / "kernel-open/nvidia/clock_adapter.c"
+
+
+def resolve_original_os_interface():
+    candidates = []
+    if os.environ.get("NV_RS_KERNEL_SRC"):
+        candidates.append(Path(os.environ["NV_RS_KERNEL_SRC"]) / "nvidia/os-interface.c")
+    if os.environ.get("NV_RS_ANALYSIS_ROOT"):
+        candidates.append(
+            Path(os.environ["NV_RS_ANALYSIS_ROOT"]) / "extracted/kernel/nvidia/os-interface.c"
+        )
+    candidates.extend([
+        Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/os-interface.c"),
+        Path("/usr/src/nvidia-580.178.04/nvidia/os-interface.c"),
+        Path("/usr/src/nvidia-srv-580.178.04/nvidia/os-interface.c"),
+    ])
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise SystemExit(
+        "Unable to locate nvidia/os-interface.c; set NV_RS_KERNEL_SRC or NV_RS_ANALYSIS_ROOT."
+    )
+
+
+def body(text, signature):
+    start = text.index(signature)
+    pos = text.index("{", start)
+    depth = 0
+    for end in range(pos, len(text)):
+        depth += (text[end] == "{") - (text[end] == "}")
+        if depth == 0:
+            return text[start:end + 1]
     raise ValueError(signature)
-prologue='''#include <stdint.h>
+
+
+PROLOGUE = '''#include <stdint.h>
 #include <stdio.h>
 #include <assert.h>
 typedef uint32_t u32;
@@ -24,7 +55,8 @@ struct timespec64 { int64_t tv_sec; long tv_nsec; };
 static struct timespec64 clock_value;
 static void ktime_get_real_ts64(struct timespec64 *out) { *out=clock_value; }
 '''
-epilogue='''
+
+EPILOGUE = '''
 int main(void) {
  int64_t seconds[]={0,1,-1,INT32_MAX,UINT32_MAX,INT64_C(4294967296),INT64_MAX};
  long nanoseconds[]={0,1,999,1000,999999999};
@@ -42,10 +74,42 @@ int main(void) {
  printf("%u\\n",count);
 }
 '''
-out=R/'target/system-time-source';out.mkdir(parents=True,exist_ok=True)
-c=out/'original-and-replacement.c';exe=out/'comparison'
-c.write_text(prologue+body(original.read_text(),'NV_STATUS NV_API_CALL os_get_system_time(')+'\n'+body(replacement.read_text(),'void nv_rs_clock_system_time(')+epilogue)
-subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',str(c),'-o',str(exe)],check=True)
-cases=int(subprocess.check_output([str(exe)],text=True));assert cases==35
-report={'passed':True,'cases':cases,'source_sha256':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in [original,replacement]},'scope':'Unchanged original and adapter conversion bodies compiled with the same scripted ktime_get_real_ts64. Includes negative/wrapping seconds and microsecond truncation. Does not compare simultaneous live wall-clock samples.'}
-(R/'reports/system-time-source.json').write_text(json.dumps(report,indent=2)+'\n');print(cases,'original/adapter system-time conversion cases')
+
+
+def main():
+    original = resolve_original_os_interface()
+    out = R / "target/system-time-source"
+    out.mkdir(parents=True, exist_ok=True)
+    c = out / "original-and-replacement.c"
+    exe = out / "comparison"
+    c.write_text(
+        PROLOGUE
+        + body(original.read_text(), "NV_STATUS NV_API_CALL os_get_system_time(")
+        + "\n"
+        + body(REPLACEMENT.read_text(), "void nv_rs_clock_system_time(")
+        + EPILOGUE
+    )
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)], check=True)
+    cases = int(subprocess.check_output([str(exe)], text=True))
+    if cases != 35:
+        raise SystemExit(f"expected 35 system-time comparison cases, got {cases}")
+    report = {
+        "passed": True,
+        "cases": cases,
+        "source_sha256": {
+            str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in [original, REPLACEMENT]
+        },
+        "scope": (
+            "Unchanged original and adapter conversion bodies compiled with the same scripted "
+            "ktime_get_real_ts64. Includes negative/wrapping seconds and microsecond truncation. "
+            "Does not compare simultaneous live wall-clock samples."
+        ),
+    }
+    report_path = R / "reports/system-time-source.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report, indent=2) + "\n")
+    print(cases, "original/adapter system-time conversion cases")
+
+
+if __name__ == "__main__":
+    main()

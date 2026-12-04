@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head GPU performance benchmark suite (proprietary nvidia.ko vs QuixiAI/nvdriver).
+"""Head-to-head GPU performance benchmark suite (proprietary nvidia.ko vs nvdriver/nvdriver).
 
 Measures:
   1. HBM2 Device-to-Device bandwidth (cuMemcpyDtoD 512 MiB) & PyTorch STREAM Triad (GB/s)
@@ -16,10 +16,42 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+from pathlib import Path
 import subprocess
 import time
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover - allows offline helper imports without torch
+    torch = None  # type: ignore[assignment]
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _pick_path(env_var: str, rel_path: str) -> Path:
+    override = os.environ.get(env_var)
+    if override:
+        return Path(override).resolve()
+    local = REPO_ROOT / rel_path
+    if local.exists():
+        return local
+    vm_path = Path("/repo") / rel_path
+    if vm_path.exists():
+        return vm_path
+    return local
+
+
+def resolve_llama_paths() -> tuple[Path, Path, str]:
+    bin_path = _pick_path("LLAMA_BENCH", "target/llama.cpp/build/bin/llama-bench")
+    model_path = _pick_path("LLAMA_MODEL", "target/models/smollm2-135m-instruct-q4_k_m.gguf")
+    cuda_lib = os.environ.get("CUDA_LIB_DIR", "/usr/local/cuda-12.9/lib64")
+    ld_parts = [str(bin_path.parent)]
+    if cuda_lib and Path(cuda_lib).is_dir():
+        ld_parts.append(cuda_lib)
+    elif cuda_lib:
+        ld_parts.append(cuda_lib)
+    return bin_path, model_path, ":".join(ld_parts)
 
 
 def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
@@ -34,11 +66,35 @@ def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
         fn()
     end.record()
     torch.cuda.synchronize()
-    return (start.elapsed_time(end) / 1000.0) / iters
+    return max((start.elapsed_time(end) / 1000.0) / iters, 1e-12)
+
+
+def _configure_libcuda(cuda: ctypes.CDLL) -> None:
+    c_devptr = ctypes.c_uint64
+    cuda.cuMemAlloc_v2.argtypes = [ctypes.POINTER(c_devptr), ctypes.c_size_t]
+    cuda.cuMemAlloc_v2.restype = ctypes.c_int
+    cuda.cuMemAllocHost_v2.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+    cuda.cuMemAllocHost_v2.restype = ctypes.c_int
+    cuda.cuMemsetD32_v2.argtypes = [c_devptr, ctypes.c_uint32, ctypes.c_size_t]
+    cuda.cuMemsetD32_v2.restype = ctypes.c_int
+    cuda.cuMemcpyDtoD_v2.argtypes = [c_devptr, c_devptr, ctypes.c_size_t]
+    cuda.cuMemcpyDtoD_v2.restype = ctypes.c_int
+    cuda.cuMemcpyHtoD_v2.argtypes = [c_devptr, ctypes.c_void_p, ctypes.c_size_t]
+    cuda.cuMemcpyHtoD_v2.restype = ctypes.c_int
+    cuda.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, c_devptr, ctypes.c_size_t]
+    cuda.cuMemcpyDtoH_v2.restype = ctypes.c_int
+    cuda.cuCtxSynchronize.argtypes = []
+    cuda.cuCtxSynchronize.restype = ctypes.c_int
+    cuda.cuMemFreeHost.argtypes = [ctypes.c_void_p]
+    cuda.cuMemFreeHost.restype = ctypes.c_int
+    cuda.cuMemFree_v2.argtypes = [c_devptr]
+    cuda.cuMemFree_v2.restype = ctypes.c_int
 
 
 def bench_pcie_and_d2d() -> dict:
     cuda = ctypes.CDLL("libcuda.so.1")
+    _configure_libcuda(cuda)
+
     def chk(rc, msg):
         if rc != 0:
             raise RuntimeError(f"{msg} failed: {rc}")
@@ -50,50 +106,54 @@ def bench_pcie_and_d2d() -> dict:
     d_a = ctypes.c_uint64(0)
     d_b = ctypes.c_uint64(0)
     h_pinned = ctypes.c_void_p(0)
-    chk(cuda.cuMemAlloc_v2(ctypes.byref(d_a), ctypes.c_size_t(d2d_bytes)), "alloc d_a")
-    chk(cuda.cuMemAlloc_v2(ctypes.byref(d_b), ctypes.c_size_t(d2d_bytes)), "alloc d_b")
-    chk(cuda.cuMemAllocHost_v2(ctypes.byref(h_pinned), ctypes.c_size_t(pcie_bytes)), "alloc host")
-    chk(cuda.cuMemsetD32_v2(d_a, ctypes.c_uint32(0x12345678), ctypes.c_size_t(d2d_bytes // 4)), "memset")
-    chk(cuda.cuCtxSynchronize(), "sync")
+    try:
+        chk(cuda.cuMemAlloc_v2(ctypes.byref(d_a), ctypes.c_size_t(d2d_bytes)), "alloc d_a")
+        chk(cuda.cuMemAlloc_v2(ctypes.byref(d_b), ctypes.c_size_t(d2d_bytes)), "alloc d_b")
+        chk(cuda.cuMemAllocHost_v2(ctypes.byref(h_pinned), ctypes.c_size_t(pcie_bytes)), "alloc host")
+        chk(cuda.cuMemsetD32_v2(d_a, ctypes.c_uint32(0x12345678), ctypes.c_size_t(d2d_bytes // 4)), "memset")
+        chk(cuda.cuCtxSynchronize(), "sync")
 
-    # D2D (read + write = 2 * d2d_bytes of HBM traffic)
-    for _ in range(3):
-        chk(cuda.cuMemcpyDtoD_v2(d_b, d_a, ctypes.c_size_t(d2d_bytes)), "d2d warmup")
-    chk(cuda.cuCtxSynchronize(), "sync")
-    iters_d2d = 20
-    t0 = time.perf_counter()
-    for _ in range(iters_d2d):
-        chk(cuda.cuMemcpyDtoD_v2(d_b, d_a, ctypes.c_size_t(d2d_bytes)), "d2d")
-    chk(cuda.cuCtxSynchronize(), "sync")
-    dt_d2d = (time.perf_counter() - t0) / iters_d2d
-    d2d_gbps = (2.0 * d2d_bytes) / dt_d2d / 1e9
+        # D2D (read + write = 2 * d2d_bytes of HBM traffic)
+        for _ in range(3):
+            chk(cuda.cuMemcpyDtoD_v2(d_b, d_a, ctypes.c_size_t(d2d_bytes)), "d2d warmup")
+        chk(cuda.cuCtxSynchronize(), "sync")
+        iters_d2d = 20
+        t0 = time.perf_counter()
+        for _ in range(iters_d2d):
+            chk(cuda.cuMemcpyDtoD_v2(d_b, d_a, ctypes.c_size_t(d2d_bytes)), "d2d")
+        chk(cuda.cuCtxSynchronize(), "sync")
+        dt_d2d = max((time.perf_counter() - t0) / iters_d2d, 1e-12)
+        d2d_gbps = (2.0 * d2d_bytes) / dt_d2d / 1e9
 
-    # H2D
-    for _ in range(2):
-        chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, ctypes.c_size_t(pcie_bytes)), "h2d warmup")
-    chk(cuda.cuCtxSynchronize(), "sync")
-    iters_pcie = 10
-    t0 = time.perf_counter()
-    for _ in range(iters_pcie):
-        chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, ctypes.c_size_t(pcie_bytes)), "h2d")
-    chk(cuda.cuCtxSynchronize(), "sync")
-    dt_h2d = (time.perf_counter() - t0) / iters_pcie
-    h2d_gbps = pcie_bytes / dt_h2d / 1e9
+        # H2D
+        for _ in range(2):
+            chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, ctypes.c_size_t(pcie_bytes)), "h2d warmup")
+        chk(cuda.cuCtxSynchronize(), "sync")
+        iters_pcie = 10
+        t0 = time.perf_counter()
+        for _ in range(iters_pcie):
+            chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, ctypes.c_size_t(pcie_bytes)), "h2d")
+        chk(cuda.cuCtxSynchronize(), "sync")
+        dt_h2d = max((time.perf_counter() - t0) / iters_pcie, 1e-12)
+        h2d_gbps = pcie_bytes / dt_h2d / 1e9
 
-    # D2H
-    for _ in range(2):
-        chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, ctypes.c_size_t(pcie_bytes)), "d2h warmup")
-    chk(cuda.cuCtxSynchronize(), "sync")
-    t0 = time.perf_counter()
-    for _ in range(iters_pcie):
-        chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, ctypes.c_size_t(pcie_bytes)), "d2h")
-    chk(cuda.cuCtxSynchronize(), "sync")
-    dt_d2h = (time.perf_counter() - t0) / iters_pcie
-    d2h_gbps = pcie_bytes / dt_d2h / 1e9
-
-    cuda.cuMemFreeHost(h_pinned)
-    cuda.cuMemFree_v2(d_b)
-    cuda.cuMemFree_v2(d_a)
+        # D2H
+        for _ in range(2):
+            chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, ctypes.c_size_t(pcie_bytes)), "d2h warmup")
+        chk(cuda.cuCtxSynchronize(), "sync")
+        t0 = time.perf_counter()
+        for _ in range(iters_pcie):
+            chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, ctypes.c_size_t(pcie_bytes)), "d2h")
+        chk(cuda.cuCtxSynchronize(), "sync")
+        dt_d2h = max((time.perf_counter() - t0) / iters_pcie, 1e-12)
+        d2h_gbps = pcie_bytes / dt_d2h / 1e9
+    finally:
+        if h_pinned.value:
+            cuda.cuMemFreeHost(h_pinned)
+        if d_b.value:
+            cuda.cuMemFree_v2(d_b)
+        if d_a.value:
+            cuda.cuMemFree_v2(d_a)
     return {
         "hbm_d2d_gbps": round(d2d_gbps, 2),
         "pcie_h2d_gbps": round(h2d_gbps, 2),
@@ -190,12 +250,15 @@ def bench_pytorch() -> dict:
 
 
 def bench_llama_cpp() -> dict:
-    bin_path = "/repo/target/llama.cpp/build/bin/llama-bench"
-    model_path = "/repo/target/models/smollm2-135m-instruct-q4_k_m.gguf"
+    bin_path, model_path, ld = resolve_llama_paths()
+    if not bin_path.is_file() or not model_path.is_file():
+        missing = str(bin_path) if not bin_path.is_file() else str(model_path)
+        if os.environ.get("LLAMA_REQUIRED", "").strip() in ("1", "true", "yes"):
+            raise FileNotFoundError(f"llama.cpp benchmark asset missing: {missing}")
+        return {"llama_skipped": f"missing {missing}"}
     env = os.environ.copy()
-    ld = "/repo/target/llama.cpp/build/bin:/usr/local/cuda-12.9/lib64"
     env["LD_LIBRARY_PATH"] = ld + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-    cmd = [bin_path, "-m", model_path, "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
+    cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed rc={proc.returncode}: {proc.stderr[-500:]}")
@@ -210,6 +273,12 @@ def bench_llama_cpp() -> dict:
 
 
 def main() -> int:
+    if torch is None:
+        print(json.dumps({"passed": False, "error": "PyTorch is not installed"}))
+        return 1
+    if torch.cuda.device_count() < 1:
+        print(json.dumps({"passed": False, "error": "no CUDA GPUs detected"}))
+        return 1
     name = torch.cuda.get_device_name(0)
     # Force CUDA primary context creation before direct libcuda calls.
     _init = torch.empty(1, device="cuda:0")

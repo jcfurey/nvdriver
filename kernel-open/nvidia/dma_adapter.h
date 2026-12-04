@@ -55,6 +55,11 @@ int nv_rs_dma_read_word(struct nv_rs_dma_context *, const struct nv_rs_dma_backi
                         const struct nv_rs_dma_mapping *, u64 offset, u32 *value);
 int nv_rs_dma_write_word(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,
                          const struct nv_rs_dma_mapping *, u64 offset, u32 value);
+/* Returns the direct kernel virtual address and byte size of a mapped coherent
+ * backing for lockless ring-buffer polling (e.g. GSP CMDQ/MSGQ). Caller must
+ * clear its cached pointer before unmapping or releasing the backing. */
+int nv_rs_dma_cpu_ptr(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,
+                      const struct nv_rs_dma_mapping *, void **cpu_out, u64 *bytes_out);
 /* Full system-memory publication fence; not a GPU cache/TLB invalidation. */
 int nv_rs_dma_flush_sysmem(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *);
 #endif

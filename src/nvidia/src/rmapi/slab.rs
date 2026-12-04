@@ -151,6 +151,8 @@ pub type DefaultAlloc = NoAlloc;
 /// Growable slot table with optional compile-time cap (`CAP == 0` means unbounded).
 pub struct Slab<T, const CAP: usize = 0, A: RmAlloc = DefaultAlloc> {
     slots: A::Slots<T>,
+    /// Next slot index likely to be free (O(1) allocation when removals use `clear_slot`).
+    free_hint: usize,
 }
 
 impl<T, const CAP: usize, A: RmAlloc> Default for Slab<T, CAP, A> {
@@ -163,6 +165,7 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     pub const fn new() -> Self {
         Self {
             slots: A::Slots::<T>::EMPTY,
+            free_hint: 0,
         }
     }
 
@@ -223,10 +226,53 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     /// Returns the index of a free (`None`) slot, growing the backing slab if needed.
     /// Returns `None` if `CAP != 0` is reached or memory allocation fails.
     pub fn alloc_slot(&mut self) -> Option<usize> {
-        if let Some(pos) = self.slots.as_slice().iter().position(Option::is_none) {
-            return Some(pos);
+        let len = self.slots.as_slice().len();
+        let hint = self.free_hint.min(len);
+        if let Some(rel) = self.slots.as_slice()[hint..]
+            .iter()
+            .position(Option::is_none)
+        {
+            let idx = hint + rel;
+            self.free_hint = idx + 1;
+            return Some(idx);
         }
-        if CAP != 0 && self.slots.as_slice().len() >= CAP {
+        if CAP == 0 || len < CAP {
+            if let Some(idx) = self.slots.push_none() {
+                self.free_hint = idx + 1;
+                return Some(idx);
+            }
+        }
+        if hint > 0 {
+            if let Some(idx) = self.slots.as_slice()[..hint]
+                .iter()
+                .position(Option::is_none)
+            {
+                self.free_hint = idx + 1;
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Removes and returns the value at `idx`, updating the O(1) free-slot hint.
+    #[inline]
+    pub fn clear_slot(&mut self, idx: usize) -> Option<T> {
+        let taken = self.slots.as_mut_slice().get_mut(idx)?.take();
+        if taken.is_some() && idx < self.free_hint {
+            self.free_hint = idx;
+        }
+        taken
+    }
+
+    /// Like `alloc_slot`, but begins searching for a free (`None`) slot at `start_hint`
+    /// so multi-segment allocations avoid quadratic rescans over already-filled slots.
+    pub fn alloc_slot_from(&mut self, start_hint: usize) -> Option<usize> {
+        let slice = self.slots.as_slice();
+        let start = start_hint.min(slice.len());
+        if let Some(rel) = slice[start..].iter().position(Option::is_none) {
+            return Some(start + rel);
+        }
+        if CAP != 0 && slice.len() >= CAP {
             return None;
         }
         self.slots.push_none()
@@ -361,5 +407,125 @@ impl<T, A: RmAlloc> IndexMut<usize> for DynVec<T, A> {
     #[inline]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         &mut self.items.as_mut_slice()[index]
+    }
+}
+
+/// Number of hash buckets for [`HandleIndex`] (power of two; 16 KiB lazily heap-allocated).
+const HANDLE_INDEX_BUCKETS: usize = 4096;
+
+/// O(1) chained hash index mapping `(u32, u32) -> slab_slot`, backed by two lazily-allocated
+/// [`DynVec`] tables. Zero stack footprint, zero changes to stored entry structs, and seamless
+/// fallback to linear scan if allocation fails.
+pub struct HandleIndex<A: RmAlloc = DefaultAlloc> {
+    buckets: DynVec<u32, A>,
+    next: DynVec<u32, A>,
+    disabled: bool,
+}
+
+impl<A: RmAlloc> Default for HandleIndex<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: RmAlloc> HandleIndex<A> {
+    pub const fn new() -> Self {
+        Self {
+            buckets: DynVec::new(),
+            next: DynVec::new(),
+            disabled: false,
+        }
+    }
+
+    #[inline(always)]
+    fn bucket(k0: u32, k1: u32) -> usize {
+        let h = k0
+            .wrapping_mul(0x9e37_79b1)
+            .wrapping_add(k1.wrapping_mul(0x85eb_ca77));
+        ((h ^ (h >> 16)) as usize) & (HANDLE_INDEX_BUCKETS - 1)
+    }
+
+    /// Returns `true` when the index is populated and authoritative for all live entries.
+    #[inline(always)]
+    pub fn is_active(&self) -> bool {
+        !self.disabled && self.buckets.len() == HANDLE_INDEX_BUCKETS
+    }
+
+    /// Inserts `slot` under key `(k0, k1)`. On OOM, disables the index so callers fall back
+    /// cleanly to scanning the backing `Slab`.
+    pub fn insert(&mut self, k0: u32, k1: u32, slot: usize) {
+        if self.disabled {
+            return;
+        }
+        if self.buckets.is_empty() {
+            for _ in 0..HANDLE_INDEX_BUCKETS {
+                if !self.buckets.try_push(0) {
+                    self.disabled = true;
+                    return;
+                }
+            }
+        }
+        while self.next.len() <= slot {
+            if !self.next.try_push(0) {
+                self.disabled = true;
+                return;
+            }
+        }
+        let b = Self::bucket(k0, k1);
+        let head = self.buckets[b];
+        self.next[slot] = head;
+        self.buckets[b] = (slot as u32) + 1;
+    }
+
+    /// Unlinks `slot` from bucket `(k0, k1)`.
+    pub fn remove(&mut self, k0: u32, k1: u32, slot: usize) {
+        if !self.is_active() || slot >= self.next.len() {
+            return;
+        }
+        let b = Self::bucket(k0, k1);
+        let target = (slot as u32) + 1;
+        let head = self.buckets[b];
+        if head == target {
+            self.buckets[b] = self.next[slot];
+            self.next[slot] = 0;
+            return;
+        }
+        let mut cur = head;
+        let mut guard = self.next.len() + 1;
+        while cur != 0 && guard > 0 {
+            guard -= 1;
+            let idx = (cur - 1) as usize;
+            if idx >= self.next.len() {
+                break;
+            }
+            let nxt = self.next[idx];
+            if nxt == target {
+                self.next[idx] = self.next[slot];
+                self.next[slot] = 0;
+                return;
+            }
+            cur = nxt;
+        }
+    }
+
+    /// Walks the chain for `(k0, k1)` and returns the first slot where `matches(slot)` is true.
+    /// Caller must check `self.is_active()` first (or fall back to linear scan when inactive).
+    #[inline]
+    pub fn find(&self, k0: u32, k1: u32, mut matches: impl FnMut(usize) -> bool) -> Option<usize> {
+        let b = Self::bucket(k0, k1);
+        let mut cur = self.buckets[b];
+        let mut guard = self.next.len() + 1;
+        while cur != 0 && guard > 0 {
+            guard -= 1;
+            let slot = (cur - 1) as usize;
+            if matches(slot) {
+                return Some(slot);
+            }
+            if slot >= self.next.len() {
+                break;
+            }
+            cur = self.next[slot];
+        }
+        None
     }
 }

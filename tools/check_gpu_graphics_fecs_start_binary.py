@@ -41,9 +41,15 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-ARGUMENTS = sys.argv[1:]
+from _gpu_graphics_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
+ARGUMENTS = list(sys.argv[1:])
+_saved_argv = list(sys.argv)
 sys.argv = sys.argv[:1]
-import check_gpu_graphics_level_binary as lv  # noqa: E402
+try:
+    import check_gpu_graphics_level_binary as lv  # noqa: E402
+finally:
+    sys.argv = _saved_argv
 from unicorn import UcError  # noqa: E402
 
 h = lv.h
@@ -88,7 +94,7 @@ def kept(events):
 
 def prepare(case):
     block = h.prepare(case)
-    assert h.call("_nv044445rm", GPU, MEMSYS) & 0xffffffff == 0
+    require(h.call("_nv044445rm", GPU, MEMSYS) & 0xffffffff == 0, "_nv044445rm failed")
     for offset, value in case.get("dwords", {}).items():
         h.wd(GPU + offset, value)
     h.cpu.mem_write(PGCTRL, bytes(0x2000))
@@ -176,12 +182,12 @@ def discovery_cases(random):
     ready = {0x409800: [0] * 7 + [1] + [0] * 9 + [0x111800] + [0] * 3 + [0xf0c00]
              + [0] * 3 + [0xb300] + [0] * 7 + [0x140e00]}
     status, events = discover("traced", reads=ready)
-    assert status == "0", status
+    require(status == "0", status)
     registers = [event for event in events if event[0] in "rw" and event[1] == ":"]
     traced = transcript_tokens()
     for position, (mine, theirs) in enumerate(zip(registers, traced)):
-        assert mine == theirs, (position, mine, theirs)
-    assert len(registers) == len(traced), (len(registers), len(traced))
+        require(mine == theirs, (position, mine, theirs))
+    require(len(registers) == len(traced), (len(registers), len(traced)))
     quick = {0x409800: [1, 0x111800, 0xf0c00, 0xb300, 0x140e00]}
     discover("quick", reads=quick)
     discover("discovered", reads=quick, grinfo={0x154: 0x111800})
@@ -298,7 +304,7 @@ def unload_pairs(random):
             rows.append(f"U|{number}|{flags:x}|{running:x}|{discovered:x}|{status:x}|"
                         f"{h.b(h.q(GR + 0x15e8) + 0x1f8):x} {h.d(block + 0x154):x}|"
                         + " ".join(events))
-        assert seen[0] == seen[1], number
+        require(seen[0] == seen[1], number)
 
 
 def stages():
@@ -361,9 +367,12 @@ def control_object():
     h.wq(GPU + 0x2120, lv.PMU)
     for offset in (0x11b8, 0x11c0, 0x11c8, 0x11d0, 0x11d8, 0x11e0):
         h.wq(LPWR + offset, 0)
-    assert h.call("_nv021616rm", GPU, LPWR) & 0xffffffff == 0 and h.q(LPWR + 0x11c0) == lv.PG
+    require(
+        h.call("_nv021616rm", GPU, LPWR) & 0xffffffff == 0 and h.q(LPWR + 0x11c0) == lv.PG,
+        "_nv021616rm failed",
+    )
     words = [h.d(lv.PG + offset) for offset in (0xe0, 0x1820, 0x1824, 0x1828, 0x182c)]
-    assert not any(words), words
+    require(not any(words), words)
     return "%s %x %x" % (" ".join(f"{word:x}" for word in words), h.b(LPWR + 0x27c),
                          h.b(LPWR + 0x248))
 
@@ -372,7 +381,7 @@ def constants():
     control = control_object()
     case = h.default_load()
     block = prepare(case)
-    assert h.function_at(h.q(GR + 0x530)) == "_nv032302rm"
+    require(h.function_at(h.q(GR + 0x530)) == "_nv032302rm", "unexpected GR+0x530")
     fifo = h.q(GPU + 0x22d0)
     words = " ".join(f"{offset:x}={h.d(block + offset):x}"
                      for offset in (0, 4, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c,
@@ -392,7 +401,8 @@ def constants():
                                   h.function_at(h.q(fifo + 0x170)))) + f"|{control}")
 
 
-def main():
+def main(check=False):
+    rows.clear()
     random = h.Random(0x33633)
     constants()
     subcontext_counts(random)
@@ -401,8 +411,7 @@ def main():
     unload_pairs(random)
     oracle = "\n".join(rows) + "\n"
     path = ROOT / "target/gpu-stage/original-graphics-fecs-start.txt"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(oracle)
+    write_or_check_text(path, oracle, check=check)
     kinds = {}
     for row in rows:
         kinds[row.split("|")[0]] = kinds.get(row.split("|")[0], 0) + 1
@@ -434,11 +443,15 @@ def main():
         "oracle_sha256": hashlib.sha256(oracle.encode()).hexdigest(),
         "transcript_lines": [list(pair) for pair in TRANSCRIPT_RANGES],
         "scope": "Original instructions in emulator memory. No hardware executed."}
-    (ROOT / "reports/gpu-graphics-fecs-start-original.json").write_text(
-        json.dumps(report, indent=1) + "\n")
+    write_or_check_json(
+        ROOT / "reports/gpu-graphics-fecs-start-original.json",
+        report,
+        check=check,
+        normalize_original_basename=True,
+    )
     print(f"{len(rows)} original rows {kinds}")
     print(report["oracle_sha256"])
 
 
 if __name__ == "__main__":
-    main()
+    main(check="--check" in ARGUMENTS)

@@ -1,0 +1,81 @@
+diff --git a/src/nvidia/kernel/gp107_gr.rs b/src/nvidia/kernel/gp107_gr.rs
+index 0d35b24e..c1c95eb4 100644
+--- a/src/nvidia/kernel/gp107_gr.rs
++++ b/src/nvidia/kernel/gp107_gr.rs
+@@ -561,10 +561,14 @@ impl GoldenInit {
+         let result = (|| {
+             let (records, _) = self.bundles.bytes().as_chunks::<8>();
+             let mut previous = None;
+-            let mut snapshot_armed = p104_snapshot_target(guard);
++            let p104 = p104_snapshot_target(guard);
++            let mut snapshot_armed = p104;
+             for (index, record) in records.iter().enumerate() {
+                 let address = word(&record[..4]);
+                 let data = word(&record[4..]);
++                if p104 && (index, address, data) == (0x11, 0x1e100, 1) {
++                    wait_p104_before_go_idle(guard)?;
++                }
+                 if previous != Some(data) {
+                     guard.write(0x400204, data)?;
+                     previous = Some(data);
+@@ -613,6 +617,60 @@ impl GoldenInit {
+     }
+ }
+
++/// Diagnostic idle check before submitting the first GP104 GO_IDLE bundle.
++/// Refresh FIFO engine status through GR_ACTIVITY, as Nouveau v6.8 does
++/// in gf100_gr_wait_idle, and use gk104_engn_chsw's BUSY && CHSW predicate.
++#[inline(never)]
++fn wait_p104_before_go_idle(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
++    let mut clock = LinuxClock;
++    let start = clock.monotonic_ns();
++    let mut seen = 0;
++    loop {
++        let words = [
++            trace_read(guard, GR_ACTIVITY),
++            trace_read(guard, 0x200),
++            trace_read(guard, FIFO_ENGINE_STATUS),
++            trace_read(guard, GR_STATUS),
++        ];
++        let elapsed_ns = clock.monotonic_ns().wrapping_sub(start);
++        let (disposition, result) = match words {
++            [Some(_), Some(enable), Some(engine), Some(gr)] => {
++                if enable & 0x1000 == 0 {
++                    (3, Err(-5))
++                } else {
++                    let gr_busy = gr & 1 != 0;
++                    let ctxsw = engine & 0x8000_8000 == 0x8000_8000;
++                    seen |= u32::from(gr_busy) | (u32::from(ctxsw) << 1);
++                    if elapsed_ns >= 2_000_000_000 {
++                        (1, Err(-110))
++                    } else if !gr_busy && !ctxsw {
++                        (0, Ok(()))
++                    } else {
++                        unsafe { nv_rs_os_schedule_tick() };
++                        continue;
++                    }
++                }
++            }
++            _ => (2, Err(-5)),
++        };
++        let pci = guard.pci_token();
++        let mut valid = 0;
++        for (index, value) in words.into_iter().enumerate() {
++            if let Some(value) = value {
++                valid |= 1 << index;
++                unsafe { nv_rs_bringup_note(pci, 0x4c47_02e3 + index as u32, value) };
++            }
++        }
++        unsafe {
++            nv_rs_bringup_note(pci, 0x4c47_02e0, disposition);
++            nv_rs_bringup_note(pci, 0x4c47_02e1, (elapsed_ns / 1_000_000) as u32);
++            nv_rs_bringup_note(pci, 0x4c47_02e2, valid);
++            nv_rs_bringup_note(pci, 0x4c47_02e7, seen);
++        }
++        return result;
++    }
++}
++
+ fn word(bytes: &[u8]) -> u32 {
+     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+ }

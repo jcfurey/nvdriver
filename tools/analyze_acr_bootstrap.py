@@ -31,14 +31,37 @@ existing_rust, external_knowledge and inference.  Nothing here touches a GPU.
 import argparse
 import hashlib
 import json
+import os
 import struct
 import sys
 import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04")
-RM_OBJECT = ORIGINAL / "extracted/kernel/nvidia/nv-kernel.o_binary"
+
+
+def _resolve_analysis_root() -> Path:
+    env = os.environ.get("NV_RS_ANALYSIS_ROOT")
+    if env:
+        return Path(env)
+    return Path("/home/geodd/nvidia-driver/analysis-580.178.04")
+
+
+def _resolve_rm_object(analysis_root: Path) -> Path:
+    env = os.environ.get("NV_RS_RM_OBJECT")
+    if env:
+        return Path(env)
+    primary = analysis_root / "extracted/kernel/nvidia/nv-kernel.o_binary"
+    if primary.exists():
+        return primary
+    fallback = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
+    if fallback.exists():
+        return fallback
+    return primary
+
+
+ORIGINAL = _resolve_analysis_root()
+RM_OBJECT = _resolve_rm_object(ORIGINAL)
 SYMBOL_MAP = ORIGINAL / "decompiled/kernel-rm-all/original-symbol-export-map.jsonl"
 OBJECT_SHA256 = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 BAR1, BAR1_SIZE = 0x39a000000000, 0x800000000
@@ -1002,15 +1025,18 @@ def main():
     }
     text = json.dumps(report, indent=1) + "\n"
     if arguments.check:
-        if not arguments.out.exists() or arguments.out.read_text() != text:
+        if not arguments.out.exists() or arguments.out.read_text(encoding="utf-8") != text:
             raise SystemExit("the report is stale")
     else:
-        arguments.out.write_text(text)
+        arguments.out.parent.mkdir(parents=True, exist_ok=True)
+        arguments.out.write_text(text, encoding="utf-8")
     print(f"{len(steps)} steps, {len(stream_report)} Falcon loads, {len(blob_entries)} WPR entries, "
           f"{sum(check['passed'] for check in checks)}/{len(checks)} disassembly checks, "
           f"{len(problems)} problems")
     for problem in problems:
-        print("problem:", problem)
+        print("problem:", problem, file=sys.stderr)
+    if problems:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -97,6 +97,11 @@ import json
 import struct
 import sys
 
+
+def _require(condition, message=None):
+    if not condition:
+        raise AssertionError(message if message is not None else 'check failed')
+
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
 from unicorn.x86_const import UC_X86_REG_RDI, UC_X86_REG_RSI
 
@@ -230,14 +235,14 @@ def descriptor(memdesc):
     if root != memdesc:
         # A sub-descriptor carries the address of its first page; the byte offset inside
         # that page is the parent offset's low bits.
-        assert own == physical & ~(PAGE - 1), (hex(own), hex(physical))
+        _require(own == physical & ~(PAGE - 1), (hex(own), hex(physical)))
     return E.d(memdesc + 0x70), physical, E.q(memdesc + 0x30)
 
 
 def bar2_map(a):
     """KernelBus+0x120 `_nv039492rm`(gpu, kbus, memdesc, flags): CPU pointer."""
     space, physical, size = descriptor(a[2])
-    assert space == 2, space
+    _require(space == 2, space)
     windows["fb"]["maps"].append((physical, size))
     events().append(f"bar2 map {physical:x} {size:x} {a[3] & 0xffffffff:x}")
     return window_map("fb", physical, size)
@@ -347,7 +352,7 @@ class ChannelSequence(M.MemorySequence):
         os_state["pages"] = Pages(os_state["pages"])
         kbus = E.q(self.gpu + 0x1f80)
         for slot, (symbol, _) in BAR2_SLOTS.items():
-            assert E.q(kbus + slot) == E.by_name[symbol], (hex(slot), symbol)
+            _require(E.q(kbus + slot) == E.by_name[symbol], (hex(slot), symbol))
         M.request_fixtures(False)
         for stage in FIFO_STAGES:
             self.stage(stage)
@@ -379,10 +384,10 @@ class ChannelSequence(M.MemorySequence):
         initialized = E.b(self.gpu + 0x90d)
         E.wb(self.gpu + 0x90d, 0)
         state["diag"].clear()
-        assert E.call("_nv031506rm") & 0xffffffff == 0
-        assert E.call("_nv054115rm", 0, 1) & 0xffffffff == 0
+        _require(E.call("_nv031506rm") & 0xffffffff == 0)
+        _require(E.call("_nv054115rm", 0, 1) & 0xffffffff == 0)
         result = body()
-        assert E.call("_nv054117rm", 0, 0) & 0xffffffff == 0
+        _require(E.call("_nv054117rm", 0, 0) & 0xffffffff == 0)
         E.call("_nv031505rm")
         E.wb(self.gpu + 0x90d, initialized)
         return result
@@ -396,7 +401,7 @@ class ChannelSequence(M.MemorySequence):
         at KernelFifo+0x468. A subcontext slot in zombie state gets this page as its page
         directory in every instance block."""
         gpu, kfifo = self.gpu, self.kfifo
-        assert E.b(kfifo + 0x44e) == 1 and E.q(kfifo + 0x470) == 0
+        _require(E.b(kfifo + 0x44e) == 1 and E.q(kfifo + 0x470) == 0)
 
         def body():
             broadcast = E.call("_nv031390rm", gpu) & 0xff
@@ -404,10 +409,10 @@ class ChannelSequence(M.MemorySequence):
             flag = 1 if E.call("_nv031390rm", gpu) & 0xff else 0
             status = E.call("_nv043694rm", kfifo + 0x470, gpu, 0x1000, 0, 0, 0,
                             stack=(E.d(kfifo + 0x460), flag)) & 0xffffffff
-            assert status == 0, hex(status)
+            _require(status == 0, hex(status))
             E.wd(E.q(kfifo + 0x470) + 0xa0, 0x71)
             status = E.call("_nv043692rm", E.q(kfifo + 0x470), E.q(kfifo + 0x468)) & 0xffffffff
-            assert status == 0, hex(status)
+            _require(status == 0, hex(status))
             E.call("_nv031482rm", gpu, broadcast)
         self.locked(body)
         space, physical, size = descriptor(E.q(kfifo + 0x470))
@@ -442,7 +447,7 @@ class ChannelSequence(M.MemorySequence):
         U.API.tables((1, 2, 3, 4, 5))
         self.stack = U.runtime_stack()
         out = E.allocate(16)
-        assert self.call("rm_gpu_ops_create_session", out) == 0
+        _require(self.call("rm_gpu_ops_create_session", out) == 0)
         self.session = E.q(out)
         self.session_client = E.d(self.session)
         self.run = U.Runner(self)
@@ -463,10 +468,10 @@ class ChannelSequence(M.MemorySequence):
         (rm_gpu_ops_dup_address_space, rm_gpu_ops_set_page_directory -> control 0x801813)."""
         result, handle = self.alloc(client, device, 0, 0x90f1,
                                     params=R.vaspace_params(flags=0x48, base=0x1000))
-        assert result == 0
+        _require(result == 0)
         if register:
-            assert self.run.dup_address_space(self.uvm_device, client, handle) == 0
-            assert self.run.set_page_directory(self.run.spaces[-1], directory, 4, video) == 0
+            _require(self.run.dup_address_space(self.uvm_device, client, handle) == 0)
+            _require(self.run.set_page_directory(self.run.spaces[-1], directory, 4, video) == 0)
             self.flush_run()
         return handle
 
@@ -675,7 +680,7 @@ def _channel_methods():
                 client, device, 0, 0x3e, params=M.memory_params(
                     size=size, kind=13, owner=device, flags=0xc001, alignment=0,
                     attr=0x3a000000))
-        assert result == 0, hex(result)
+        _require(result == 0, hex(result))
         return handle
 
     for name, function in list(locals().items()):
@@ -694,10 +699,10 @@ def standard(name, holders=True):
     case.uvm()
     if holders:
         for holder in (0x5cff0001, 0x5cff0002):
-            assert case.memory(0x40, new=holder, size=0x200000) == (0, holder)
+            _require(case.memory(0x40, new=holder, size=0x200000) == (0, holder))
     case.external = case.address_space()
     result, case.block = case.memory(0x40, size=0x200000)
-    assert result == 0
+    _require(result == 0)
     case.ccsr_model()
     return case
 
@@ -710,8 +715,8 @@ def group_cases():
     # external space; then every engine type and what each leaves in the group.
     for engine, space in ((1, 0), (0xb, external)):
         result, group = case.group(engine=engine, space=space)
-        assert result == 0
-        assert case.free(CLIENT, 0, group) == 0
+        _require(result == 0)
+        _require(case.free(CLIENT, 0, group) == 0)
     live = []
     for engine in list(range(0, 0x14)) + [0x1f, 0x29, 0x35, 0x3f, 0x40, 0x41, 0x100, 0xffffffff]:
         for space in (0, external):
@@ -719,39 +724,39 @@ def group_cases():
             if result == 0:
                 live.append(group)
     for group in live[::3] + live[1::3] + live[2::3]:
-        assert case.free(CLIENT, 0, group) == 0
+        _require(case.free(CLIENT, 0, group) == 0)
     # Parents, address spaces, the other parameter fields, a chosen handle.
     result, managed = case.alloc(CLIENT, DEVICE, 0, 0x90f1,
                                  params=R.vaspace_params(flags=0, base=0x5000000))
-    assert result == 0
+    _require(result == 0)
     result, bare = case.alloc(CLIENT, DEVICE, 0, 0x90f1,
                               params=R.vaspace_params(flags=0x48, base=0x2000))
-    assert result == 0
+    _require(result == 0)
     for parent in (SUBDEVICE, CLIENT, external, case.block, 0x12345678, 0):
         case.group(parent=parent)
     for space in (managed, bare, 0x12345678, DEVICE, case.block, CLIENT):
         for engine in (1, 0xb):
             result, group = case.group(engine=engine, space=space)
             if result == 0:
-                assert case.free(CLIENT, 0, group) == 0
+                _require(case.free(CLIENT, 0, group) == 0)
     notifier = case.notifier()
     for fields in (dict(error=notifier), dict(ecc=notifier), dict(error=0x12345678),
                    dict(ecc=0x12345678), dict(plugin=1), dict(plugin=0x100),
                    dict(plugin=0xffffffff)):
         result, group = case.group(**fields)
         if result == 0:
-            assert case.free(CLIENT, 0, group) == 0
+            _require(case.free(CLIENT, 0, group) == 0)
     case.alloc(CLIENT, DEVICE, 0, 0xa06c)
     case.alloc(CLIENT, DEVICE, 0, 0xa06c, params=bytes(16))
     case.alloc(CLIENT, DEVICE, 0, 0xa06c, params=bytes(24))
-    assert case.group(new=0x5c000059)[0] == 0
+    _require(case.group(new=0x5c000059)[0] == 0)
     case.group(new=0x5c000059)
     # Group ids: allocated lowest-free, released on free.
     held = [case.group()[1] for _ in range(4)]
-    assert case.free(CLIENT, 0, held[1]) == 0
+    _require(case.free(CLIENT, 0, held[1]) == 0)
     held.append(case.group()[1])
     held.append(case.group(engine=0xc, space=external)[1])
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -762,10 +767,10 @@ def group_mode_cases():
     clients = []
     for mode in (0, 1):
         result, client = case.alloc(0, 0, 0, 0)
-        assert result == 0
+        _require(result == 0)
         result, device = case.alloc(client, client, 0, 0x80,
                                     params=R.device_params(share=client, mode=mode))
-        assert result == 0, hex(result)
+        _require(result == 0, hex(result))
         case.note(f"client {client:x} device {device:x} vaMode {mode}")
         result, space = case.alloc(client, device, 0, 0x90f1,
                                    params=R.vaspace_params(flags=0, base=0x5000000))
@@ -774,14 +779,14 @@ def group_mode_cases():
                 result, group = case.group(engine=engine, space=chosen, parent=device,
                                            client=client)
                 if result == 0:
-                    assert case.free(client, 0, group) == 0
+                    _require(case.free(client, 0, group) == 0)
         clients.append(client)
     # A group of one client is not visible to another.
     result, group = case.group()
-    assert result == 0
+    _require(result == 0)
     case.free(clients[0], 0, group)
     for client in clients:
-        assert case.free(client, 0, client) == 0
+        _require(case.free(client, 0, client) == 0)
     return case
 
 
@@ -790,9 +795,9 @@ def share_cases():
     case = standard("chan-share")
     external = case.external
     result, group = case.group()
-    assert result == 0
+    _require(result == 0)
     # The workload's request (ASYNC in the external space), then the four flag values.
-    assert case.share(group, external)[::2] == (0, 0x3f)
+    _require(case.share(group, external)[::2] == (0, 0x3f))
     for flags, subcontext in ((1, 0), (0, 0), (0, 0), (2, 5), (2, 5), (2, 0x3e), (2, 0x40),
                               (2, 0xffffffff), (3, 0), (3, 0), (1, 7), (4, 0), (0x80000001, 0),
                               (0xffffffff, 0)):
@@ -801,7 +806,7 @@ def share_cases():
     # of other classes.
     result, managed = case.alloc(CLIENT, DEVICE, 0, 0x90f1,
                                  params=R.vaspace_params(flags=0, base=0x5000000))
-    assert result == 0
+    _require(result == 0)
     bare = case.address_space(register=False)
     shares = {}
     for space in (0, 0x12345678, managed, bare, DEVICE, case.block, group):
@@ -814,26 +819,26 @@ def share_cases():
     case.alloc(CLIENT, group, 0, 0x9067)
     case.alloc(CLIENT, group, 0, 0x9067, params=bytes(8))
     case.alloc(CLIENT, group, 0, 0x9067, params=share_params(external) + bytes(4))
-    assert case.share(group, external, new=0x5c00005a)[0] == 0
+    _require(case.share(group, external, new=0x5c00005a)[0] == 0)
     case.share(group, external, new=0x5c00005a)
     # Released ids are reused; a share freed and its id taken again.
-    assert case.free(CLIENT, 0, 0x5c00005a) == 0
+    _require(case.free(CLIENT, 0, 0x5c00005a) == 0)
     case.share(group, external)
     # A group that carries an address space (the copy groups): a share in it.
     result, copy = case.group(engine=0xb, space=external)
-    assert result == 0
+    _require(result == 0)
     for space in (external, 0, managed):
         case.share(copy, space)
     # Every id of a group: 64 ASYNC requests on a fresh group, then one more.
     result, full = case.group()
-    assert result == 0
+    _require(result == 0)
     for _ in range(65):
         case.share(full, external)
     # The address space goes while shares live in it; then the group; then the client.
-    assert case.free(CLIENT, 0, managed) == 0
-    assert case.free(CLIENT, 0, full) == 0
-    assert case.free(CLIENT, 0, external) == 0
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, managed) == 0)
+    _require(case.free(CLIENT, 0, full) == 0)
+    _require(case.free(CLIENT, 0, external) == 0)
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -841,11 +846,11 @@ def compute_group(case, shares=1):
     """The workload's compute group: TSG for GR0 without an address space and ASYNC
     context shares in the external space."""
     result, group = case.group()
-    assert result == 0
+    _require(result == 0)
     handles = []
     for _ in range(shares):
         result, share, _ = case.share(group, case.external)
-        assert result == 0
+        _require(result == 0)
         handles.append(share)
     return group, handles
 
@@ -860,17 +865,17 @@ def channel_cases():
         notifier = case.notifier()
         result, channel = case.channel(group, index, error=notifier, buffer=block, share=share,
                                        userd=block)
-        assert result == 0, hex(result)
+        _require(result == 0, hex(result))
         case.describe_group(group)
         case.channel_list([channel])
         case.token(channel)
         channels.append((channel, notifier))
     result, copy = case.group(engine=0xb, space=external)
-    assert result == 0
+    _require(result == 0)
     for index in range(3, 5):
         notifier = case.notifier()
         result, channel = case.channel(copy, index, error=notifier, buffer=block, userd=block)
-        assert result == 0, hex(result)
+        _require(result == 0, hex(result))
         case.describe_group(copy)
         case.channel_list([channel])
         case.token(channel)
@@ -878,12 +883,12 @@ def channel_cases():
     case.channel_list([channel for channel, _ in channels] + [group, 0x12345678, 0])
     case.channel_list([], count=0)
     for channel, notifier in channels:
-        assert case.free(CLIENT, 0, channel) == 0
-        assert case.free(CLIENT, 0, notifier) == 0
-    assert case.free(CLIENT, 0, share) == 0
-    assert case.free(CLIENT, 0, group) == 0
-    assert case.free(CLIENT, 0, copy) == 0
-    assert case.free(CLIENT, 0, CLIENT) == 0
+        _require(case.free(CLIENT, 0, channel) == 0)
+        _require(case.free(CLIENT, 0, notifier) == 0)
+    _require(case.free(CLIENT, 0, share) == 0)
+    _require(case.free(CLIENT, 0, group) == 0)
+    _require(case.free(CLIENT, 0, copy) == 0)
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -893,11 +898,11 @@ def channel_rule_cases():
     external, block = case.external, case.block
     group, (share, other_share) = compute_group(case, 2)
     result, copy = case.group(engine=0xb, space=external)
-    assert result == 0
+    _require(result == 0)
     result, foreign = case.group()
-    assert result == 0
+    _require(result == 0)
     result, foreign_share, _ = case.share(foreign, external)
-    assert result == 0
+    _require(result == 0)
     notifier = case.notifier()
     system = case.memory(0x3e, size=0x3000, flags=0xc001, alignment=0, attr=0x3a000000)[1]
     small = case.memory(0x3e, size=0x1000, flags=0xc001, alignment=0, attr=0x3a000000)[1]
@@ -911,10 +916,10 @@ def channel_rule_cases():
         index[0] += 1
         if result == 0 and not keep:
             case.token(channel)
-            assert case.free(CLIENT, 0, channel) == 0
+            _require(case.free(CLIENT, 0, channel) == 0)
         return result, channel
 
-    assert probe()[0] == 0
+    _require(probe()[0] == 0)
     # hObjectBuffer is not looked at (requirements open question 10).
     for buffer in (0, 0x12345678, notifier, DEVICE):
         probe(buffer=buffer)
@@ -971,19 +976,19 @@ def channel_rule_cases():
         probe(parent=parent, share=0, space=external)
         probe(parent=parent, share=0)
     # A group in sub-context mode refuses a channel without a share and the reverse.
-    assert probe(keep=True)[0] == 0
+    _require(probe(keep=True)[0] == 0)
     probe(share=0)
-    assert probe(parent=copy, share=0, keep=True)[0] == 0
+    _require(probe(parent=copy, share=0, keep=True)[0] == 0)
     probe(parent=copy)
     case.alloc(CLIENT, group, 0, 0xc36f)
     case.alloc(CLIENT, group, 0, 0xc36f, params=channel_params(**good)[:0x168])
     case.alloc(CLIENT, group, 0, 0xc36f, params=channel_params(**good) + bytes(8))
-    assert case.channel(group, 60, new=0x5c000060, images=False, **good)[0] == 0
+    _require(case.channel(group, 60, new=0x5c000060, images=False, **good)[0] == 0)
     case.channel(group, 61, new=0x5c000060, images=False, **good)
     case.admin(1)
     probe()
     case.admin(0)
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -1001,16 +1006,16 @@ def channel_id_cases():
                 client, device, space, memory = CLIENT, DEVICE, case.external, block
             else:
                 result, client = case.alloc(0, 0, 0, 0)
-                assert result == 0
+                _require(result == 0)
                 result, device = case.alloc(client, client, 0, 0x80,
                                             params=R.device_params(share=client, mode=2))
-                assert result == 0, hex(result)
+                _require(result == 0, hex(result))
                 space = case.address_space(directory=0x223000, client=client, device=device)
                 result, memory = case.alloc(client, device, 0, 0x40,
                                             params=M.memory_params(owner=client, size=0x200000))
-                assert result == 0
+                _require(result == 0)
             result, group = case.group(engine=0xb, space=space, parent=device, client=client)
-            assert result == 0
+            _require(result == 0)
             worlds[pid] = dict(client=client, device=device, group=group, memory=memory,
                                count=0, channels=[])
         return worlds[pid]
@@ -1020,7 +1025,7 @@ def channel_id_cases():
         notifier = case.notifier(client=world["client"], device=world["device"])
         result, channel = case.channel(world["group"], world["count"], client=world["client"],
                                        images=False, error=notifier, userd=world["memory"])
-        assert result == 0, hex(result)
+        _require(result == 0, hex(result))
         world["count"] += 1
         world["channels"].append(channel)
         return channel
@@ -1032,12 +1037,12 @@ def channel_id_cases():
     first, second = worlds[4242], worlds[5151]
     case.process_id(4242)
     for channel in (first["channels"][1], first["channels"][4]):
-        assert case.free(first["client"], 0, channel) == 0
+        _require(case.free(first["client"], 0, channel) == 0)
     add(4242)
     add(4242)
     case.process_id(5151)
     for channel in second["channels"][:8]:
-        assert case.free(second["client"], 0, channel) == 0
+        _require(case.free(second["client"], 0, channel) == 0)
     add(4242)
     add(5151)
     # The same client from another process: the client's own process identity decides.
@@ -1046,9 +1051,9 @@ def channel_id_cases():
     notifier = case.notifier()
     case.channel(world["group"], 40, images=False, error=notifier, userd=block)
     case.process_id(5151)
-    assert case.free(second["client"], 0, second["client"]) == 0
+    _require(case.free(second["client"], 0, second["client"]) == 0)
     case.process_id(4242)
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -1062,22 +1067,22 @@ def channel_free_cases():
 
     def build(count=2, copies=1):
         result, block = case.memory(0x40, size=0x200000)
-        assert result == 0
+        _require(result == 0)
         group, (share,) = compute_group(case)
         made = []
         for index in range(count):
             notifier = case.notifier()
             result, channel = case.channel(group, index, images=False, error=notifier,
                                            buffer=block, share=share, userd=block)
-            assert result == 0
+            _require(result == 0)
             made.append((channel, notifier))
         result, copy = case.group(engine=0xb, space=external)
-        assert result == 0
+        _require(result == 0)
         for index in range(copies):
             notifier = case.notifier()
             result, channel = case.channel(copy, count + index, images=False, error=notifier,
                                            buffer=block, userd=block)
-            assert result == 0
+            _require(result == 0)
             made.append((channel, notifier))
         return block, group, share, copy, made
 
@@ -1088,34 +1093,34 @@ def channel_free_cases():
 
     block, group, share, copy, made = build()
     case.note("notifier first")
-    assert case.free(CLIENT, 0, made[0][1]) == 0
+    _require(case.free(CLIENT, 0, made[0][1]) == 0)
     case.token(made[0][0])
     case.token(made[1][0])
     case.free(CLIENT, 0, made[0][0])
     case.note("context share first")
-    assert case.free(CLIENT, 0, share) == 0
+    _require(case.free(CLIENT, 0, share) == 0)
     case.token(made[1][0])
     case.note("group with live channels")
-    assert case.free(CLIENT, 0, copy) == 0
+    _require(case.free(CLIENT, 0, copy) == 0)
     case.token(made[2][0])
     after(made[1][0], made[1][1], made[2][0], made[2][1], group, block)
 
     block, group, share, copy, made = build()
     case.note("USERD/GPFIFO memory first")
-    assert case.free(CLIENT, 0, block) == 0
+    _require(case.free(CLIENT, 0, block) == 0)
     probe = case.memory(0x40, size=0x200000)[1]
     for channel, _ in made:
         case.token(channel)
-    assert case.free(CLIENT, 0, made[0][0]) == 0
+    _require(case.free(CLIENT, 0, made[0][0]) == 0)
     second = case.memory(0x40, size=0x200000)[1]
-    assert case.free(CLIENT, 0, group) == 0
-    assert case.free(CLIENT, 0, copy) == 0
+    _require(case.free(CLIENT, 0, group) == 0)
+    _require(case.free(CLIENT, 0, copy) == 0)
     third = case.memory(0x40, size=0x200000)[1]
     after(probe, second, third, *(notifier for _, notifier in made))
 
     block, group, share, copy, made = build()
     case.note("address space first")
-    assert case.free(CLIENT, 0, external) == 0
+    _require(case.free(CLIENT, 0, external) == 0)
     for channel, _ in made:
         case.token(channel)
     after(group, copy, block)
@@ -1123,7 +1128,7 @@ def channel_free_cases():
     case.external = case.address_space()
     external = case.external
     build()
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -1140,17 +1145,17 @@ def copy_group(case, count, engine=0xb, index=2, first=0, objects=True):
     channels without a context share, one 0xc3b5 object (CE index `index`) on each and the
     0x906f0101 query."""
     result, group = case.group(engine=engine, space=case.external)
-    assert result == 0
+    _require(result == 0)
     made = []
     for number in range(count):
         notifier = case.notifier()
         result, channel = case.channel(group, first + number, error=notifier,
                                        buffer=case.block, userd=case.block)
-        assert result == 0, hex(result)
+        _require(result == 0, hex(result))
         engine_object = 0
         if objects:
             result, engine_object = case.copy_object(channel, index)
-            assert result == 0, hex(result)
+            _require(result == 0, hex(result))
             case.describe_group(group)
             case.describe_channel(channel, images=False)
             case.engine_id(channel, engine_object)
@@ -1174,12 +1179,12 @@ def engine_object_cases():
             group, (share,) = compute_group(case)
         else:
             result, group = case.group(engine=0xb, space=external)
-            assert result == 0
+            _require(result == 0)
             share = 0
         notifier = case.notifier()
         result, channel = case.channel(group, count[0], images=False, error=notifier,
                                        buffer=block, share=share, userd=block)
-        assert result == 0
+        _require(result == 0)
         count[0] += 1
         return group, channel
 
@@ -1195,12 +1200,12 @@ def engine_object_cases():
     for index in list(range(0, 10)) + [0xb, 0x40, 0xffffffff]:
         group, channel = fresh()
         attach(group, channel, index)
-        assert case.free(CLIENT, 0, group) == 0
+        _require(case.free(CLIENT, 0, group) == 0)
     # Version 1: the NV2080 engine type.
     for kind in (0, 1, 9, 0xa, 0xb, 0x10, 0x11, 0x12, 0x13, 0x40):
         group, channel = fresh()
         attach(group, channel, kind, version=1)
-        assert case.free(CLIENT, 0, group) == 0
+        _require(case.free(CLIENT, 0, group) == 0)
     group, channel = fresh()
     attach(group, channel, 2, version=2)
     # Several objects on one channel: the same engine again, another engine of the same
@@ -1211,13 +1216,13 @@ def engine_object_cases():
     notifier = case.notifier()
     result, second = case.channel(group, count[0], images=False, error=notifier, buffer=block,
                                   userd=block)
-    assert result == 0
+    _require(result == 0)
     for index in (3, 2):
         attach(group, second, index)
     # The compute group: COPY0/COPY1 share the GR runlist (the workload passes index 1).
     group, channel = fresh(compute=True)
     result, first = attach(group, channel, 1)
-    assert result == 0
+    _require(result == 0)
     for index in (0, 2):
         attach(group, channel, index)
     # 0x906f0101: argument rules.
@@ -1232,12 +1237,12 @@ def engine_object_cases():
     case.alloc(CLIENT, channel, 0, 0xc3b5, params=bytes(4))
     case.alloc(CLIENT, channel, 0, 0xc3b5, params=struct.pack("<III", 0, 1, 0))
     # The object goes; the channel keeps its runlist. Then the channel with its objects.
-    assert case.free(CLIENT, 0, first) == 0
+    _require(case.free(CLIENT, 0, first) == 0)
     case.describe_group(group)
     case.describe_channel(channel, images=False)
     attach(group, channel, 2)
-    assert case.free(CLIENT, 0, channel) == 0
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, channel) == 0)
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -1248,7 +1253,7 @@ def schedule_cases():
     block = case.block
     # The workload's order for one copy group of four channels.
     group, made = copy_group(case, 4)
-    assert schedule(case, group) == 0
+    _require(schedule(case, group) == 0)
     for channel, _, _ in made:
         case.describe_channel(channel, images=False)
     # A second schedule, the skip flags, disable and enable again.
@@ -1272,23 +1277,23 @@ def schedule_cases():
     # A second group on the same runlist and one on another: runlist content with several
     # groups; then a channel added to a scheduled group.
     second, more = copy_group(case, 2, first=4)
-    assert schedule(case, second) == 0
+    _require(schedule(case, second) == 0)
     third, other = copy_group(case, 1, engine=0xc, index=3, first=6)
-    assert schedule(case, third) == 0
+    _require(schedule(case, third) == 0)
     notifier = case.notifier()
     result, late = case.channel(group, 7, error=notifier, buffer=block, userd=block)
-    assert result == 0
+    _require(result == 0)
     case.describe_group(group)
     case.copy_object(late, 2)
     schedule(case, group)
     # Teardown in the workload's order for one group: engine object, channel, notifier.
     for channel, notifier, engine_object in made:
-        assert case.free(CLIENT, 0, engine_object) == 0
-        assert case.free(CLIENT, 0, channel) == 0
-        assert case.free(CLIENT, 0, notifier) == 0
-    assert case.free(CLIENT, 0, group) == 0
+        _require(case.free(CLIENT, 0, engine_object) == 0)
+        _require(case.free(CLIENT, 0, channel) == 0)
+        _require(case.free(CLIENT, 0, notifier) == 0)
+    _require(case.free(CLIENT, 0, group) == 0)
     # A scheduled group freed with its channels; then the client.
-    assert case.free(CLIENT, 0, second) == 0
+    _require(case.free(CLIENT, 0, second) == 0)
     # Groups that cannot be scheduled as they are: no channel, a channel without an engine
     # object, wrong objects.
     result, empty = case.group(engine=0xd, space=case.external)
@@ -1299,7 +1304,7 @@ def schedule_cases():
         case.control(CLIENT, target, 0xa06c0101, params=bytes([1, 0, 0]))
     case.control(CLIENT, group, 0xa06c0101, params=bytes([1, 0, 0]))
     case.control(CLIENT, third, 0xa06c0101, params=bytes([1, 0]))
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -1312,11 +1317,11 @@ def compute_channels(case, count, objects=True):
         notifier = case.notifier()
         result, channel = case.channel(group, number, error=notifier, buffer=case.block,
                                        share=share, userd=case.block)
-        assert result == 0, hex(result)
+        _require(result == 0, hex(result))
         engine_object = 0
         if objects:
             result, engine_object = case.copy_object(channel, 1)
-            assert result == 0, hex(result)
+            _require(result == 0, hex(result))
             case.describe_group(group)
             case.describe_channel(channel, images=False)
             case.engine_id(channel, engine_object)
@@ -1351,7 +1356,7 @@ def compute_object_cases():
     schedule(case, group)
     for target, _, _ in made:
         result, handle = case.copy_object(target, 1)
-        assert result == 0
+        _require(result == 0)
         case.describe_channel(target, images=False)
     schedule(case, group)
     schedule(case, group, enable=0)
@@ -1370,10 +1375,10 @@ def compute_group_cases():
     case = standard("chan-compute-group")
     case.graphics_stub()
     group, share, made = compute_channels(case, 8)
-    assert schedule(case, group) == 0x40
+    _require(schedule(case, group) == 0x40)
     for channel, _, _ in made[:7]:
         case.context_bound(channel)
-    assert schedule(case, group) == 0x40
+    _require(schedule(case, group) == 0x40)
     case.context_bound(made[7][0])
     schedule(case, group)
     for channel, _, _ in made:
@@ -1385,12 +1390,12 @@ def compute_group_cases():
     case.describe_group(group)
     case.control(CLIENT, group, 0xa06c0105, params=struct.pack("<BBHI", 1, 0, 0, 0))
     for channel, notifier, engine_object in made:
-        assert case.free(CLIENT, 0, engine_object) == 0
-        assert case.free(CLIENT, 0, channel) == 0
-        assert case.free(CLIENT, 0, notifier) == 0
-    assert case.free(CLIENT, 0, share) == 0
-    assert case.free(CLIENT, 0, group) == 0
-    assert case.free(CLIENT, 0, CLIENT) == 0
+        _require(case.free(CLIENT, 0, engine_object) == 0)
+        _require(case.free(CLIENT, 0, channel) == 0)
+        _require(case.free(CLIENT, 0, notifier) == 0)
+    _require(case.free(CLIENT, 0, share) == 0)
+    _require(case.free(CLIENT, 0, group) == 0)
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     return case
 
 
@@ -1457,7 +1462,7 @@ def workload_case():
     case = ChannelSequence("chan-workload")
     case.uvm()
     for holder in (0x5cff0001, 0x5cff0002):
-        assert case.memory(0x40, new=holder, size=0x200000) == (0, holder)
+        _require(case.memory(0x40, new=holder, size=0x200000) == (0, holder))
     case.ccsr_model()
     case.graphics_stub()
     objects = {DEVICE, SUBDEVICE}
@@ -1498,9 +1503,9 @@ def workload_case():
                     if struct.unpack_from("<I", params, 0x18)[0]:
                         computes.append(handle)
                 elif klass == 0x90f1 and new in spaces:
-                    assert case.run.dup_address_space(case.uvm_device, CLIENT, handle) == 0
-                    assert case.run.set_page_directory(case.run.spaces[-1], 0x123000, 4,
-                                                       1) == 0
+                    _require(case.run.dup_address_space(case.uvm_device, CLIENT, handle) == 0)
+                    _require(case.run.set_page_directory(case.run.spaces[-1], 0x123000, 4,
+                                                       1) == 0)
                     case.flush_run()
             if klass == 0xc36f and len(reply) == 0x170:
                 reply[0x84:0x88] = expected[0x84:0x88] = bytes(4)
@@ -1597,7 +1602,7 @@ def event_cases():
         return result, handle
 
     # Device files 3, 4, 5 are descriptors 20, 21, 22; control file 0 is descriptor 10.
-    assert os_event(0xce, 3, 20) == (0, 0)
+    _require(os_event(0xce, 3, 20) == (0, 0))
     os_event(0xce, 3, 20)                         # duplicate (client, fd)
     os_event(0xce, 4, 20)                         # same key from another file
     os_event(0xce, 4, 21)
@@ -1647,7 +1652,7 @@ def event_cases():
     os_event(0xcf, 3, 22, client=0x12345678)
     os_event(0xcf, 3, 22, size=12)
     os_event(0xce, 3, 20)
-    assert case.free(CLIENT, 0, CLIENT) == 0
+    _require(case.free(CLIENT, 0, CLIENT) == 0)
     os_event(0xcf, 3, 20)
     return case
 
@@ -1705,14 +1710,17 @@ def main():
     for case in cases:
         lines += case.lines
     text = "\n".join(lines) + "\n"
-    OUT.mkdir(parents=True, exist_ok=True)
     if "--only" in sys.argv:
         sys.stdout.write(text if "--print" in sys.argv else "")
         if "--summary" in sys.argv:
             print("\n".join(summary(lines)))
     elif "--check" in sys.argv:
-        assert TARGET.read_text() == text, "channel oracle differs from the checked copy"
+        if not TARGET.is_file():
+            raise SystemExit(f"channel oracle missing: {TARGET}")
+        if TARGET.read_text() != text:
+            raise SystemExit(f"channel oracle differs from the checked copy: {TARGET}")
     else:
+        OUT.mkdir(parents=True, exist_ok=True)
         TARGET.write_text(text)
     kinds = {}
     for line in text.splitlines():

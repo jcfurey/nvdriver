@@ -332,10 +332,15 @@ pub fn issue_mmu_replay(
     replay: ReplayType,
 ) -> Result<(), NvStatus> {
     // 1. Wait for MMU invalidate FIFO space (`0x100c80 & 0x00ff_0000 != 0`).
+    let mut fifo_ready = false;
     for _ in 0..10_000 {
         if (io.read32(MMU_INVALIDATE_STATUS)? & 0x00ff_0000) != 0 {
+            fifo_ready = true;
             break;
         }
+    }
+    if !fifo_ready {
+        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
     }
 
     // 2. Program PDB address (or 0 for ALL_PDB).
@@ -359,18 +364,28 @@ pub fn issue_mmu_replay(
     io.write32(MMU_INVALIDATE, trigger)?;
 
     // 4. Wait for global ACK (`0x100c80 & 0x8000 != 0`).
+    let mut acked = false;
     for _ in 0..10_000 {
         if (io.read32(MMU_INVALIDATE_STATUS)? & 0x8000) != 0 {
+            acked = true;
             break;
         }
+    }
+    if !acked {
+        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
     }
 
     // 5. FB flush (`0x70000 = 1`, poll `& 3 == 0`).
     io.write32(FB_FLUSH_REG, 1)?;
+    let mut flushed = false;
     for _ in 0..10_000 {
         if (io.read32(FB_FLUSH_REG)? & 3) == 0 {
+            flushed = true;
             break;
         }
+    }
+    if !flushed {
+        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
     }
 
     Ok(())
@@ -528,6 +543,15 @@ pub struct ReplayableFaultRing {
     pub total_replays: u64,
     pub total_cancels: u64,
     pub overflow_count: u64,
+    /// Retained replay work when `issue_mmu_replay` times out after faults were
+    /// already consumed from the hardware ring, so subsequent passes retry instead
+    /// of dropping unreplayed or uncancelled faults.
+    pub pending_replay_start: bool,
+    pub pending_replay_pdb: Option<u64>,
+    pub pending_replay_multi_pdb: bool,
+    pub pending_cancel_global: bool,
+    pub pending_cancel_count: u32,
+    pub pending_first_cancelled: Option<CoalescedFault>,
 }
 
 impl Default for ReplayableFaultRing {
@@ -549,7 +573,77 @@ impl ReplayableFaultRing {
             total_replays: 0,
             total_cancels: 0,
             overflow_count: 0,
+            pending_replay_start: false,
+            pending_replay_pdb: None,
+            pending_replay_multi_pdb: false,
+            pending_cancel_global: false,
+            pending_cancel_count: 0,
+            pending_first_cancelled: None,
         }
+    }
+
+    fn record_pending_replay_pdb(&mut self, pdb_phys: Option<u64>, multi_pdb: bool) {
+        if multi_pdb || pdb_phys.is_none() {
+            self.pending_replay_multi_pdb = true;
+            self.pending_replay_pdb = None;
+        } else if let Some(pdb) = pdb_phys {
+            if !self.pending_replay_multi_pdb {
+                match self.pending_replay_pdb {
+                    None => self.pending_replay_pdb = Some(pdb),
+                    Some(prev) if prev != pdb => {
+                        self.pending_replay_multi_pdb = true;
+                        self.pending_replay_pdb = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn clear_pending_replay_start(&mut self) {
+        self.pending_replay_start = false;
+        self.pending_replay_pdb = None;
+        self.pending_replay_multi_pdb = false;
+    }
+
+    fn clear_pending_cancel(&mut self) {
+        self.pending_cancel_global = false;
+        self.pending_cancel_count = 0;
+        self.pending_first_cancelled = None;
+    }
+
+    /// Retries any retained MMU replay/cancel operations from a prior timeout,
+    /// returning `(replay_issued, cancelled_count, first_cancelled)` once completed.
+    fn flush_pending_replays(
+        &mut self,
+        io: &mut impl RegisterIo,
+    ) -> Result<(ReplayType, u32, Option<CoalescedFault>), NvStatus> {
+        let mut issued = ReplayType::None;
+        let mut cancelled = 0u32;
+        let mut first_cancelled = None;
+        if self.pending_replay_start {
+            let target_pdb = if self.pending_replay_multi_pdb {
+                None
+            } else {
+                self.pending_replay_pdb
+            };
+            issue_mmu_replay(io, target_pdb, ReplayType::Start)?;
+            self.clear_pending_replay_start();
+            self.total_replays = self.total_replays.saturating_add(1);
+            issued = ReplayType::Start;
+        }
+        if self.pending_cancel_global {
+            issue_mmu_replay(io, None, ReplayType::CancelGlobal)?;
+            cancelled = self.pending_cancel_count;
+            first_cancelled = self.pending_first_cancelled.take();
+            self.pending_cancel_global = false;
+            self.pending_cancel_count = 0;
+            self.total_cancels = self.total_cancels.saturating_add(1);
+            if issued == ReplayType::None {
+                issued = ReplayType::CancelGlobal;
+            }
+        }
+        Ok((issued, cancelled, first_cancelled))
     }
 
     /// Initializes the ring software state and enables the hardware fault buffer.
@@ -565,17 +659,22 @@ impl ReplayableFaultRing {
         self.max_entries = max_entries;
         self.cached_get = read_get(io)?;
         self.cached_put = read_put(io)?.index;
+        self.clear_pending_replay_start();
+        self.clear_pending_cancel();
         Ok(rb)
     }
 
     /// Disables the hardware fault buffer and resets software enable state.
     pub fn disable(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         self.enabled = false;
+        self.clear_pending_replay_start();
+        self.clear_pending_cancel();
         disable_replayable_fault_buffer(io)
     }
 
     /// Checks whether replayable faults are pending (`uvm_parent_gpu_replayable_faults_pending`,
     /// `uvm_gpu_replayable_faults.c:318-342`):
+    /// 0. Retained unreplayed/uncancelled work from a prior replay timeout
     /// 1. Fast path 1: `cached_get != cached_put`
     /// 2. Fast path 2: `VALID` bit set on `ring[cached_get]`
     /// 3. Slow path: read hardware `PUT(1)` over BAR0 and update `cached_put`.
@@ -586,6 +685,9 @@ impl ReplayableFaultRing {
     ) -> Result<bool, NvStatus> {
         if !self.enabled || self.max_entries == 0 || (self.max_entries as usize) > ring.len() {
             return Ok(false);
+        }
+        if self.pending_replay_start || self.pending_cancel_global {
+            return Ok(true);
         }
         if self.cached_get != self.cached_put {
             return Ok(true);
@@ -728,14 +830,20 @@ impl ReplayableFaultRing {
         let max_raw = (scratch.len() as u32).saturating_mul(8).max(16);
         let fetched = self.fetch_and_coalesce(io, ring, scratch, max_raw)?;
         if fetched.raw_fetched == 0 {
+            let (replay_issued, cancelled, first_cancelled) =
+                if self.pending_replay_start || self.pending_cancel_global {
+                    self.flush_pending_replays(io)?
+                } else {
+                    (ReplayType::None, 0, None)
+                };
             return Ok(ServiceSummary {
                 raw_fetched: 0,
                 coalesced_count: 0,
                 pages_mapped: 0,
                 already_mapped: 0,
-                cancelled: 0,
-                replay_issued: ReplayType::None,
-                first_cancelled: None,
+                cancelled,
+                replay_issued,
+                first_cancelled,
             });
         }
 
@@ -788,26 +896,27 @@ impl ReplayableFaultRing {
             }
         }
 
-        let replay_issued = if cancelled > 0 && pages_mapped == 0 && already_mapped == 0 {
-            issue_mmu_replay(io, None, ReplayType::CancelGlobal)?;
-            self.total_cancels = self.total_cancels.saturating_add(1);
-            ReplayType::CancelGlobal
-        } else {
-            // Flush TLB for the mapped PDB(s) and issue REPLAY_START.
-            let target_pdb = if multi_pdb { None } else { single_pdb };
-            issue_mmu_replay(io, target_pdb, ReplayType::Start)?;
-            self.total_replays = self.total_replays.saturating_add(1);
-            if cancelled > 0 {
-                // If a mixed batch also had a fatal fault, cancel remaining fatal ones.
-                issue_mmu_replay(io, None, ReplayType::CancelGlobal)?;
-                self.total_cancels = self.total_cancels.saturating_add(1);
-            }
-            ReplayType::Start
-        };
-
         self.total_pages_mapped = self
             .total_pages_mapped
             .saturating_add(u64::from(pages_mapped));
+
+        // Record required MMU replay/cancel work BEFORE issuing hardware writes so a
+        // FIFO, ACK, or FB-flush timeout retains the unfinished replay/cancel steps for
+        // retry on the next pass (preserving partial progress when Start succeeds and a
+        // follow-up CancelGlobal times out).
+        if cancelled > 0 {
+            self.pending_cancel_global = true;
+            self.pending_cancel_count = self.pending_cancel_count.saturating_add(cancelled);
+            if self.pending_first_cancelled.is_none() {
+                self.pending_first_cancelled = first_cancelled;
+            }
+        }
+        if !(cancelled > 0 && pages_mapped == 0 && already_mapped == 0) {
+            self.pending_replay_start = true;
+            let target_pdb = if multi_pdb { None } else { single_pdb };
+            self.record_pending_replay_pdb(target_pdb, multi_pdb);
+        }
+        let (replay_issued, cancelled, first_cancelled) = self.flush_pending_replays(io)?;
 
         Ok(ServiceSummary {
             raw_fetched: fetched.raw_fetched,
@@ -847,18 +956,19 @@ pub fn issue_mmu_cancel_targeted<R: RegisterIo>(
     Err(NvStatus(0x65)) // NV_ERR_TIMEOUT
 }
 
-/// Non-replayable MMU fault queue 0 BAR0 registers (`NV_PFB_PRI_MMU_FAULT_BUFFER_*`,
-/// Volta/Turing/Ampere `0x100e20..0x100e58`).
-pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_LO: u32 = 0x0010_0e20;
-pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_HI: u32 = 0x0010_0e24;
+/// Non-replayable MMU fault queue 0 BAR0 registers (`NV_PFB_PRI_MMU_FAULT_BUFFER_*(0)`,
+/// `hwref/volta/gv100/dev_fb.h:29-65`: `0x100e24..0x100e34`).
+pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_LO: u32 = 0x0010_0e24;
+pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_HI: u32 = 0x0010_0e28;
 pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_GET: u32 = 0x0010_0e2c;
 pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_PUT: u32 = 0x0010_0e30;
 pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_SIZE: u32 = 0x0010_0e34;
 
-/// `NV_MMU_FAULT_TYPE_POISONED` (`0x1c`) — ECC poison consumption fault.
-pub const FAULT_TYPE_POISONED: u8 = 0x1c;
+/// `NV_PFAULT_FAULT_TYPE_POISONED` (`0x0e`, `hwref/{volta,turing,ampere,hopper}/dev_fault.h`)
+/// — ECC poison consumption fault.
+pub const FAULT_TYPE_POISONED: u8 = 0x0e;
 
-/// Summary of draining non-replayable fault queue 0 (`0x100e20..0x100e58`) and classifying
+/// Summary of draining non-replayable fault queue 0 (`0x100e24..0x100e34`) and classifying
 /// ECC poison faults through `EccPoisonController` (Xid 94 contained vs Xid 95 uncontained).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NonReplayableDrainSummary {
@@ -868,7 +978,7 @@ pub struct NonReplayableDrainSummary {
 }
 
 /// Drains pending entries from non-replayable fault queue 0 (`0x100e2c`/`0x100e30`) and
-/// feeds any `FAULT_TYPE_POISONED` (`0x1c`) packets into `poison` for Xid 94/95 containment.
+/// feeds any `FAULT_TYPE_POISONED` (`0x0e`) packets into `poison` for Xid 94/95 containment.
 pub fn drain_non_replayable_fault_queue<R: RegisterIo>(
     io: &mut R,
     ring_bytes: &[u8],
@@ -1338,7 +1448,16 @@ mod tests {
         assert_eq!(inv & (1 << 1), 0);
         assert_eq!((inv >> 3) & 0x7, 3);
 
-        // Drain 1 non-replayable ECC poison packet (type 0x1c) -> Xid 94 contained.
+        // Drain 1 non-replayable ECC poison packet (NV_PFAULT_FAULT_TYPE_POISONED = 0x0e) -> Xid 94.
+        assert_eq!(
+            NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_LO + FAULT_BUFFER_STRIDE,
+            FAULT_BUFFER_LO
+        );
+        assert_eq!(
+            NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_HI + FAULT_BUFFER_STRIDE,
+            FAULT_BUFFER_HI
+        );
+        assert_eq!(FAULT_TYPE_POISONED, 0x0e);
         let mut ring = [0u8; 64];
         ring[0..4].copy_from_slice(&(5u32 << 12).to_le_bytes()); // chid hint 5
         ring[8..12].copy_from_slice(&0x0002_3000u32.to_le_bytes());
@@ -1354,5 +1473,149 @@ mod tests {
             *io.0.get(&NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_GET).unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn issue_mmu_replay_returns_timeout_on_stalled_fifo_ack_or_fb_flush() {
+        // 1. FIFO space never becomes available.
+        let mut gpu = MockGpu::new();
+        gpu.inv_status = 0x0000_8000;
+        assert_eq!(
+            issue_mmu_replay(&mut gpu, None, ReplayType::Start),
+            Err(NvStatus(0x65))
+        );
+
+        // 2. Global ACK bit never asserts.
+        gpu.inv_status = 0x0020_0000;
+        assert_eq!(
+            issue_mmu_replay(&mut gpu, None, ReplayType::Start),
+            Err(NvStatus(0x65))
+        );
+
+        // 3. FB flush never drains.
+        gpu.inv_status = 0x0020_8000;
+        gpu.fb_flush = 1;
+        assert_eq!(
+            issue_mmu_replay(&mut gpu, None, ReplayType::Start),
+            Err(NvStatus(0x65))
+        );
+    }
+
+    #[test]
+    fn replay_timeout_retains_pending_work_and_preserves_partial_progress() {
+        struct MixedMapper;
+        impl FaultPageMapper for MixedMapper {
+            fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+                if fault.page_va == 0x7000_0000 {
+                    FaultMapResult::Mapped {
+                        pdb_phys: 0x0000_0001_0000_0000,
+                    }
+                } else {
+                    FaultMapResult::Cancel
+                }
+            }
+        }
+
+        // Case 1: FIFO timeout before REPLAY_START retains pending_replay_start and retries cleanly.
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state
+            .enable(&mut gpu, 0x0000_0001_2000_0000, 8, true)
+            .unwrap();
+        let mut ring = [[0u32; 8]; 8];
+        let mut scratch = [CoalescedFault::empty(); 8];
+        ring[0] = make_pkt(0x10_0000, 0x7000_0000, 2, 0x0, true);
+        gpu.put = 1;
+        // Stall FIFO space so REPLAY_START times out after GET advanced.
+        gpu.inv_status = 0x0000_8000;
+        let mut mapper = MixedMapper;
+        assert_eq!(
+            ring_state.service_batch(&mut gpu, &mut ring, &mut scratch, &mut mapper),
+            Err(NvStatus(0x65))
+        );
+        assert!(ring_state.pending_replay_start);
+        assert_eq!(ring_state.total_replays, 0);
+        // Even with empty ring (GET == PUT), has_pending_faults must stay true.
+        assert_eq!(ring_state.has_pending_faults(&mut gpu, &ring), Ok(true));
+        // Once FIFO recovers, next service_batch retries REPLAY_START and clears pending state.
+        gpu.inv_status = 0x0020_8000;
+        let sum = ring_state
+            .service_batch(&mut gpu, &mut ring, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(sum.replay_issued, ReplayType::Start);
+        assert!(!ring_state.pending_replay_start);
+        assert_eq!(ring_state.total_replays, 1);
+        assert_eq!(ring_state.has_pending_faults(&mut gpu, &ring), Ok(false));
+
+        // Case 2: Mixed batch where Start succeeds and follow-up CancelGlobal times out:
+        // partial progress (Start) is preserved and only CancelGlobal is retried.
+        struct FailSecondReplayIo {
+            inner: MockGpu,
+            triggers_seen: u32,
+            fail_second: bool,
+        }
+        impl RegisterIo for FailSecondReplayIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == MMU_INVALIDATE_STATUS && self.fail_second && self.triggers_seen >= 1 {
+                    return Ok(0x0000_8000); // FIFO stalled for second replay
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == MMU_INVALIDATE {
+                    self.triggers_seen += 1;
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut io2 = FailSecondReplayIo {
+            inner: MockGpu::new(),
+            triggers_seen: 0,
+            fail_second: true,
+        };
+        let mut ring_state2 = ReplayableFaultRing::new();
+        ring_state2
+            .enable(&mut io2, 0x0000_0001_2000_0000, 8, true)
+            .unwrap();
+        let mut ring2 = [[0u32; 8]; 8];
+        ring2[0] = make_pkt(0x10_0000, 0x7000_0000, 2, 0x0, true); // mapped
+        ring2[1] = make_pkt(0x10_0000, 0x8000_0000, 2, 0x0, true); // cancelled
+        io2.inner.put = 2;
+        assert_eq!(
+            ring_state2.service_batch(&mut io2, &mut ring2, &mut scratch, &mut mapper),
+            Err(NvStatus(0x65))
+        );
+        // Start succeeded (total_replays == 1, pending_replay_start == false), only CancelGlobal pending.
+        assert_eq!(ring_state2.total_replays, 1);
+        assert_eq!(ring_state2.total_cancels, 0);
+        assert!(!ring_state2.pending_replay_start);
+        assert!(ring_state2.pending_cancel_global);
+        assert_eq!(ring_state2.pending_cancel_count, 1);
+        assert_eq!(
+            ring_state2
+                .pending_first_cancelled
+                .map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x10_0000, 0x8000_0000))
+        );
+        assert_eq!(ring_state2.has_pending_faults(&mut io2, &ring2), Ok(true));
+        // Unblock FIFO -> empty-ring retry issues ONLY CancelGlobal and delivers the retained
+        // fatal-fault identity + cancel count so RC recovery can notify the faulting channel.
+        io2.fail_second = false;
+        let sum2 = ring_state2
+            .service_batch(&mut io2, &mut ring2, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(sum2.replay_issued, ReplayType::CancelGlobal);
+        assert_eq!(sum2.cancelled, 1);
+        assert_eq!(
+            sum2.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x10_0000, 0x8000_0000))
+        );
+        assert_eq!(ring_state2.total_replays, 1);
+        assert_eq!(ring_state2.total_cancels, 1);
+        assert_eq!(io2.triggers_seen, 2);
+        assert!(!ring_state2.pending_cancel_global);
+        assert_eq!(ring_state2.pending_cancel_count, 0);
+        assert!(ring_state2.pending_first_cancelled.is_none());
+        assert_eq!(ring_state2.has_pending_faults(&mut io2, &ring2), Ok(false));
     }
 }

@@ -24,6 +24,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -201,6 +202,7 @@ static int worker_launch(int dev_ordinal, uint32_t words, uint32_t seed) {
     CUfunction fn = NULL;
     CUdeviceptr d_buf = 0;
 
+    if (words == 0) return 9;
     CUresult rc = api.cuInit(0);
     if (rc != CUDA_SUCCESS) return 10;
     rc = api.cuDeviceGet(&dev, dev_ordinal);
@@ -316,6 +318,48 @@ static int worker_count_gpus(void) {
     return 0;
 }
 
+static const char *resolve_self_exe(const char *argv0, char *buf, size_t buf_sz) {
+    ssize_t n = readlink("/proc/self/exe", buf, buf_sz - 1);
+    if (n > 0 && (size_t)n < buf_sz) {
+        buf[n] = '\0';
+        return buf;
+    }
+    return argv0;
+}
+
+static size_t read_all_eintr(int fd, char *out, size_t out_sz) {
+    size_t pos = 0;
+    while (pos + 1 < out_sz) {
+        ssize_t n = read(fd, out + pos, out_sz - 1 - pos);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        pos += (size_t)n;
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+static pid_t waitpid_eintr(pid_t pid, int *status) {
+    pid_t r;
+    do {
+        r = waitpid(pid, status, 0);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+static int parse_u32_strict(const char *s, uint32_t *out) {
+    if (!s || s[0] == '\0' || s[0] == '-' || s[0] == '+') return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v > UINT32_MAX) return -1;
+    *out = (uint32_t)v;
+    return 0;
+}
+
 static int spawn_capture(const char *exe, char *const argv[], char *out, size_t out_sz,
                          int *exit_code) {
     int pipefd[2];
@@ -334,16 +378,10 @@ static int spawn_capture(const char *exe, char *const argv[], char *out, size_t 
         _exit(127);
     }
     close(pipefd[1]);
-    size_t pos = 0;
-    while (pos + 1 < out_sz) {
-        ssize_t n = read(pipefd[0], out + pos, out_sz - 1 - pos);
-        if (n <= 0) break;
-        pos += (size_t)n;
-    }
-    out[pos] = '\0';
+    read_all_eintr(pipefd[0], out, out_sz);
     close(pipefd[0]);
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return -1;
+    if (waitpid_eintr(pid, &status) < 0) return -1;
     if (WIFEXITED(status)) {
         *exit_code = WEXITSTATUS(status);
         return 0;
@@ -375,21 +413,24 @@ static int run_sigkill_phase_for_gpu(const char *exe, int dev, uint32_t words,
     }
     close(pipefd[1]);
     char ready = 0;
-    ssize_t n = read(pipefd[0], &ready, 1);
+    ssize_t n;
+    do {
+        n = read(pipefd[0], &ready, 1);
+    } while (n < 0 && errno == EINTR);
     close(pipefd[0]);
     if (n != 1 || ready != 'R') {
         kill(pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+        waitpid_eintr(pid, NULL);
         return -1;
     }
     /* Brief delay so the GPU kernel is actively executing when SIGKILL arrives. */
     usleep(5000);
     if (kill(pid, SIGKILL) != 0) {
-        waitpid(pid, NULL, 0);
+        waitpid_eintr(pid, NULL);
         return -1;
     }
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0 || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+    if (waitpid_eintr(pid, &status) < 0 || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
         return -1;
     }
 
@@ -456,14 +497,29 @@ int main(int argc, char **argv) {
     }
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--rounds") == 0 && i + 1 < argc) {
-            rounds = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--words") == 0 && i + 1 < argc) {
-            words = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
-            timeout_sec = (uint32_t)strtoul(argv[++i], NULL, 10);
+        if (strcmp(argv[i], "--rounds") == 0) {
+            if (i + 1 >= argc || parse_u32_strict(argv[++i], &rounds) != 0) {
+                fprintf(stderr, "invalid --rounds value\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--words") == 0) {
+            if (i + 1 >= argc || parse_u32_strict(argv[++i], &words) != 0 || words == 0) {
+                fprintf(stderr, "invalid --words value (must be >= 1)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--timeout") == 0) {
+            if (i + 1 >= argc || parse_u32_strict(argv[++i], &timeout_sec) != 0 || timeout_sec == 0) {
+                fprintf(stderr, "invalid --timeout value (must be >= 1)\n");
+                return 2;
+            }
+        } else {
+            fprintf(stderr, "unknown argument: %s\n", argv[i]);
+            return 2;
         }
     }
+
+    char self_exe_buf[PATH_MAX];
+    const char *self_exe = resolve_self_exe(argv[0], self_exe_buf, sizeof(self_exe_buf));
 
     signal(SIGALRM, on_alarm);
     alarm(timeout_sec);
@@ -471,8 +527,8 @@ int main(int argc, char **argv) {
     /* Query GPU count in a child so parent never calls cuInit() before fork(). */
     char count_out[64];
     int count_rc = -1;
-    char *count_argv[] = { argv[0], "--worker-count", NULL };
-    if (spawn_capture(argv[0], count_argv, count_out, sizeof(count_out), &count_rc) != 0 ||
+    char *count_argv[] = { (char *)self_exe, "--worker-count", NULL };
+    if (spawn_capture(self_exe, count_argv, count_out, sizeof(count_out), &count_rc) != 0 ||
         count_rc != 0) {
         printf("{\"passed\":false,\"error\":\"gpu_count_failed\",\"rc\":%d}\n", count_rc);
         return 1;
@@ -493,11 +549,23 @@ int main(int argc, char **argv) {
         for (int g = 0; g < gpu_count; g++) {
             seeds[g] = 0x10000000u ^ (r * 0x10001u) ^ ((uint32_t)g * 0x101u);
             if (pipe(pipes[g]) != 0) {
+                for (int j = 0; j < g; j++) {
+                    kill(pids[j], SIGKILL);
+                    close(pipes[j][0]);
+                    waitpid_eintr(pids[j], NULL);
+                }
                 printf("{\"passed\":false,\"error\":\"pipe_failed\"}\n");
                 return 1;
             }
             pid_t pid = fork();
             if (pid < 0) {
+                close(pipes[g][0]);
+                close(pipes[g][1]);
+                for (int j = 0; j < g; j++) {
+                    kill(pids[j], SIGKILL);
+                    close(pipes[j][0]);
+                    waitpid_eintr(pids[j], NULL);
+                }
                 printf("{\"passed\":false,\"error\":\"fork_failed\"}\n");
                 return 1;
             }
@@ -509,8 +577,8 @@ int main(int argc, char **argv) {
                 snprintf(d_s, sizeof(d_s), "%d", g);
                 snprintf(w_s, sizeof(w_s), "%u", words);
                 snprintf(s_s, sizeof(s_s), "%u", seeds[g]);
-                char *w_argv[] = { argv[0], "--worker-launch", d_s, w_s, s_s, NULL };
-                execv(argv[0], w_argv);
+                char *w_argv[] = { (char *)self_exe, "--worker-launch", d_s, w_s, s_s, NULL };
+                execv(self_exe, w_argv);
                 _exit(127);
             }
             close(pipes[g][1]);
@@ -518,13 +586,16 @@ int main(int argc, char **argv) {
         }
         for (int g = 0; g < gpu_count; g++) {
             char buf[64];
-            ssize_t n = read(pipes[g][0], buf, sizeof(buf) - 1);
+            read_all_eintr(pipes[g][0], buf, sizeof(buf));
             close(pipes[g][0]);
-            if (n < 0) n = 0;
-            buf[n] = '\0';
             int status = 0;
-            if (waitpid(pids[g], &status, 0) < 0 || !WIFEXITED(status) ||
+            if (waitpid_eintr(pids[g], &status) < 0 || !WIFEXITED(status) ||
                 WEXITSTATUS(status) != 0) {
+                for (int j = g + 1; j < gpu_count; j++) {
+                    kill(pids[j], SIGKILL);
+                    close(pipes[j][0]);
+                    waitpid_eintr(pids[j], NULL);
+                }
                 printf("{\"passed\":false,\"error\":\"phase1_worker_failed\",\"round\":%u,\"gpu\":%d,\"exited\":%d,\"code\":%d,\"sig\":%d}\n",
                        r, g, WIFEXITED(status) ? 1 : 0,
                        WIFEXITED(status) ? WEXITSTATUS(status) : -1,
@@ -533,6 +604,11 @@ int main(int argc, char **argv) {
             }
             uint32_t d = (uint32_t)strtoul(buf, NULL, 16);
             if (d != expected_digest(words, seeds[g])) {
+                for (int j = g + 1; j < gpu_count; j++) {
+                    kill(pids[j], SIGKILL);
+                    close(pipes[j][0]);
+                    waitpid_eintr(pids[j], NULL);
+                }
                 printf("{\"passed\":false,\"error\":\"phase1_digest_mismatch\",\"round\":%u,\"gpu\":%d}\n",
                        r, g);
                 return 1;
@@ -543,7 +619,7 @@ int main(int argc, char **argv) {
 
     /* Phase 2: Mid-kernel SIGKILL + clean fresh-process recovery on every GPU. */
     for (int g = 0; g < gpu_count; g++) {
-        if (run_sigkill_phase_for_gpu(argv[0], g, words, &combined) != 0) {
+        if (run_sigkill_phase_for_gpu(self_exe, g, words, &combined) != 0) {
             printf("{\"passed\":false,\"error\":\"phase2_sigkill_recovery_failed\",\"gpu\":%d}\n",
                    g);
             return 1;
@@ -552,7 +628,7 @@ int main(int argc, char **argv) {
 
     /* Phase 3: Xid 31 illegal-address fault injection + clean recovery on every GPU. */
     for (int g = 0; g < gpu_count; g++) {
-        if (run_xid31_phase_for_gpu(argv[0], g, words, &combined) != 0) {
+        if (run_xid31_phase_for_gpu(self_exe, g, words, &combined) != 0) {
             printf("{\"passed\":false,\"error\":\"phase3_xid31_recovery_failed\",\"gpu\":%d}\n",
                    g);
             return 1;

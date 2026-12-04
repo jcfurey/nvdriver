@@ -46,6 +46,50 @@ pub const fn va_indices_4k(va: u64) -> (u16, u16, u16, u16, u16) {
     )
 }
 
+/// Child slots of a page directory at `depth` (0 = PDE3 ... 3 = PDE0) of the 4K walk:
+/// `1 << index_bits_pascal(depth)` with `bit_widths[] = {2, 9, 9, 8}` (580.178.04
+/// `uvm_pascal_mmu.c:181-200`; 620.73.04 `index_bits_turing`, `uvm_turing_mmu.c:180-199`,
+/// has the same widths). These are the index ranges [`va_indices_4k`] produces.
+///
+/// Depth 4, the 4K page table, has no children: stock's `allocate_directory` gives the PTE
+/// depth no `entries[]` (580.178.04 `uvm_mmu.c:528-529`). At PDE0 stock keeps
+/// `entries_per_index_pascal(3) == 2` children per slot, a 64K and a 4K table
+/// (`uvm_pascal_mmu.c:49-55`); this counts slots, so it is 256 there.
+pub const fn dir_child_slots(depth: u8) -> usize {
+    match depth {
+        0 => 1 << 2,
+        1 | 2 => 1 << 9,
+        3 => 1 << 8,
+        _ => 0,
+    }
+}
+
+/// The table recorded under `slot` of a directory's child-index array `children`, as stock's
+/// walk reads `dir->entries[index]` (580.178.04 `try_get_ptes`, `uvm_mmu.c:1444` and
+/// `:1472`). An entry of 0 is no child (table 0 is the root, never a child). A slot past the
+/// array, or an index at or past `tables` (the tree's table count), is no child either.
+pub fn dir_child(children: &[u32], slot: u16, tables: usize) -> Option<usize> {
+    let child = *children.get(usize::from(slot))? as usize;
+    (child != 0 && child < tables).then_some(child)
+}
+
+/// Records table `child` under `slot` of `children`, as stock's walk stores the new directory
+/// in `*entry` (580.178.04 `try_get_ptes`, `uvm_mmu.c:1465`). Nothing is written, and the
+/// result is false, for a slot past the array, for the root (0), or for an index that does not
+/// fit a `u32` entry.
+pub fn set_dir_child(children: &mut [u32], slot: u16, child: usize) -> bool {
+    let Ok(index) = u32::try_from(child) else {
+        return false;
+    };
+    match children.get_mut(usize::from(slot)) {
+        Some(entry) if index != 0 => {
+            *entry = index;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Exact `single_pde_pascal` for PDE3, PDE2, PDE1.
 #[inline]
 pub const fn make_single_pde(phys: u64, is_video: bool) -> u64 {
@@ -57,7 +101,8 @@ pub const fn make_single_pde(phys: u64, is_video: bool) -> u64 {
     let addr_bits = if is_video {
         ((phys >> 12) & 0x01ff_ffff) << 8
     } else {
-        ((phys >> 12) & 0x003f_ffff_ffff_ffff) << 8
+        // NV_MMU_VER2_PDE_ADDRESS_SYS 53:8 (46 bits, dev_mmu.h:558)
+        ((phys >> 12) & 0x0000_3fff_ffff_ffff) << 8
     };
     // IS_PDE_TRUE = 0 (bit 0 = 0), VOL_TRUE = 1 << 3.
     addr_bits | aperture | PDE_VOL_TRUE
@@ -95,7 +140,8 @@ pub const fn make_pte_4k_kind(
     let addr_bits = if is_video {
         ((phys >> 12) & 0x01ff_ffff) << 8
     } else {
-        ((phys >> 12) & 0x003f_ffff_ffff_ffff) << 8
+        // NV_MMU_VER2_PTE_ADDRESS_SYS 53:8 (46 bits, dev_mmu.h:628)
+        ((phys >> 12) & 0x0000_3fff_ffff_ffff) << 8
     };
     PTE_VALID_TRUE | aperture | vol | ro | atomic_disable | addr_bits | ((kind & 0xff) << 56)
 }
@@ -193,7 +239,9 @@ pub const fn decode_external_attrs(
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::{vec, vec::Vec};
 
     #[test]
     fn exact_pascal_volta_pte_encodings() {
@@ -276,5 +324,155 @@ mod tests {
         assert_eq!(i1, 0x6f);
         assert_eq!(i0, 0xd6);
         assert_eq!(ip, 0);
+    }
+
+    #[test]
+    fn dir_child_slots_cover_every_va_index() {
+        // `index_bits_pascal` widths {2, 9, 9, 8}; the 4K page table has no children.
+        assert_eq!(
+            [0u8, 1, 2, 3, 4].map(dir_child_slots),
+            [4, 512, 512, 256, 0]
+        );
+        // The top 4K page of the 49-bit VA space indexes the last slot of every directory.
+        let (i3, i2, i1, i0, _) = va_indices_4k((1 << 49) - PAGE_4K);
+        assert_eq!(
+            [i3, i2, i1, i0].map(usize::from),
+            [0u8, 1, 2, 3].map(|depth| dir_child_slots(depth) - 1)
+        );
+    }
+
+    #[test]
+    fn dir_child_reads_and_records_one_slot() {
+        let mut children = [0u32; 512];
+        assert_eq!(dir_child(&children, 7, 6), None);
+        assert!(set_dir_child(&mut children, 7, 5));
+        assert_eq!(dir_child(&children, 7, 6), Some(5));
+        // only that slot
+        assert_eq!(dir_child(&children, 6, 6), None);
+        assert_eq!(dir_child(&children, 8, 6), None);
+        // an index the tree does not hold is no child
+        assert_eq!(dir_child(&children, 7, 5), None);
+        // a slot past the array is no child and is never written
+        assert_eq!(dir_child(&children, 512, 6), None);
+        assert!(!set_dir_child(&mut children, 512, 5));
+        // the root and an index past u32 are refused and leave the entry as it was
+        assert!(!set_dir_child(&mut children, 7, 0));
+        if let Ok(past_u32) = usize::try_from(1u64 << 32) {
+            assert!(!set_dir_child(&mut children, 7, past_u32));
+        }
+        assert_eq!(dir_child(&children, 7, 6), Some(5));
+        assert_eq!(children.iter().filter(|&&c| c != 0).count(), 1);
+    }
+
+    /// Host model of `SysmemPageTree`'s walk (kernel/uvm_node.rs `find_or_alloc_child`,
+    /// `find_child`): one child-index array per directory, the root at index 0, tables kept
+    /// until the whole tree goes.
+    struct TreeIndex {
+        children: Vec<Vec<u32>>,
+    }
+
+    impl TreeIndex {
+        fn new() -> Self {
+            Self {
+                children: vec![vec![0; dir_child_slots(0)]],
+            }
+        }
+
+        fn find_or_alloc(&mut self, parent: usize, slot: u16, depth: u8) -> usize {
+            if let Some(child) = dir_child(&self.children[parent], slot, self.children.len()) {
+                return child;
+            }
+            let child = self.children.len();
+            self.children.push(vec![0; dir_child_slots(depth)]);
+            assert!(set_dir_child(&mut self.children[parent], slot, child));
+            child
+        }
+
+        /// The PDE0 table and the 4K table for `va`, allocating as `write_pte_4k` does.
+        fn map_4k(&mut self, va: u64) -> (usize, usize) {
+            let (i3, i2, i1, i0, _) = va_indices_4k(va);
+            let p2 = self.find_or_alloc(0, i3, 1);
+            let p1 = self.find_or_alloc(p2, i2, 2);
+            let p0 = self.find_or_alloc(p1, i1, 3);
+            (p0, self.find_or_alloc(p0, i0, 4))
+        }
+
+        /// The PDE0 table for `va` and the 4K table under its slot, looking up only, as
+        /// `unmap_range` does.
+        fn find(&self, va: u64) -> Option<(usize, Option<usize>)> {
+            let (i3, i2, i1, i0, _) = va_indices_4k(va);
+            let tables = self.children.len();
+            let p2 = dir_child(&self.children[0], i3, tables)?;
+            let p1 = dir_child(&self.children[p2], i2, tables)?;
+            let p0 = dir_child(&self.children[p1], i1, tables)?;
+            Some((p0, dir_child(&self.children[p0], i0, tables)))
+        }
+    }
+
+    #[test]
+    fn tree_index_walk_finds_each_table_by_slot() {
+        // One 4K page in each of 600 consecutive 2 MiB slots from PDE0 slot 0xd6 of PDE1 slot
+        // 0x6f: the run spans four PDE0 tables (256 slots of 2 MiB each).
+        let base = 0x0000_7f8d_fac0_0000;
+        let count = 600;
+        // root, one PDE2 table, one PDE1 table, four PDE0 tables, one 4K table per 2 MiB slot
+        let tables = 1 + 1 + 1 + 4 + count;
+        let mut tree = TreeIndex::new();
+        let mut mapped = Vec::new();
+        for k in 0..count {
+            mapped.push(tree.map_4k(base + k as u64 * PAGE_2M));
+        }
+        assert_eq!(tree.children.len(), tables);
+        let mut page_tables: Vec<usize> = mapped.iter().map(|&(_, pt)| pt).collect();
+        page_tables.sort_unstable();
+        page_tables.dedup();
+        assert_eq!(page_tables.len(), count);
+        let mut pde0_tables: Vec<usize> = mapped.iter().map(|&(p0, _)| p0).collect();
+        pde0_tables.dedup();
+        assert_eq!(pde0_tables.len(), 4);
+
+        for (k, &(p0, pt)) in mapped.iter().enumerate() {
+            let va = base + k as u64 * PAGE_2M;
+            // a lookup finds the same tables
+            assert_eq!(tree.find(va), Some((p0, Some(pt))));
+            // every 4K page of that 2 MiB slot shares its table, and nothing is allocated
+            assert_eq!(tree.map_4k(va + PAGE_2M - PAGE_4K), (p0, pt));
+        }
+        assert_eq!(tree.children.len(), tables);
+
+        // The next 2 MiB slot has a PDE0 table but no 4K table under it: where
+        // `write_pte_2m` writes a 2 MiB PTE and `unmap_range` clears one.
+        assert_eq!(
+            tree.find(base + count as u64 * PAGE_2M),
+            Some((mapped[count - 1].0, None))
+        );
+        // a PDE1 slot never mapped has no PDE0 table
+        assert_eq!(tree.find(base + 8 * (1 << 29)), None);
+
+        // The same PDE1, PDE0 and PTE slot numbers under the next PDE2 slot get tables of their
+        // own: a new PDE1, PDE0 and 4K table, none shared with the first run.
+        let other = tree.map_4k(base + (1 << 38));
+        assert_eq!(tree.children.len(), tables + 3);
+        assert!(other.0 >= tables && other.1 >= tables);
+        assert_eq!(tree.find(base), Some((mapped[0].0, Some(mapped[0].1))));
+    }
+
+    #[test]
+    fn sysmem_address_mask_never_clobbers_pte_kind_bits() {
+        // High bits above bit 57 of phys (PTE bits 53:8) must be masked off so they
+        // never bleed into NV_MMU_VER2_PTE_KIND (bits 63:56).
+        let high_phys = 0xffff_ffff_ffff_f000u64;
+        let pte = make_pte_4k_kind(
+            high_phys,
+            false,
+            Protection::ReadWriteAtomic,
+            true,
+            PTE_KIND_PITCH,
+        );
+        assert_eq!(pte >> 56, PTE_KIND_PITCH);
+        assert_eq!((pte >> 8) & 0x0000_ffff_ffff_ffff, 0x0000_3fff_ffff_ffff);
+
+        let pde = make_single_pde(high_phys, false);
+        assert_eq!(pde >> 54, 0);
     }
 }

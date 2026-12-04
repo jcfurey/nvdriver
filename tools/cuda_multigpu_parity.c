@@ -172,6 +172,24 @@ static void format_uuid(const CUuuid_local *u, char out[40]) {
              u->bytes[12], u->bytes[13], u->bytes[14], u->bytes[15]);
 }
 
+static void *must_malloc(size_t bytes) {
+    void *p = malloc(bytes ? bytes : 1);
+    if (!p) {
+        fprintf(stderr, "malloc(%zu) failed\n", bytes);
+        exit(2);
+    }
+    return p;
+}
+
+static void *must_calloc(size_t nmemb, size_t size) {
+    void *p = calloc(nmemb ? nmemb : 1, size ? size : 1);
+    if (!p) {
+        fprintf(stderr, "calloc(%zu, %zu) failed\n", nmemb, size);
+        exit(2);
+    }
+    return p;
+}
+
 #define LOAD_SYM(handle, name, ret, args) \
     typedef ret (*fn_##name##_t) args; \
     fn_##name##_t p_##name = (fn_##name##_t)dlsym(handle, #name); \
@@ -267,8 +285,8 @@ int main(void) {
     const size_t BYTES = (size_t)N * sizeof(uint32_t);
     uint32_t *h_in[MAX_GPUS];
     uint32_t *h_out[MAX_GPUS];
-    uint32_t *h_tmp = (uint32_t *)malloc(BYTES);
-    uint32_t *h_expected_sum = (uint32_t *)calloc(N, sizeof(uint32_t));
+    uint32_t *h_tmp = (uint32_t *)must_malloc(BYTES);
+    uint32_t *h_expected_sum = (uint32_t *)must_calloc(N, sizeof(uint32_t));
     memset(h_in, 0, sizeof(h_in));
     memset(h_out, 0, sizeof(h_out));
 
@@ -286,8 +304,8 @@ int main(void) {
     };
 
     for (int g = 0; g < ngpus; g++) {
-        h_in[g] = (uint32_t *)malloc(BYTES);
-        h_out[g] = (uint32_t *)malloc(BYTES);
+        h_in[g] = (uint32_t *)must_malloc(BYTES);
+        h_out[g] = (uint32_t *)must_malloc(BYTES);
         uint32_t base = ((uint32_t)(g + 1)) << 28;
         uint32_t mult = MULT_SEEDS[g & 7];
         for (uint32_t i = 0; i < N; i++) {

@@ -53,6 +53,10 @@ import json
 from pathlib import Path
 import sys
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_pmu_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
 HERE = Path(__file__).resolve()
 exec(compile((HERE.with_name("pmu_original_environment.py")).read_text(),  # noqa: S102
              str(HERE.with_name("pmu_original_environment.py")), "exec"), globals())
@@ -67,15 +71,15 @@ rows, counts = [], {}
 before = bytes(cpu.mem_read(PMU, 0x1000))
 construct_pmu()
 state["instance_space"] = 2
-assert construct_engine() == 0
-assert word(PMU + 0xc20 + 0x84) == 0 and pointer(F_PMU + 0x5e0) == sym("_nv000008rm")
+require(construct_engine() == 0)
+require(word(PMU + 0xc20 + 0x84) == 0 and pointer(F_PMU + 0x5e0) == sym("_nv000008rm"))
 CONSTRUCTED = {"PMU+0x58c": byte(PMU + 0x58c), "PMU+0x56c": byte(PMU + 0x56c),
                "PMU+0x428": byte(PMU + 0x428), "PMU+0x429": byte(PMU + 0x429),
                "PMU+0x42b": byte(PMU + 0x42b), "PMU+0x42c": byte(PMU + 0x42c),
                "PMU+0xaf8": byte(PMU + 0xaf8), "Falcon+0x650": word(F_PMU + 0x650),
                "Falcon+0x3a7": byte(F_PMU + 0x3a7), "Falcon+0x5e8": word(F_PMU + 0x5e8),
                "*Falcon+0x5e0": word(pointer(F_PMU + 0x5e0))}
-assert CONSTRUCTED["PMU+0x58c"] == 1 and CONSTRUCTED["Falcon+0x650"] == 1, CONSTRUCTED
+require(CONSTRUCTED["PMU+0x58c"] == 1 and CONSTRUCTED["Falcon+0x650"] == 1, CONSTRUCTED)
 
 # ------------------------------------------------------------- InitLocked
 b(VBIOS + 0x2d6, 1)
@@ -83,12 +87,12 @@ del trace[:]
 state.update(addresses=[V100_PMU["instance"], V100_PMU["surface"], V100_PMU["buffer"]],
              virtual=[V100_PMU["surface_va"], V100_PMU["buffer_va"]], counts={}, fail={},
              reads={}, checks=[])
-assert call("_nv051858rm", GPU, PMUX) == 0
+require(call("_nv051858rm", GPU, PMUX) == 0)
 INIT_EVENTS = [token for token in trace if not token.startswith(("m:", "u:", "df", "sd"))]
 FILLS = [token for token in trace if token.startswith("m:")]
-assert INIT_EVENTS[:6] == [
+require(INIT_EVENTS[:6] == [
     "vc:90f1:1:0:1fffffff:4000810:0", "dc:1000:0:1:2:1:4:0", "da:e:1000:0:7fdf7e000",
-    "z:7fdf7e000:1000:0", "dc:207a00:0:0:2:1:4:0", "da:e:207a00:0:7fdb98000"], INIT_EVENTS
+    "z:7fdf7e000:1000:0", "dc:207a00:0:0:2:1:4:0", "da:e:207a00:0:7fdb98000"], INIT_EVENTS)
 b(F_PMU + 0x3a4, 0)  # stored by the light-secure manager's Load, which follows InitLocked
 b(GPU + 0x915, 1)
 INITIALISED = pmu_snapshot()
@@ -140,15 +144,20 @@ FIRST, LAST = 147279, 147456
 CLOCK_LINES = (147426, 147431)  # the clock manager's own register reads
 traced = transcript_reads(FIRST, LAST)
 status, events = load_case("T", traced, lp=1)
-assert status == 0
+require(status == 0)
 registers = [token for token in events if token[:2] in ("r:", "w:")]
 expected = [token for line, token in transcript_numbered(FIRST, LAST)
             if not CLOCK_LINES[0] <= line <= CLOCK_LINES[1]]
-assert registers == expected, next(
-    (index, a, e) for index, (a, e) in enumerate(zip(registers + [None], expected)) if a != e)
+if registers != expected:
+    mismatch = next(
+        (index, a, e)
+        for index, (a, e) in enumerate(zip(registers + [None], expected + [None]))
+        if a != e
+    )
+    require(False, mismatch)
 ARGUMENTS_TRACED = bytes(cpu.mem_read(PMU + 0xd30, 0x30))
-assert ARGUMENTS_TRACED.hex() == (
-    "00bf2f20" + "00" * 24 + "00000004" + "00000000" + "007a2020" + "00000000" + "00000000")
+require(ARGUMENTS_TRACED.hex() == (
+    "00bf2f20" + "00" * 24 + "00000004" + "00000000" + "007a2020" + "00000000" + "00000000"))
 PHYSICAL = {"lines": [FIRST, LAST], "register_accesses_compared": len(registers),
             "not_compared": {
                 "147278": "read of 0x1598 inside the VBIOS function at +238 (fixture)",
@@ -236,10 +245,10 @@ for vbios in (0x1000, 0x22081045, 0x22082045, 0xffffffff):
 for vbios in (0x2000, 0x22082045, 0xffff0fff):
     vary(vbios=vbios, r10a100=[0x20])
 
+CHECK_MODE = "--check" in sys.argv
 out = ROOT / "target/gpu-stage"
-out.mkdir(parents=True, exist_ok=True)
 oracle = "\n".join(rows) + "\n"
-(out / "original-pmu-ls-start.txt").write_text(oracle)
+write_or_check_text(out / "original-pmu-ls-start.txt", oracle, check=CHECK_MODE)
 report = {
     "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,
     "environment": "tools/check_gpu_acr_load_binary.py up to and including its traced Load, "
@@ -260,6 +269,6 @@ report = {
     "scope": "Original GV100 PMU class constructor, ConstructEngine, InitLocked and Load. "
              "Register values, time, memory, address-space, clock, fuse and interrupt "
              "services are fixture-supplied; no hardware executed."}
-(ROOT / "reports/gpu-pmu-ls-start-original.json").write_text(json.dumps(report, indent=2) + "\n")
+write_or_check_json(ROOT / "reports/gpu-pmu-ls-start-original.json", report, check=CHECK_MODE)
 print(f"{len(rows)} original PMU start cases {counts}; traced case: {len(registers)} register "
       f"accesses equal transcript lines {FIRST}-{LAST}; oracle sha256 {report['oracle_sha256']}")

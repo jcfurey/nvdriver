@@ -1,0 +1,398 @@
+diff --git a/src/nvidia/kernel/gp107_firmware.rs b/src/nvidia/kernel/gp107_firmware.rs
+index ff0b8887..51bbf038 100644
+--- a/src/nvidia/kernel/gp107_firmware.rs
++++ b/src/nvidia/kernel/gp107_firmware.rs
+@@ -379,6 +379,17 @@ pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
+ // The P104-100 reports a 0xd5800-byte MAIN image. Its page-aligned clone
+ // shares this region with the original image, ahead of the GPFIFO.
+ const CONTEXT_LIMIT: usize = 0x1b0000;
++fn main_clone_offset(main_bytes: usize) -> Result<u64, i32> {
++    if !(0x1000..=CONTEXT_LIMIT).contains(&main_bytes) || main_bytes & 3 != 0 {
++        return Err(-22);
++    }
++    let aligned = (main_bytes as u64).div_ceil(PAGE) * PAGE;
++    if aligned + main_bytes as u64 > CONTEXT_LIMIT as u64 {
++        return Err(-22);
++    }
++    Ok(CONTEXT_PREFIX as u64 + aligned)
++}
++
+ const GPFIFO_BYTES: usize = 2 * PAGE as usize;
+ const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
+ const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
+@@ -1496,9 +1507,7 @@ fn verify_context_transfer(
+         inst_block_word_vidmem, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE,
+     };
+     use nv_rs_core::gpu::gr_fecs_start::FECS_HOST_INTERRUPT_ENABLE;
+-    if !(0x1000..=CONTEXT_LIMIT).contains(&main_bytes) || main_bytes & 3 != 0 {
+-        return Err(-22);
+-    }
++    let clone_offset = main_clone_offset(main_bytes)?;
+ 
+     let pci = aperture.guard.pci_token();
+     unsafe { nv_rs_bringup_note(pci, 0x4c47_0051, main_bytes as u32) };
+@@ -1560,7 +1569,7 @@ fn verify_context_transfer(
+         if changed == 0 {
+             return Err(-5);
+         }
+-        verify_context_reuse(aperture, channel, main_bytes)
++        verify_context_reuse(aperture, channel, main_bytes, clone_offset)
+     })();
+     if result.is_err() {
+         if let Some(trace) = &trace {
+@@ -1599,19 +1608,14 @@ fn flush_p104_golden_header(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+ /// channel slot before restoring the framebuffer.
+ #[inline(never)]
+ fn verify_context_reuse(
+-    aperture: &mut Aperture<'_>, channel: &ScratchChannel, main_bytes: usize,
++    aperture: &mut Aperture<'_>, channel: &ScratchChannel, main_bytes: usize, clone_offset: u64,
+ ) -> Result<(), i32> {
+     const REUSE_INSTANCE_OFFSET: u64 = 0x20000;
+     const PUSH_OFFSET: u64 = 0x40000;
+     const OUTPUT_OFFSET: u64 = 0x41000;
+     const MARKER: u32 = 0x51c0_da42;
+     let image = channel.data + CONTEXT_PREFIX as u64;
+-    let clone_offset = CONTEXT_PREFIX as u64 + (main_bytes as u64).div_ceil(PAGE) * PAGE;
+-    let ring_offset = (GOLDEN_BUFFER_OFFSET - GPFIFO_BYTES) as u64;
+     unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_00d3, (clone_offset + main_bytes as u64) as u32) };
+-    if clone_offset + main_bytes as u64 > ring_offset {
+-        return Err(-22);
+-    }
+ 
+     if channel.unpublished_direct() {
+         channel.check_direct_fifo_idle(aperture.guard)?;
+@@ -1663,7 +1667,7 @@ fn verify_context_reuse(
+     for (index, word) in push.iter().enumerate() {
+         aperture.write(channel.data + PUSH_OFFSET + index as u64 * 4, *word)?;
+     }
+-    let ring = channel.data + ring_offset;
++    let ring = channel.data + (GOLDEN_BUFFER_OFFSET - GPFIFO_BYTES) as u64;
+     aperture.write(ring, (GRAPHICS_VA + PUSH_OFFSET) as u32)?;
+     aperture.write(ring + 4, (push.len() as u32) << 10)?;
+     aperture.guard.write(0x70000, 1)?;
+@@ -1957,33 +1961,66 @@ impl ActiveAcrCycle<'_> {
+             let gr_mask = direct_teardown_step(pci, 1, gr_mask)?;
+             direct_teardown_step(pci, 1, stop_direct_gr(aperture.guard, gr_mask))?;
+             direct_teardown_step(pci, 2, require_direct_fifo_idle(aperture.guard, channel))?;
+-            direct_teardown_step(pci, 3, restore_direct_register(
++
++            // Both aperture restores require an idle FIFO, but are independent.
++            let userd = direct_teardown_step(pci, 3, restore_direct_register(
+                 aperture.guard, FIFO_USERD_BAR, channel.previous_userd_bar,
+-            ))?;
+-            direct_teardown_step(pci, 4, (|| {
++            ));
++            let bar1 = direct_teardown_step(pci, 4, (|| {
++                if !crate::gp107_gr::valid_trace_word(channel.previous_bar1) {
++                    return Err(-5);
++                }
+                 aperture.guard.write(BAR1_BLOCK, channel.previous_bar1)?;
+                 wait_register(aperture.guard, BAR_BIND_STATUS, |value| {
+                     crate::gp107_gr::valid_trace_word(value) && value & 3 == 0
+                 })?;
+                 check_direct_register(aperture.guard, BAR1_BLOCK, channel.previous_bar1)
+-            })())?;
+-            unsafe { nv_rs_bringup_note(pci, 0x4c47_006a, 1) };
+-            direct_teardown_step(pci, 5, channel.restore_mmu(aperture.guard))?;
+-            if self.state.touched_sec2 {
+-                if self.sec2_mask & gr_mask != 0 {
+-                    return direct_teardown_step(pci, 6, Err(-5));
+-                }
+-                direct_teardown_step(pci, 6, reset_falcon(aperture.guard, SEC2))?;
+-                direct_teardown_step(pci, 6, masked_write(aperture.guard, PMC_ENABLE, self.sec2_mask, self.sec2_pmc))?;
+-            }
+-            if self.state.started {
+-                direct_teardown_step(pci, 7, unload_protection(
+-                    aperture, self.code, self.instance, self.unload, self.unload_image.bytes(),
+-                ))?;
++            })());
++            let apertures = userd.and(bar1);
++            if apertures.is_ok() {
++                unsafe { nv_rs_bringup_note(pci, 0x4c47_006a, 1) };
+             }
+-            direct_teardown_step(pci, 8, wpr_bounds(aperture.guard).and_then(|bounds| {
+-                if bounds == self.before { Ok(()) } else { Err(-5) }
+-            }))?;
++
++            // These restores do not use BAR1. Reconfirm GR is stopped before
++            // changing the MMU or starting the SEC2 unload over PRAMIN.
++            let remaining = (|| {
++                direct_teardown_step(pci, 5, read_direct_gr_off(aperture.guard, gr_mask))?;
++                let mmu = direct_teardown_step(pci, 5, channel.restore_mmu(aperture.guard));
++                let sec2 = direct_teardown_step(pci, 6, (|| {
++                    if !self.state.touched_sec2 {
++                        return Ok(());
++                    }
++                    if self.sec2_mask & (gr_mask | PMC_ENABLE_FIFO) != 0 {
++                        return Err(-5);
++                    }
++                    let enabled = read_direct_register(aperture.guard, PMC_ENABLE)?;
++                    if enabled & gr_mask != 0 {
++                        return Err(-5);
++                    }
++                    reset_falcon(aperture.guard, SEC2)?;
++                    let saved = (enabled & !self.sec2_mask) | (self.sec2_pmc & self.sec2_mask);
++                    restore_direct_register(aperture.guard, PMC_ENABLE, saved)
++                })());
++                let unload = mmu.and(sec2).and_then(|()| {
++                    if !self.state.started {
++                        return Ok(());
++                    }
++                    direct_teardown_step(pci, 7, (|| {
++                        read_direct_gr_off(aperture.guard, gr_mask)?;
++                        unload_protection(
++                            aperture, self.code, self.instance, self.unload, self.unload_image.bytes(),
++                        )
++                    })())
++                });
++                let wpr = direct_teardown_step(pci, 8, wpr_bounds(aperture.guard).and_then(|bounds| {
++                    if bounds == self.before { Ok(()) } else { Err(-5) }
++                }));
++                unload.and(wpr)
++            })();
++
++            // BAR1 or USERD may still reference scratch. Keep the VRAM image
++            // and DMA backing intact until all detach prerequisites are proven.
++            apertures.and(remaining)?;
+             direct_teardown_step(pci, 9, read_direct_gr_off(aperture.guard, gr_mask))?;
+             direct_teardown_step(pci, 9, write_image(aperture, self.shadow, self.original.bytes()))?;
+             direct_teardown_step(pci, 10, check_image(aperture, self.shadow, self.original.bytes()))?;
+@@ -1992,29 +2029,23 @@ impl ActiveAcrCycle<'_> {
+             direct_teardown_step(pci, 11, flush)
+         })();
+ 
+-        // Restore the CPU selector even on failure. GR stays in reset unless
+-        // every restore and readback, including the selector, has passed.
++        // PRAMIN_WINDOW is the CPU selector. Restore it even on failure. An
++        // open LinuxDma dropped with the cycle retains outstanding DMA backing.
+         let window = direct_teardown_step(pci, 12, restore_direct_register(
+             aperture.guard, PRAMIN_WINDOW, aperture.original,
+         ));
+         let result = result.and(window).and_then(|()| {
+-            // Match normal cleanup: the full saved PMC word belongs to this
+-            // cycle only after enable_controller_engines took ownership.
+-            let restored = if self.state.enabled_controller_engines {
+-                restore_direct_register(aperture.guard, PMC_ENABLE, self.sec2_pmc)
+-            } else {
+-                Err(-5)
+-            };
+-            direct_teardown_step(pci, 13, restored)
++            let mask = gr_mask?;
++            if !self.state.enabled_controller_engines
++                || !crate::gp107_gr::valid_trace_word(self.sec2_pmc)
++            {
++                return direct_teardown_step(pci, 13, Err(-5));
++            }
++            direct_teardown_step(pci, 13, read_direct_gr_off(aperture.guard, mask))?;
++            restore_direct_pmc(aperture.guard, self.sec2_pmc, mask)
+         });
+         if let Err(error) = result {
+             aperture.guard.latch_direct_teardown(error);
+-            if let Ok(mask) = gr_mask {
+-                let held = direct_teardown_step(pci, 14, stop_direct_gr(aperture.guard, mask));
+-                if held.is_ok() {
+-                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0325, 1) };
+-                }
+-            }
+             return Err(error);
+         }
+         unsafe { nv_rs_bringup_note(pci, 0x4c47_0316, channel.chid) };
+@@ -2057,16 +2088,35 @@ fn check_direct_register(guard: &mut LockedGpuRegisters, register: u32, expected
+     Ok(())
+ }
+ 
++fn read_direct_register(guard: &mut LockedGpuRegisters, register: u32) -> Result<u32, i32> {
++    let value = guard.read(register)?;
++    if crate::gp107_gr::valid_trace_word(value) { Ok(value) } else { Err(-5) }
++}
++
+ fn restore_direct_register(guard: &mut LockedGpuRegisters, register: u32, expected: u32) -> Result<(), i32> {
++    if !crate::gp107_gr::valid_trace_word(expected) {
++        return Err(-5);
++    }
+     guard.write(register, expected)?;
+     check_direct_register(guard, register, expected)
+ }
+ 
+-fn stop_direct_gr(guard: &mut LockedGpuRegisters, mask: u32) -> Result<(), i32> {
+-    let enabled = guard.read(PMC_ENABLE)?;
+-    if !crate::gp107_gr::valid_trace_word(enabled) {
+-        return Err(-5);
++fn restore_direct_pmc(guard: &mut LockedGpuRegisters, saved: u32, mask: u32) -> Result<(), i32> {
++    let pci = guard.pci_token();
++    let result = direct_teardown_step(pci, 13, restore_direct_register(guard, PMC_ENABLE, saved));
++    if result.is_err() {
++        // The saved-word write may have reached PMC. Clear GR from that same
++        // known word even if PMC cannot be read. Log whether we proved it off.
++        let held = restore_direct_register(guard, PMC_ENABLE, saved & !mask);
++        if direct_teardown_step(pci, 14, held).is_ok() {
++            unsafe { nv_rs_bringup_note(pci, 0x4c47_0325, 1) };
++        }
+     }
++    result
++}
++
++fn stop_direct_gr(guard: &mut LockedGpuRegisters, mask: u32) -> Result<(), i32> {
++    let enabled = read_direct_register(guard, PMC_ENABLE)?;
+     guard.write(PMC_ENABLE, enabled & !mask)?;
+     read_direct_gr_off(guard, mask)
+ }
+diff --git a/src/nvidia/kernel/gp107_gr.rs b/src/nvidia/kernel/gp107_gr.rs
+index ba847742..20758d4e 100644
+--- a/src/nvidia/kernel/gp107_gr.rs
++++ b/src/nvidia/kernel/gp107_gr.rs
+@@ -11,6 +11,7 @@ const FIFO_ACCESS_ENABLE: u32 = 0x0001_0001;
+ const GR_STATUS: u32 = 0x40060c;
+ const GR_ACTIVITY: u32 = 0x400700;
+ const FIFO_ENGINE_STATUS: u32 = nv_rs_core::fifo::load::ENGINE_STATUS;
++const FIFO_ENGINE_CHSW: u32 = 0x8000;
+ const NOTE_GO_IDLE_INDEX: u32 = 0x4c47_0250;
+ const NOTE_GO_IDLE_BEFORE: u32 = 0x4c47_0251;
+ const NOTE_GO_IDLE_TIMEOUT: u32 = 0x4c47_0254;
+@@ -161,9 +162,13 @@ pub(super) fn p104_snapshot_target(guard: &LockedGpuRegisters) -> bool {
+ /// GR_ACTIVITY refreshes the FIFO engine status. Capture the three raw words
+ /// without changing the fence predicates or turning a diagnostic read into an error.
+ fn go_idle_before(guard: &mut LockedGpuRegisters) -> [u32; 3] {
++    go_idle_sample(guard, FIFO_ENGINE_STATUS)
++}
++
++fn go_idle_sample(guard: &mut LockedGpuRegisters, engine_status: u32) -> [u32; 3] {
+     let activity = guard.read(GR_ACTIVITY).unwrap_or(u32::MAX);
+     let status = guard.read(GR_STATUS).unwrap_or(u32::MAX);
+-    let fifo = guard.read(FIFO_ENGINE_STATUS).unwrap_or(u32::MAX);
++    let fifo = guard.read(engine_status).unwrap_or(u32::MAX);
+     [status, activity, fifo]
+ }
+ 
+@@ -574,6 +579,8 @@ impl GoldenInit {
+         if let Some(trace) = trace.as_deref_mut() {
+             trace.enable = Some((go_idle_before(guard), [u32::MAX; 3]));
+         }
++        let mut snapshot_armed = p104_snapshot_target(guard);
++        let engine_status = snapshot_armed.then(|| p104_gr_engine_status(guard)).transpose()?;
+         guard.write(0x400208, 0x8000_0000)?;
+         if let Some((_, after)) = trace.as_deref_mut().and_then(|trace| trace.enable.as_mut()) {
+             *after = go_idle_before(guard);
+@@ -581,7 +588,6 @@ impl GoldenInit {
+         let result = (|| {
+             let (records, _) = self.bundles.bytes().as_chunks::<8>();
+             let mut previous = None;
+-            let mut snapshot_armed = p104_snapshot_target(guard);
+             for (index, record) in records.iter().enumerate() {
+                 let address = word(&record[..4]);
+                 let data = word(&record[4..]);
+@@ -592,7 +598,7 @@ impl GoldenInit {
+                 let go_idle = address as u16 == 0xe100;
+                 let before = if snapshot_armed && go_idle {
+                     snapshot_armed = false;
+-                    Some(go_idle_before(guard))
++                    Some(go_idle_sample(guard, engine_status.unwrap_or(FIFO_ENGINE_STATUS)))
+                 } else {
+                     None
+                 };
+@@ -610,13 +616,17 @@ impl GoldenInit {
+                 }
+                 let mut timeout = None;
+                 let result = if go_idle {
+-                    wait_graphics_capture(guard, GR_STATUS, 1, before.as_ref().map(|_| &mut timeout))
++                    wait_graphics_capture(
++                        guard, GR_STATUS, 1, engine_status, before.as_ref().map(|_| &mut timeout),
++                    )
+                 } else {
+                     Ok(())
+                 };
+                 let idle_failed = result.is_err();
+                 if let Err(error) = result.and_then(|()| {
+-                    wait_graphics_capture(guard, GR_ACTIVITY, 4, before.as_ref().map(|_| &mut timeout))
++                    wait_graphics_capture(
++                        guard, GR_ACTIVITY, 4, engine_status, before.as_ref().map(|_| &mut timeout),
++                    )
+                 }) {
+                     if let Some(before) = units_before.filter(|_| idle_failed) {
+                         let after = p104_gr_unit_status(guard);
+@@ -656,7 +666,7 @@ fn word(bytes: &[u8]) -> u32 {
+ 
+ #[inline(never)]
+ fn wait_graphics(guard: &mut LockedGpuRegisters, status: u32, busy: u32) -> Result<(), i32> {
+-    wait_graphics_capture(guard, status, busy, None)
++    wait_graphics_capture(guard, status, busy, None, None)
+ }
+ 
+ #[inline(never)]
+@@ -664,23 +674,33 @@ fn wait_graphics_capture(
+     guard: &mut LockedGpuRegisters,
+     status: u32,
+     busy: u32,
++    engine_status: Option<u32>,
+     mut snapshot: Option<&mut Option<[u32; 3]>>,
+ ) -> Result<(), i32> {
+     let mut clock = LinuxClock;
+     let start = clock.monotonic_ns();
+     loop {
+-        // Nouveau gf100_gr_wait_idle refreshes the FIFO engine state
+-        // through GR_ACTIVITY before sampling the GR busy bit.
+-        if status == GR_STATUS {
+-            let _ = guard.read(GR_ACTIVITY)?;
+-        }
++        // Nouveau gf100_gr_wait_idle refreshes PFIFO through GR_ACTIVITY.
++        let activity = if status == GR_STATUS { Some(guard.read(GR_ACTIVITY)?) } else { None };
+         let value = guard.read(status)?;
+-        if value & busy == 0 {
++        let engine = match (status, engine_status) {
++            (GR_STATUS, Some(reg)) => Some(guard.read(reg)?),
++            _ => None,
++        };
++        if engine_status.is_some() && (!valid_trace_word(value)
++            || activity.is_some_and(|word| !valid_trace_word(word))
++            || engine.is_some_and(|word| !valid_trace_word(word)))
++        {
++            return Err(-5);
++        }
++        if value & busy == 0 && !engine.is_some_and(|word| word & FIFO_ENGINE_CHSW != 0) {
+             return Ok(());
+         }
+         if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+-            let activity = guard.read(GR_ACTIVITY).unwrap_or(u32::MAX);
+-            let engine = guard.read(FIFO_ENGINE_STATUS).unwrap_or(u32::MAX);
++            let activity = activity.unwrap_or(value);
++            let engine = engine.unwrap_or_else(|| {
++                guard.read(engine_status.unwrap_or(FIFO_ENGINE_STATUS)).unwrap_or(u32::MAX)
++            });
+             if let Some(snapshot) = snapshot.as_deref_mut() {
+                 let gr = if status == GR_STATUS {
+                     value
+@@ -701,6 +721,34 @@ fn wait_graphics_capture(
+     }
+ }
+ 
++// Nouveau v6.8 gk104 TOP ENUM gives the PFIFO slot for engine type GR.
++#[inline(never)]
++fn p104_gr_engine_status(guard: &mut LockedGpuRegisters) -> Result<u32, i32> {
++    let mut slot = None;
++    let mut kind = None;
++    let mut graphics = None;
++    for index in 0..64 {
++        let entry = guard.read(0x22700 + index * 4)?;
++        if !valid_trace_word(entry) {
++            return Err(-5);
++        }
++        match entry & 3 {
++            0 => continue,
++            2 if entry & 0x20 != 0 => slot = Some((entry >> 26) & 15),
++            3 => kind = Some((entry >> 2) & 0x1fff_ffff),
++            _ => (),
++        }
++        if entry & 0x8000_0000 == 0 {
++            if kind == Some(0) && graphics.replace(slot.ok_or(-19)?).is_some() {
++                return Err(-5);
++            }
++            slot = None;
++            kind = None;
++        }
++    }
++    graphics.map(|id| FIFO_ENGINE_STATUS + id * 8).ok_or(-19)
++}
++
+ fn gpc_register(gpc: usize, offset: u32) -> u32 {
+     0x500000 + gpc as u32 * 0x8000 + offset
+ }

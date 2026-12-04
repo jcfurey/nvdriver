@@ -7,12 +7,17 @@
 #include "thread_state_adapter.h"
 void *nv_rs_thread_storage_alloc(size_t bytes)
 {
+    if (!bytes || !nv_rs_thread_process_context())
+        return NULL;
     return kzalloc(bytes, GFP_KERNEL);
 }
 void nv_rs_thread_storage_free(void *allocation) { kfree(allocation); }
 void *nv_rs_thread_lock_create(void)
 {
-    spinlock_t *lock = kmalloc(sizeof(*lock), GFP_KERNEL);
+    spinlock_t *lock;
+    if (!nv_rs_thread_process_context())
+        return NULL;
+    lock = kmalloc(sizeof(*lock), GFP_KERNEL);
     if (lock)
         spin_lock_init(lock);
     return lock;
@@ -37,7 +42,11 @@ void *nv_rs_thread_task_get(u32 *flags)
     get_task_struct(current);
     return current;
 }
-void nv_rs_thread_task_put(void *task) { put_task_struct((struct task_struct *)task); }
+void nv_rs_thread_task_put(void *task)
+{
+    if (task)
+        put_task_struct((struct task_struct *)task);
+}
 bool nv_rs_thread_task_current(void *task)
 {
     /* Identity-only: registry lookup holds an IRQ-saving spinlock. */

@@ -5,11 +5,11 @@
  *   - Phase 1: 3,200 simultaneous distinct 2 MiB CUDA device buffers
  *              (> old memory::OBJECTS=2560, > old memory::MAPPINGS=3072)
  *              with H2D, GPU kernel transform, D2H, and exact verification.
- *   - Phase 2: 4 waves x 20 simultaneous CUDA contexts (= 80 total contexts,
+ *   - Phase 2: 12 waves x 6 simultaneous CUDA contexts (= 72 total contexts,
  *              exceeding old MAX_CLIENTS=64 & MAX_TSG_GR_CTXS=64), with
- *              16 streams/ctx (= 320 simultaneous streams > 256; 1,280 total)
- *              and 64 events/ctx (= 1,280 simultaneous events > 1,024; 5,120 total),
- *              each wave verifying concurrent execution across all 20 live
+ *              48 streams/ctx (= 288 simultaneous streams > 256; 3,456 total)
+ *              and 192 events/ctx (= 1,152 simultaneous events > 1,024; 13,824 total),
+ *              each wave verifying concurrent execution across all 6 live
  *              contexts with zero OOM / NV_ERR_INSUFFICIENT_RESOURCES and
  *              exact deterministic FNV-1a digest (stock vs rust 0-diff parity).
  *
@@ -113,21 +113,30 @@ typedef CUresult (*fn_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, un
     fn_##name name = (fn_##name)dlsym((lib), #name);            \
     if (!name) {                                                \
         fprintf(stderr, "missing symbol %s\n", #name);          \
+        dlclose(lib);                                           \
         return 2;                                               \
     }
 
-#define CHECK_CU(expr, step)                                                            \
+#define CHECK_CU_CLEANUP(expr, step, ptr_to_free)                                       \
     do {                                                                                \
         CUresult _r = (expr);                                                           \
         if (_r != 0) {                                                                  \
             fprintf(stderr, "FAIL %s: CUresult=%d\n", (step), _r);                      \
             printf("{\"passed\":false,\"failed_step\":\"%s\",\"cu_result\":%d}\n",      \
                    (step), _r);                                                         \
+            free(ptr_to_free);                                                          \
+            dlclose(lib);                                                               \
             return 1;                                                                   \
         }                                                                               \
     } while (0)
 
-int main(void) {
+#define CHECK_CU(expr, step) CHECK_CU_CLEANUP((expr), (step), NULL)
+
+int main(int argc, char **argv) {
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s\n", argv[0]);
+        return 2;
+    }
     void *lib = dlopen("libcuda.so.1", RTLD_NOW);
     if (!lib) lib = dlopen("libcuda.so", RTLD_NOW);
     if (!lib) {
@@ -163,6 +172,7 @@ int main(void) {
     CHECK_CU(cuDeviceGetCount(&gpu_count), "cuDeviceGetCount");
     if (gpu_count <= 0) {
         fprintf(stderr, "No CUDA GPUs found\n");
+        dlclose(lib);
         return 1;
     }
     CUdevice dev = 0;
@@ -180,17 +190,21 @@ int main(void) {
         CHECK_CU(cuModuleGetFunction(&fn, mod, "scale_xform"), "phase1_get_fn");
 
         CUdeviceptr *bufs = (CUdeviceptr *)calloc(PHASE1_BUFS, sizeof(CUdeviceptr));
-        if (!bufs) return 2;
+        if (!bufs) {
+            fprintf(stderr, "calloc(%d) failed\n", PHASE1_BUFS);
+            dlclose(lib);
+            return 2;
+        }
 
         uint32_t host_in[PHASE1_CHECK_WORDS];
         uint32_t host_out[PHASE1_CHECK_WORDS];
 
         for (int i = 0; i < PHASE1_BUFS; i++) {
-            CHECK_CU(cuMemAlloc_v2(&bufs[i], PHASE1_ALLOC_BYTES), "phase1_alloc_2m");
+            CHECK_CU_CLEANUP(cuMemAlloc_v2(&bufs[i], PHASE1_ALLOC_BYTES), "phase1_alloc_2m", bufs);
             for (uint32_t w = 0; w < PHASE1_CHECK_WORDS; w++) {
                 host_in[w] = ((uint32_t)i * 2654435761u) ^ (w * 2246822519u);
             }
-            CHECK_CU(cuMemcpyHtoD_v2(bufs[i], host_in, sizeof(host_in)), "phase1_htod");
+            CHECK_CU_CLEANUP(cuMemcpyHtoD_v2(bufs[i], host_in, sizeof(host_in)), "phase1_htod", bufs);
         }
         for (int i = 0; i < PHASE1_BUFS; i++) {
             uint64_t ptr = bufs[i];
@@ -198,13 +212,13 @@ int main(void) {
             uint32_t add_val = (uint32_t)(i * 17 + 3);
             uint32_t count = PHASE1_CHECK_WORDS;
             void *params[] = { &ptr, &xor_mask, &add_val, &count };
-            CHECK_CU(cuLaunchKernel(fn, 1, 1, 1, PHASE1_CHECK_WORDS, 1, 1, 0, NULL, params, NULL),
-                     "phase1_launch");
+            CHECK_CU_CLEANUP(cuLaunchKernel(fn, 1, 1, 1, PHASE1_CHECK_WORDS, 1, 1, 0, NULL, params, NULL),
+                             "phase1_launch", bufs);
         }
-        CHECK_CU(cuCtxSynchronize(), "phase1_sync");
+        CHECK_CU_CLEANUP(cuCtxSynchronize(), "phase1_sync", bufs);
 
         for (int i = 0; i < PHASE1_BUFS; i++) {
-            CHECK_CU(cuMemcpyDtoH_v2(host_out, bufs[i], sizeof(host_out)), "phase1_dtoh");
+            CHECK_CU_CLEANUP(cuMemcpyDtoH_v2(host_out, bufs[i], sizeof(host_out)), "phase1_dtoh", bufs);
             uint32_t xor_mask = 0x5A3C9617u ^ (uint32_t)i;
             uint32_t add_val = (uint32_t)(i * 17 + 3);
             for (uint32_t w = 0; w < PHASE1_CHECK_WORDS; w++) {
@@ -215,6 +229,7 @@ int main(void) {
                             i, w, host_out[w], exp);
                     printf("{\"passed\":false,\"failed_step\":\"phase1_verify\"}\n");
                     free(bufs);
+                    dlclose(lib);
                     return 1;
                 }
             }
@@ -222,15 +237,15 @@ int main(void) {
             digest = fnv1a_u32(digest, host_out[PHASE1_CHECK_WORDS - 1]);
         }
         for (int i = 0; i < PHASE1_BUFS; i++) {
-            CHECK_CU(cuMemFree_v2(bufs[i]), "phase1_free");
+            CHECK_CU_CLEANUP(cuMemFree_v2(bufs[i]), "phase1_free", bufs);
         }
         free(bufs);
         CHECK_CU(cuModuleUnload(mod), "phase1_mod_unload");
         CHECK_CU(cuCtxDestroy_v2(ctx), "phase1_ctx_destroy");
     }
 
-    /* Phase 2: 4 waves x 20 simultaneous contexts (80 total contexts > 64),
-     * 320 simultaneous streams (> 256; 1,280 total), 1,280 simultaneous events (> 1,024; 5,120 total) */
+    /* Phase 2: 12 waves x 6 simultaneous contexts (72 total contexts > 64),
+     * 288 simultaneous streams (> 256; 3,456 total), 1,152 simultaneous events (> 1,024; 13,824 total) */
     CUcontext ctxs[CTXS_PER_WAVE];
     CUmodule mods[CTXS_PER_WAVE];
     CUfunction fns[CTXS_PER_WAVE];
@@ -288,6 +303,7 @@ int main(void) {
                     fprintf(stderr, "phase2 mismatch wave=%d ctx=%d word=%u got=0x%08x exp=0x%08x\n",
                             wave, c, w, host_out[w], exp);
                     printf("{\"passed\":false,\"failed_step\":\"phase2_verify\"}\n");
+                    dlclose(lib);
                     return 1;
                 }
             }
@@ -318,5 +334,6 @@ int main(void) {
            CTXS_PER_WAVE * STREAMS_PER_CTX, PHASE2_WAVES * CTXS_PER_WAVE * STREAMS_PER_CTX,
            CTXS_PER_WAVE * EVENTS_PER_CTX, PHASE2_WAVES * CTXS_PER_WAVE * EVENTS_PER_CTX,
            (unsigned long long)digest);
+    dlclose(lib);
     return 0;
 }

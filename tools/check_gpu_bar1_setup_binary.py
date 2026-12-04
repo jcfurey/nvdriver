@@ -71,12 +71,16 @@ import random
 import sys
 from pathlib import Path
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_bar1_engine_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
+
 HERE = Path(__file__).resolve()
 SOURCE = HERE.with_name("check_gpu_bar2_setup_binary.py")
 INSTALL = "for name, handler in HANDLERS.items():"
 CASES = "\nrows = []\n"
 source = SOURCE.read_text()
-assert source.count(INSTALL) == 1 and source.count(CASES) == 1
+require(source.count(INSTALL) == 1 and source.count(CASES) == 1)
 exec(compile(source[:source.index(INSTALL)], str(SOURCE), "exec"), globals())  # noqa: S102
 
 # ------------------------------------------------------------ fixture replacements
@@ -117,7 +121,7 @@ def fill(a):
     if not phase2() or not in_bar2(a[0]):
         return base_fill(a)
     offset, value, size = a[0] - BAR2, a[1] & 0xff, a[2] & 0xffffffff
-    assert (offset & 0xfff) + size <= 0x1000
+    require((offset & 0xfff) + size <= 0x1000)
     physical = translate(offset)
     fb_store(physical, bytes([value]) * size)
     emit(f"Z:{offset:x}:{physical:x}:{size:x}:{value:x}")
@@ -128,11 +132,11 @@ def copy(a):
     if not phase2():
         return base_copy(a)
     destination, source_address, size = a[0], a[1], a[2] & 0xffffffff
-    assert not in_bar2(source_address)
+    require(not in_bar2(source_address))
     data = bytes(cpu.mem_read(source_address, size))
     if in_bar2(destination):
         offset = destination - BAR2
-        assert (offset & 0xfff) + size <= 0x1000
+        require((offset & 0xfff) + size <= 0x1000)
         physical = translate(offset)
         fb_store(physical, data)
         emit(f"C:{offset:x}:{physical:x}:{data.hex()}")
@@ -188,7 +192,7 @@ def unmap_descriptor(a):
     if not phase2():
         return base_unmap_descriptor(a)
     descriptor, flags = a[1], a[2] & 0xffffffff
-    assert descriptor in state["mapped"] and descriptor not in state["cached"]
+    require(descriptor in state["mapped"] and descriptor not in state["cached"])
     if flags & 0x10:
         address, size = state["mapped"].pop(descriptor)
         emit(f"u:{address:x}:{size:x}")
@@ -208,7 +212,7 @@ def destroy_descriptor(a):
         return base_destroy_descriptor(a)
     if a[0] not in state["mapped"]:
         return 0
-    assert a[0] in state["cached"], "descriptor destroyed while mapped"
+    require(a[0] in state["cached"], "descriptor destroyed while mapped")
     state["cached"].remove(a[0])
     address, size = state["mapped"].pop(a[0])
     emit(f"d:{address:x}:{size:x}")
@@ -288,7 +292,7 @@ HANDLERS.update({  # noqa: F821
     "_nv043691rm": framebuffer_allocate, "_nv043704rm": framebuffer_free,
     "_nv059509rm": timeout_start,
     "_nv053907rm": read_register_bar1, "_nv053912rm": write_register_bar1})
-assert set(REPLACED) <= set(HANDLERS)  # noqa: F821
+require(set(REPLACED) <= set(HANDLERS))  # noqa: F821
 
 exec(compile(source[source.index(INSTALL):source.index(CASES)], str(SOURCE), "exec"),  # noqa: S102
      globals())
@@ -387,8 +391,8 @@ class Bar1:
         slot = self.slot
         # _nv043997rm: the BAR1 instance block descriptor at the reserved base.
         base = state["case"]["reserved_base"]  # noqa: F821
-        assert call("_nv043694rm", slot, GPU, 0x1000, 0x1000, 1, 2,  # noqa: F821
-                    stack=(2, 0)) & 0xffffffff == 0
+        require(call("_nv043694rm", slot, GPU, 0x1000, 0x1000, 1, 2,  # noqa: F821
+                    stack=(2, 0)) & 0xffffffff == 0)
         self.block = q(slot)  # noqa: F821
         call("_nv043698rm", self.block, 2, base, 0x1000)  # noqa: F821
         wq(BUS + 0x5f8, self.block)  # noqa: F821
@@ -398,7 +402,7 @@ class Bar1:
     def environment(self, record):
         status, unused, unused = run("bar2", **V100)  # noqa: F821
         rows.pop()
-        assert status == 0
+        require(status == 0)
         if record:
             cpu.ctl_flush_tb()  # noqa: F821
             self.hook = cpu.hook_add(UC_HOOK_CODE, record_function,  # noqa: F821
@@ -407,18 +411,18 @@ class Bar1:
         wq(externals["os_page_size"], 0x1000)  # noqa: F821
         wq(by_name["_nv029075rm"], SYSTEM)  # noqa: F821
         wq(GPU + 0x1e60, OBJ_1E60)  # noqa: F821
-        assert call("_nv040666rm", GPU, MMU) & 0xffffffff == 0  # noqa: F821
+        require(call("_nv040666rm", GPU, MMU) & 0xffffffff == 0)  # noqa: F821
         fifo, object_22d8, slot = allocate(0x4000), allocate(0x1000), allocate(16)  # noqa: F821
         for binder in ("_nv005912rm", "_nv005792rm"):
             call(binder, fifo, CHIP, RM)  # noqa: F821
         wq(GPU + 0x22d0, fifo)  # noqa: F821
         wq(GPU + 0x22d8, object_22d8)  # noqa: F821
-        assert d(by_name["_nv003171rm"] + 4) == 0xa030ab  # noqa: F821
-        assert call("_nv006057rm", slot, 0, by_name["_nv003171rm"], 0) & 0xffffffff == 0  # noqa: F821
+        require(d(by_name["_nv003171rm"] + 4) == 0xa030ab)  # noqa: F821
+        require(call("_nv006057rm", slot, 0, by_name["_nv003171rm"], 0) & 0xffffffff == 0)  # noqa: F821
         wq(SYSTEM + 0x230, q(slot))  # noqa: F821
         for offset, function in BUS_SLOTS.items():
-            assert q(BUS + offset) == by_name[function], hex(offset)  # noqa: F821
-        assert q(fifo + 0x208) == by_name["_nv040417rm"]  # noqa: F821
+            require(q(BUS + offset) == by_name[function], hex(offset))  # noqa: F821
+        require(q(fifo + 0x208) == by_name["_nv040417rm"])  # noqa: F821
         wd(GPU + 0xc9c, 0)  # noqa: F821
         wd(GPU + 0x5308, 0xc00000)  # noqa: F821
         state.update(fifo=fifo, slot=slot)  # noqa: F821
@@ -431,7 +435,7 @@ class Bar1:
 
     def step(self, target, *arguments, stack=()):
         status = call(target, *arguments, stack=stack) & 0xffffffff  # noqa: F821
-        assert not state["continuations"]  # noqa: F821
+        require(not state["continuations"])  # noqa: F821
         self.statuses.append(status)
         return status
 
@@ -461,12 +465,12 @@ class Bar1:
         """A framebuffer descriptor at `address` with the page size of `attribute`
         (MemoryManager+358: 1 = 4 KiB, 2 = 64 KiB, 3 = 2 MiB, 0 = default)."""
         slot = allocate(16)  # noqa: F821
-        assert call("_nv043694rm", slot, GPU, size, alignment, 1, 2,  # noqa: F821
-                    stack=(2, 0)) & 0xffffffff == 0
+        require(call("_nv043694rm", slot, GPU, size, alignment, 1, 2,  # noqa: F821
+                    stack=(2, 0)) & 0xffffffff == 0)
         descriptor = q(slot)  # noqa: F821
         call("_nv043698rm", descriptor, 2, address, size)  # noqa: F821
         status = call(q(MEMMGR + 0x358), GPU, MEMMGR, descriptor, 1, attribute) & 0xffffffff  # noqa: F821
-        assert status == 0, hex(status)
+        require(status == 0, hex(status))
         return descriptor
 
     def map_single(self, descriptor, flags, offset=0, length=None):
@@ -619,7 +623,7 @@ def script(name, text, record=False):
                 for value in state["case"][key]]  # noqa: F821
     events = case.finish(name, [])
     rows[-1] = f"{name};{text};" + rows[-1].split(";", 2)[2]
-    assert not any(token.startswith("e:") for token in events) or name in LOGGING, (name, text)
+    require(not any(token.startswith("e:") for token in events) or name in LOGGING, (name, text))
     return dict(statuses=list(case.statuses), events=events, leftover=leftover,
                 phases=list(state["phases"]))  # noqa: F821
 
@@ -642,8 +646,8 @@ START = "T:7fdf77000 z B:250000 i"
 # object as the transcript maps one at 0x80000, the removals and the unload.
 traced = script("v100", START + " m:7fd000000:200000:1:4a4:0:0 b:1:7ffdf0000"
                 " m:7eee20000:10000:2:20:0:0 u:1 b:0:0 u:0 x:0", record=True)
-assert traced["statuses"] == [0] * 7, traced["statuses"]
-assert traced["phases"][:4] == ["_nv060601rm", "_nv039280rm", "_nv040832rm", "_nv039290rm"]
+require(traced["statuses"] == [0] * 7, traced["statuses"])
+require(traced["phases"][:4] == ["_nv060601rm", "_nv039280rm", "_nv040832rm", "_nv039290rm"])
 bar1_executed = sorted(executed - set(HOOKED) - set(ADDED) - set(PHASES)  # noqa: F821
                        | {"_nv044028rm", "_nv005245rm"} | set(PHASES))
 
@@ -652,8 +656,8 @@ def results(events):
     return [token for token in events if token.startswith("V:")]
 
 
-assert results(traced["events"]) == ["V:7ffdf0000:200000", "V:80000:10000"], results(
-    traced["events"])
+require(results(traced["events"]) == ["V:7ffdf0000:200000", "V:80000:10000"], results(
+    traced["events"]))
 
 # ---- transcript comparison of the traced case
 TRANSCRIPT_BAR12 = ROOT / "target/trace/b3-bar12-rle.txt"  # noqa: F821
@@ -712,18 +716,18 @@ if TRANSCRIPT.exists() and TRANSCRIPT_BAR12.exists():  # noqa: F821
             for line in bar0[lines[0] - 1:lines[1]]:
                 kind, offset, value = line.split()[:3]
                 physical.append(f"{kind.lower()}:{int(offset, 16):x}:{int(value, 16):x}")
-            assert physical == registers, (label, physical, registers)
+            require(physical == registers, (label, physical, registers))
             matched = len(physical)
         else:
             # The zero fill's invalidate is transcript lines 138651-138655.
             physical = [f"{line.split()[0].lower()}:{int(line.split()[1], 16):x}:"
                         f"{int(line.split()[2], 16):x}" for line in bar0[138650:138655]]
-            assert physical == registers, (label, physical, registers)
+            require(physical == registers, (label, physical, registers))
             matched, lines = len(physical), (138651, 138655)
         seen = [entry for time, entry in extract if times[0] <= time <= times[1]]
         wanted = expected_extents(window)
-        assert seen == wanted, (label, [pair for pair in zip(seen, wanted) if pair[0] != pair[1]][:4],
-                                len(seen), len(wanted))
+        require(seen == wanted, (label, [pair for pair in zip(seen, wanted) if pair[0] != pair[1]][:4],
+                                len(seen), len(wanted)))
         transcript.append({"window": label, "bar0_lines": f"{lines[0]}-{lines[1]}",
                            "bar0_accesses_equal": matched,
                            "bar2_extract_times": [f"{times[0]:.6f}", f"{times[1]:.6f}"],
@@ -842,10 +846,10 @@ for block in (0xc07fffa0, 0xffffffff, 0x80000000, 0x307fffa0, 0):
     rows[-1] = f"unbind;{block:x};;" + " ".join(state["events"])  # noqa: F821
     state["bar1"] = False  # noqa: F821
 
+CHECK_MODE = "--check" in sys.argv
 out = ROOT / "target/gpu-stage"  # noqa: F821
-out.mkdir(parents=True, exist_ok=True)
 oracle = "\n".join(rows) + "\n"
-(out / "original-bar1-setup.txt").write_text(oracle)
+write_or_check_text(out / "original-bar1-setup.txt", oracle, check=CHECK_MODE)
 digest = hashlib.sha256(oracle.encode()).hexdigest()
 kinds, nonzero = {}, 0
 for row in rows:
@@ -897,8 +901,7 @@ report = {
              "console mapping (KernelBus+acba), a virtual function, SLI, the static BAR1 "
              "path (stubs on GV100), system-memory mappings through BAR1, the PostLoad "
              "conditions of _nv039597rm around the call (read at instruction level only)."}
-(ROOT / "reports/gpu-bar1-setup-original.json").write_text(  # noqa: F821
-    json.dumps(report, indent=2) + "\n")
+write_or_check_json(ROOT / "reports/gpu-bar1-setup-original.json", report, check=CHECK_MODE)  # noqa: F821
 print(f"{len(rows)} original BAR1 cases ({nonzero} with a nonzero status); executed "
       f"{len(bar1_executed)} original functions after the BAR2 bring-up; oracle SHA-256 {digest}"
       + ("; transcript: " + ", ".join(f"{entry['bar0_accesses_equal']} BAR0 + "

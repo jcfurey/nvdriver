@@ -36,6 +36,11 @@ import random
 import struct
 import sys
 
+
+def _require(condition, message=None):
+    if not condition:
+        raise AssertionError(message if message is not None else 'check failed')
+
 from unicorn.x86_const import UC_X86_REG_RAX, UC_X86_REG_RIP, UC_X86_REG_RSP
 
 import check_rmapi_binary as R
@@ -90,9 +95,9 @@ def thunk_table():
             position += 1
         inner = [target for target in targets if target.startswith("_nv") and
                  target not in ("_nv059482rm", "_nv059473rm", "_nv046744rm")]
-        assert inner, name
+        _require(inner, name)
         lines.append(f"thunk {name} {inner[0]}")
-    assert len(lines) == 73, len(lines)
+    _require(len(lines) == 73, len(lines))
     return sorted(lines)
 
 
@@ -168,7 +173,7 @@ class Api:
             if isinstance(reply, tuple):
                 status, reply = reply
             if reply is not None:
-                assert len(reply) == size, (hex(command), len(reply), size)
+                _require(len(reply) == size, (hex(command), len(reply), size))
                 E.write(a[4], reply)
         self.lines.append(f"call control {client:x} {obj:x} {command:x} {sparse(params)}"
                           f" -> {status:x} {sparse(E.read(a[4], size))}")
@@ -213,7 +218,7 @@ def install_recording():
     E.handlers.pop("_nv054239rm")
     E.install("_nv031406rm", lambda a: world["gpu"] if world["recording"] else None)
     E.handlers.pop("_nv031406rm")
-    assert "nv_is_gpu_accessible" not in R.HOOKS
+    _require("nv_is_gpu_accessible" not in R.HOOKS)
     E.install("nv_is_gpu_accessible", lambda a: world["accessible"])
     return world
 
@@ -223,7 +228,7 @@ def quick_setup():
     itself is replaced, so the resource server is not initialized."""
     E.reset()
     R.state.update(admin=0, diag=[], purge=0, gpu_flags={})
-    assert E.call("_nv059519rm") & 0xffffffff == 0
+    _require(E.call("_nv059519rm") & 0xffffffff == 0)
 
 
 def fresh_table():
@@ -260,23 +265,23 @@ def session_cases():
         if status == 0:
             blob = E.read(session, 0x28)
             handle, devices, lock1, p2p, lock2 = struct.unpack("<I4xQQQQ", blob)
-            assert lock1 and lock2
+            _require(lock1 and lock2)
             lines.append(f"ret {status:x} {handle:x} {devices:x} {p2p:x}")
             API.begin({}, 0)
-            assert E.call("rm_gpu_ops_destroy_session", stack, session) & 0xffffffff == 0
+            _require(E.call("rm_gpu_ops_destroy_session", stack, session) & 0xffffffff == 0)
             lines.append("destroy")
             lines += API.lines
             lines.append("ret 0")
         else:
-            assert session == 0xa5a5a5a5a5a5a5a5, hex(session)
+            _require(session == 0xa5a5a5a5a5a5a5a5, hex(session))
             lines.append(f"ret {status:x} - - -")
-        assert not R.state["diag"], R.state["diag"]
+        _require(not R.state["diag"], R.state["diag"])
     # A NULL session is accepted and touches nothing.
     quick_setup()
     fresh_table()
     API.begin({}, 0)
-    assert E.call("rm_gpu_ops_destroy_session", runtime_stack(), 0) & 0xffffffff == 0
-    assert not API.lines
+    _require(E.call("rm_gpu_ops_destroy_session", runtime_stack(), 0) & 0xffffffff == 0)
+    _require(not API.lines)
     lines += ["case session-destroy-null", "ret 0"]
     return lines
 
@@ -303,7 +308,7 @@ def deep_session_cases():
     out = E.allocate(16)
     status = E.call("rm_gpu_ops_create_session", stack, out) & 0xffffffff
     lines.append(f"deep create -> {status:x} {E.d(E.q(out)):x}")
-    assert not R.state["diag"], R.state["diag"]
+    _require(not R.state["diag"], R.state["diag"])
     return lines
 
 
@@ -321,7 +326,7 @@ def class_table(world):
     # The original's class table: 279 records of 56 bytes at .data+0xb620, external id first.
     records = E.read(BASES[".data"] + 0xb620, 279 * 56)
     table = [struct.unpack_from("<I", records, 56 * index)[0] for index in range(279)]
-    assert table[0] == 0 and 0xc36f in table and 0x2080 in table
+    _require(table[0] == 0 and 0xc36f in table and 0x2080 in table)
     ids = sorted((set(table) | set(PUBLIC_CLASSES)) - {0})
     quick_setup()
     fresh_table()
@@ -333,10 +338,10 @@ def class_table(world):
             E.wd(pointer, 0)
         status = E.call("_nv028356rm", 1, 2, outputs[0], outputs[1], outputs[2], outputs[3],
                         stack=(outputs[4], outputs[5])) & 0xffffffff
-        assert status == 0, (hex(status), hex(klass), API.lines)
+        _require(status == 0, (hex(status), hex(klass), API.lines))
         hit = [name for name, pointer in zip("hcmfas", outputs) if E.d(pointer) == klass]
-        assert len(hit) <= 1 and all(E.d(pointer) in (0, klass) for pointer in outputs), (
-            hex(klass), [hex(E.d(pointer)) for pointer in outputs])
+        _require(len(hit) <= 1 and all(E.d(pointer) in (0, klass) for pointer in outputs), (
+            hex(klass), [hex(E.d(pointer)) for pointer in outputs]))
         if hit:
             lines.append(f"class {klass:x} {hit[0]}")
     lines.append("classes-tested " + " ".join(f"{klass:x}" for klass in ids))
@@ -700,12 +705,15 @@ def main():
     lines += class_table(WORLD)
     lines += session_cases()
     lines += gpu_info_cases()
-    OUT.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
     target = OUT / "original-gpu-ops.txt"
     if "--check" in sys.argv:
-        assert target.read_text() == text, "oracle differs from the checked copy"
+        if not target.is_file():
+            raise SystemExit(f"oracle missing: {target}")
+        if target.read_text() != text:
+            raise SystemExit(f"oracle differs from the checked copy: {target}")
     else:
+        OUT.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
     import hashlib
     print(json.dumps(dict(

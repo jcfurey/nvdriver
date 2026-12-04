@@ -31,18 +31,18 @@ RUST_KERNEL_TARGET := aarch64-unknown-none
 # ARM64 kernel target (RK3588 / Ampere Altra / Apple Silicon Linux): no NEON/FP in kernel mode.
 RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
-    -C code-model=small -C target-feature=-neon,-fp-armv8 -C force-frame-pointers=yes \
+    -C code-model=small -C target-feature=-neon,-fp-armv8,+strict-align -C force-frame-pointers=yes \
     -C overflow-checks=yes -C debuginfo=1
 NV_RS_KERNEL_ARM64_BTI ?= $(if $(shell grep -q '^CONFIG_ARM64_BTI_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 NV_RS_KERNEL_ARM64_PAC ?= $(if $(shell grep -q '^CONFIG_ARM64_PTR_AUTH_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_ARM64_BTI)-$(NV_RS_KERNEL_ARM64_PAC),1-1)
-RUST_KERNEL_FLAGS += -Z branch-protection=bti,pac-ret
+RUST_KERNEL_FLAGS += -Z branch-protection=bti,pac-ret -C unsafe-allow-abi-mismatch=branch-protection
 export RUSTC_BOOTSTRAP := 1
 else ifeq ($(NV_RS_KERNEL_ARM64_BTI),1)
-RUST_KERNEL_FLAGS += -Z branch-protection=bti
+RUST_KERNEL_FLAGS += -Z branch-protection=bti -C unsafe-allow-abi-mismatch=branch-protection
 export RUSTC_BOOTSTRAP := 1
 else ifeq ($(NV_RS_KERNEL_ARM64_PAC),1)
-RUST_KERNEL_FLAGS += -Z branch-protection=pac-ret
+RUST_KERNEL_FLAGS += -Z branch-protection=pac-ret -C unsafe-allow-abi-mismatch=branch-protection
 export RUSTC_BOOTSTRAP := 1
 endif
 NV_RS_KERNEL_SCS ?= $(if $(shell grep -q '^CONFIG_SHADOW_CALL_STACK=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
@@ -119,11 +119,22 @@ ifeq ($(strip $(RUST_BUILD_PRODUCT_FLAGS)),)
 $(error Cannot resolve Rust build-product configuration)
 endif
 RUST_KERNEL_FLAGS += $(RUST_BUILD_PRODUCT_FLAGS)
+RUST_CALL_PADDING_RECEIPT := $(ROOT)/target/build-product/call-padding.txt
+RUST_CALL_PADDING_STATE := $(if $(filter 1,$(NV_RS_KERNEL_CALL_PADDING)),1:$(NV_RS_KERNEL_CALL_PADDING_BYTES),0)
+ifneq ($(strip $(shell cat $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) 2>/dev/null)),$(strip $(RUST_CALL_PADDING_STATE)))
+ifneq ($(shell mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_CALL_PADDING_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) > $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) && echo ok),ok)
+$(error Cannot write Rust call-padding receipt $(RUST_CALL_PADDING_RECEIPT))
+endif
+endif
+RUST_EXTRA_FLAGS_RECEIPT := $(ROOT)/target/build-product/extra-flags.txt
+ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,extra:$(RUST_KERNEL_EXTRA_FLAGS)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_EXTRA_FLAGS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_EXTRA_FLAGS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,extra:$(RUST_KERNEL_EXTRA_FLAGS)) > $(call nv_rs_shell_quote,$(RUST_EXTRA_FLAGS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_EXTRA_FLAGS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_EXTRA_FLAGS_RECEIPT)) && echo ok)),ok)
+$(error Cannot write Rust extra-flags receipt $(RUST_EXTRA_FLAGS_RECEIPT))
+endif
 # Explicit absolute targets work before OUT is assigned by src/nvidia/Makefile.
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
-# A changed product receipt invalidates every Rust artifact using these cfgs.
+# Changed receipts invalidate every Rust artifact using these cfgs, padding, or extra flags.
 NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
 $(ROOT)/kernel-open/nvidia/libnv_rs_abi.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_core.rlib \
-$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT)
+$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT) $(RUST_EXTRA_FLAGS_RECEIPT)
 .DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)

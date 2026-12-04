@@ -52,24 +52,52 @@ impl DrmKmsManager {
         size_bytes: u64,
         pitch_bytes: u32,
     ) -> Result<u32, NvStatus> {
-        if size_bytes == 0 || (size_bytes & 0xfff) != 0 {
+        if size_bytes == 0
+            || (size_bytes & 0xfff) != 0
+            || bar1_offset.checked_add(size_bytes).is_none()
+        {
             return Err(NvStatus(0x1f));
         }
+        let free_idx = self.objects.iter().position(|s| s.is_none());
+        let Some(idx) = free_idx else {
+            return Err(NvStatus(0x1a));
+        };
+        let mut h = self.next_handle.max(1);
+        while self
+            .objects
+            .iter()
+            .flatten()
+            .any(|existing| existing.handle == h)
+        {
+            h = h.wrapping_add(1).max(1);
+        }
+        self.next_handle = h.wrapping_add(1).max(1);
+        self.objects[idx] = Some(DrmGemObject {
+            handle: h,
+            size_bytes,
+            bar1_offset,
+            prime_fd: None,
+            pitch_bytes,
+        });
+        Ok(h)
+    }
+
+    /// Destroys a GEM buffer object and clears any display head referencing it.
+    pub fn gem_destroy(&mut self, handle: u32) -> NvStatus {
         for slot in self.objects.iter_mut() {
-            if slot.is_none() {
-                let h = self.next_handle;
-                self.next_handle = self.next_handle.wrapping_add(1).max(1);
-                *slot = Some(DrmGemObject {
-                    handle: h,
-                    size_bytes,
-                    bar1_offset,
-                    prime_fd: None,
-                    pitch_bytes,
-                });
-                return Ok(h);
+            if let Some(obj) = *slot {
+                if obj.handle == handle {
+                    *slot = None;
+                    for fb in self.active_fb_handle.iter_mut() {
+                        if *fb == handle {
+                            *fb = 0;
+                        }
+                    }
+                    return NvStatus::OK;
+                }
             }
         }
-        Err(NvStatus(0x28))
+        NvStatus(0x57)
     }
 
     /// Attaches a PRIME dma-buf fd to GEM `handle`.
@@ -144,23 +172,31 @@ impl PeermemRegistry {
             || size_bytes == 0
             || (bar1_phys & 0xffff) != 0
             || (size_bytes & 0xffff) != 0
+            || bar1_phys.checked_add(size_bytes).is_none()
         {
             return Err(NvStatus(0x1f));
         }
-        for slot in self.registrations.iter_mut() {
-            if slot.is_none() {
-                let ticket = self.next_ticket;
-                self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
-                *slot = Some(PeermemRegistration {
-                    ticket,
-                    bar1_phys,
-                    size_bytes,
-                    page_size: 65536,
-                });
-                return Ok(ticket);
-            }
+        let free_idx = self.registrations.iter().position(|s| s.is_none());
+        let Some(idx) = free_idx else {
+            return Err(NvStatus(0x1a));
+        };
+        let mut ticket = self.next_ticket.max(1);
+        while self
+            .registrations
+            .iter()
+            .flatten()
+            .any(|existing| existing.ticket == ticket)
+        {
+            ticket = ticket.wrapping_add(1).max(1);
         }
-        Err(NvStatus(0x28))
+        self.next_ticket = ticket.wrapping_add(1).max(1);
+        self.registrations[idx] = Some(PeermemRegistration {
+            ticket,
+            bar1_phys,
+            size_bytes,
+            page_size: 65536,
+        });
+        Ok(ticket)
     }
 
     /// Releases a registered RDMA peer-memory region.
@@ -193,5 +229,18 @@ mod tests {
         let t = peer.get_pages(0x3800_0000_0000, 1024 * 1024).unwrap();
         assert_eq!(peer.put_pages(t), NvStatus::OK);
         assert_eq!(peer.put_pages(t), NvStatus(0x57));
+
+        // GEM destroy clears active scanout references and prevents handle collisions on wrap.
+        assert_eq!(drm.gem_destroy(h), NvStatus::OK);
+        assert_eq!(drm.active_fb_handle[0], 0);
+        assert_eq!(drm.gem_destroy(h), NvStatus(0x57));
+
+        let h1 = drm.gem_create(0x10_0000, 4096, 256).unwrap();
+        drm.next_handle = h1;
+        let h2 = drm.gem_create(0x20_0000, 4096, 256).unwrap();
+        assert_ne!(h1, h2);
+
+        // Overflowing BAR1 range is rejected.
+        assert_eq!(peer.get_pages(!0xffffu64, 0x2_0000), Err(NvStatus(0x1f)));
     }
 }

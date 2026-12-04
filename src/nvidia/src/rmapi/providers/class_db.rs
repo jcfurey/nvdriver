@@ -86,31 +86,43 @@ impl Stage {
     }
 }
 
-/// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`) or Pascal (`0x130`)
-/// class ID, or returns `None` when the class does not exist on that architecture (e.g. `0xc361`
+/// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`), Pascal (`0x130`),
+/// Turing (`0x160`), Ampere (`0x170`), Hopper (`0x180`), Ada (`0x190`), Blackwell
+/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::arch_classes`
+/// table, or returns `None` when the class does not exist on that architecture (e.g. `0xc361`
 /// Volta doorbell / `0xc369` fault buffer on Maxwell).
+///
+/// 3D graphics classes (`0xc397` -> `0xb097`/`0xb197`/`0xc097`/`0xc197`/`0xc597`/`0xc697`/`0xc797`/
+/// `0xc997`/`0xcb97`/`0xcd97`/`0xce97`/`0xcf97`) are attached to GR (`0xd334df00`), not
+/// `ENGINE_KERNEL_DISPLAY`, so headless and mining cards (`display_present == false`) continue to
+/// expose 3D render classes for PRIME offload (#172).
 pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
-    match arch[0] {
-        // Maxwell (GM10x / GM20x)
-        0x110 | 0x120 => match class {
-            0xc36f => Some(0xb06f), // MAXWELL_CHANNEL_GPFIFO_A
-            0xc3c0 => Some(if arch[0] == 0x110 { 0xb0c0 } else { 0xb1c0 }), // MAXWELL_COMPUTE_A/B
-            0xc397 => Some(if arch[0] == 0x110 { 0xb097 } else { 0xb197 }), // MAXWELL_A/B
-            0xc3b5 => Some(0xb0b5), // MAXWELL_DMA_COPY_A
-            0xc361 | 0xc369 => None, // No Volta doorbell or replayable fault buffer on Maxwell
-            other => Some(other),
+    use crate::gpu::chip_arch::{arch_classes, ArchFamily};
+    if (arch[0] & 0xf) != 0 {
+        return Some(class);
+    }
+    let Some(family) = ArchFamily::from_boot42_arch(arch[0] >> 4) else {
+        return Some(class);
+    };
+    let (compute, three_d, gpfifo, copy) = arch_classes(family, arch[1]);
+    match class {
+        0xc36f => Some(gpfifo as u32),
+        0xc3c0 => Some(compute as u32),
+        0xc397 => Some(three_d as u32),
+        0xc3b5 => Some(copy as u32),
+        0xc361 => match family {
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+            _ => Some(class),
         },
-        // Pascal (GP100 / GP102..GP108)
-        0x130 => match class {
-            0xc36f => Some(0xc06f), // PASCAL_CHANNEL_GPFIFO_A
-            0xc3c0 => Some(if arch[1] == 0 { 0xc0c0 } else { 0xc1c0 }), // PASCAL_COMPUTE_A/B
-            0xc397 => Some(if arch[1] == 0 { 0xc097 } else { 0xc197 }), // PASCAL_A/B
-            0xc3b5 => Some(if arch[1] == 0 { 0xc0b5 } else { 0xc1b5 }), // PASCAL_DMA_COPY_A/B
-            0xc369 => Some(0xb069), // MAXWELL_FAULT_BUFFER_A
-            0xc361 => None,         // No Volta doorbell on Pascal (`_nv040435rm` returns 0x56)
-            other => Some(other),
+        0xc369 => match family {
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => None,
+            ArchFamily::Pascal => Some(0xb069),
+            _ => Some(class),
         },
-        _ => Some(class),
+        // Tegra194 GV11B NVDEC (15480000.nvdec) and NVENC (154c0000.nvenc) are
+        // Host1x SoC engines outside 17000000.gpu, not discrete BAR0 engines.
+        0xc3b0 | 0xc3b7 if (arch[0] >> 4) == 0x15 => None,
+        other => Some(other),
     }
 }
 
@@ -122,10 +134,24 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
 }
 
 /// Architecture-aware class database records (Maxwell, Pascal, Volta).
+///
+/// Pascal GP102..GP108 (`arch[0] == 0x130 && arch[1] != 0`) expose both `PASCAL_DMA_COPY_B`
+/// (`0xc1b5`) and `PASCAL_DMA_COPY_A` (`0xc0b5`) on active copy engines (Nouveau `ce/gp102.c`,
+/// stock GP102 `#371`/`#424`). Appending `(0xc0b5, engine)` contiguously lets adjacent-dedup
+/// class lists emit it once while `engine_object` accepts `0xc0b5` on any non-stubbed CE.
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    records(stage).filter_map(move |(class, engine)| {
+    let base = records(stage).filter_map(move |(class, engine)| {
         map_class_for_arch(arch, class).map(|mapped| (mapped, engine))
-    })
+    });
+    let extra_c0b5 = (arch[0] == 0x130 && arch[1] != 0)
+        .then(move || {
+            records(stage)
+                .filter(|(class, _)| *class == 0xc3b5)
+                .map(|(_, engine)| (0xc0b5, engine))
+        })
+        .into_iter()
+        .flatten();
+    base.chain(extra_c0b5)
 }
 
 /// `gpuGetClassList` `_nv030463rm` with a list buffer and every engine accepted: writes the
@@ -203,5 +229,159 @@ mod tests {
         );
         assert_eq!(&list[..4], &0xfu32.to_le_bytes());
         assert_eq!(&list[12..], &0x93u32.to_le_bytes());
+    }
+
+    #[test]
+    fn headless_mining_cards_expose_arch_3d_classes_with_display_fused_off() {
+        // Verify Pascal (P106/P104/P102), Turing (CMP 30HX-50HX), Ampere (CMP 70HX/90HX),
+        // and Ada expose their architecture's 3D class even when display is fused off (#172).
+        let cases = [
+            ([0x130, 0, 0xa1], 0xc097u32, 0xc0c0u32), // GP100
+            ([0x130, 6, 0xa1], 0xc197u32, 0xc1c0u32), // GP106 (P106-100)
+            ([0x130, 4, 0xa1], 0xc197u32, 0xc1c0u32), // GP104 (P104-100)
+            ([0x130, 2, 0xa1], 0xc197u32, 0xc1c0u32), // GP102 (P102-100)
+            ([0x160, 8, 0xa1], 0xc597u32, 0xc5c0u32), // TU116 (CMP 30HX)
+            ([0x170, 2, 0xa1], 0xc797u32, 0xc7c0u32), // GA102 (CMP 90HX)
+            ([0x190, 2, 0xa1], 0xc997u32, 0xc9c0u32), // AD102
+        ];
+        for (arch, expected_3d, expected_compute) in cases {
+            let mut list = [0u8; 800];
+            let count = class_list_for_arch(arch, Stage::Swept(ABSENT), 200, &mut list)
+                .expect("headless class list must succeed");
+            let classes: Vec<u32> = (0..count as usize)
+                .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+                .collect();
+            assert!(
+                classes.contains(&expected_3d),
+                "arch {arch:#x?} missing 3D class {expected_3d:#x} when display fused off"
+            );
+            assert!(
+                classes.contains(&expected_compute),
+                "arch {arch:#x?} missing compute class {expected_compute:#x}"
+            );
+            assert!(
+                !classes.contains(&0x73),
+                "display-fused headless board should not expose NV04_DISPLAY_COMMON"
+            );
+        }
+    }
+
+    #[test]
+    fn map_class_for_arch_matches_chip_profile_across_all_splits() {
+        use crate::gpu::chip_arch::profile_for;
+        let cases = [
+            (0x11, 7), // GM107 (Maxwell1)
+            (0x12, 4), // GM204 (Maxwell2)
+            (0x13, 0), // GP100
+            (0x13, 2), // GP102
+            (0x14, 0), // GV100
+            (0x16, 2), // TU102
+            (0x17, 0), // GA100 (copy 0xc6b5)
+            (0x17, 2), // GA102 (copy 0xc7b5)
+            (0x18, 0), // GH100
+            (0x19, 2), // AD102
+            (0x1a, 0), // GB100 (Blackwell1)
+            (0x1b, 2), // GB202 (Blackwell2)
+            (0x1c, 0), // GR100 (Rubin)
+        ];
+        for (boot42_arch, boot42_impl) in cases {
+            let profile = profile_for(boot42_arch, boot42_impl).expect("profile");
+            let arch = [boot42_arch << 4, boot42_impl, 0xa1];
+            assert_eq!(
+                map_class_for_arch(arch, 0xc3c0),
+                Some(u32::from(profile.compute_class))
+            );
+            assert_eq!(
+                map_class_for_arch(arch, 0xc397),
+                Some(u32::from(profile.three_d_class))
+            );
+            assert_eq!(
+                map_class_for_arch(arch, 0xc36f),
+                Some(u32::from(profile.channel_class))
+            );
+            assert_eq!(
+                map_class_for_arch(arch, 0xc3b5),
+                Some(u32::from(profile.copy_engine_class))
+            );
+        }
+        // Explicitly assert GA100 vs GA10x copy class split and Blackwell1 vs Blackwell2 split.
+        assert_eq!(map_class_for_arch([0x170, 0, 0], 0xc3b5), Some(0xc6b5));
+        assert_eq!(map_class_for_arch([0x170, 2, 0], 0xc3b5), Some(0xc7b5));
+        assert_eq!(map_class_for_arch([0x1a0, 0, 0], 0xc3c0), Some(0xcdc0));
+        assert_eq!(map_class_for_arch([0x1b0, 2, 0], 0xc3c0), Some(0xcec0));
+        assert_eq!(map_class_for_arch([0x1b0, 2, 0], 0xc3b5), Some(0xcab5));
+    }
+
+    #[test]
+    fn gp102_class_list_and_records_expose_both_pascal_dma_copy_a_and_b() {
+        // GP102 (#371): present CE mask 0x0f (CE0..CE3 active, CE4..CE8 stubbed).
+        let stage = Stage::Loaded(PRESENT, 0x1f0);
+        let mut list = [0u8; 800];
+        let count = class_list_for_arch([0x130, 2, 0xa1], stage, 200, &mut list)
+            .expect("GP102 class list must succeed");
+        let classes: Vec<u32> = (0..count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert_eq!(classes.iter().filter(|&&c| c == 0xc0b5).count(), 1);
+        assert_eq!(classes.iter().filter(|&&c| c == 0xc1b5).count(), 1);
+
+        let records: Vec<(u32, u32)> = records_for_arch([0x130, 2, 0xa1], stage).collect();
+        for lce in 0..4u32 {
+            assert!(records.contains(&(0xc0b5, ENGINE_COPY | lce)));
+            assert!(records.contains(&(0xc1b5, ENGINE_COPY | lce)));
+        }
+        for lce in 4..9u32 {
+            assert!(!records.contains(&(0xc0b5, ENGINE_COPY | lce)));
+            assert!(!records.contains(&(0xc1b5, ENGINE_COPY | lce)));
+        }
+
+        // All CEs stubbed: neither copy class is exposed.
+        let count_none = class_list_for_arch(
+            [0x130, 2, 0xa1],
+            Stage::Loaded(PRESENT, 0x1ff),
+            200,
+            &mut list,
+        )
+        .expect("stubbed-CE class list must succeed");
+        let classes_none: Vec<u32> = (0..count_none as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert!(!classes_none.contains(&0xc0b5));
+        assert!(!classes_none.contains(&0xc1b5));
+
+        // GP100 exposes 0xc0b5 once and does not expose 0xc1b5.
+        let count_gp100 =
+            class_list_for_arch([0x130, 0, 0xa1], Stage::Swept(PRESENT), 200, &mut list)
+                .expect("GP100 class list must succeed");
+        let gp100_classes: Vec<u32> = (0..count_gp100 as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert_eq!(gp100_classes.iter().filter(|&&c| c == 0xc0b5).count(), 1);
+        assert!(!gp100_classes.contains(&0xc1b5));
+    }
+
+    #[test]
+    fn gv11b_filters_discrete_bar0_media_engines() {
+        let mut list = [0u8; 800];
+        let count = class_list_for_arch([0x150, 0xb, 0xa2], Stage::Swept(ABSENT), 200, &mut list)
+            .expect("GV11B class list must succeed");
+        let gv11b_classes: Vec<u32> = (0..count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        for expected in [0xc3c0, 0xc397, 0x902d, 0xc3b5, 0xc36f, 0xc361, 0xc369] {
+            assert!(gv11b_classes.contains(&expected), "missing {expected:#x}");
+        }
+        assert!(!gv11b_classes.contains(&0xc3b0));
+        assert!(!gv11b_classes.contains(&0xc3b7));
+        assert!(!gv11b_classes.contains(&0x73));
+
+        let gv100_count =
+            class_list_for_arch([0x140, 0, 0xa1], Stage::Swept(ABSENT), 200, &mut list)
+                .expect("GV100 class list must succeed");
+        let gv100_classes: Vec<u32> = (0..gv100_count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert!(gv100_classes.contains(&0xc3b0));
+        assert!(gv100_classes.contains(&0xc3b7));
     }
 }

@@ -3,6 +3,7 @@
 No kernel load, physical GPU access or NBSI fallback implementation is implied.
 """
 import argparse, hashlib, itertools, json, struct, warnings
+from _binary_path import resolve_580_binary
 from pathlib import Path
 warnings.filterwarnings('ignore',category=UserWarning,module='unicorn')
 from elftools.elf.elffile import ELFFile
@@ -10,7 +11,7 @@ from unicorn import Uc, UC_ARCH_X86, UC_MODE_64, UC_HOOK_CODE
 from unicorn.x86_const import *
 p=argparse.ArgumentParser();p.add_argument('--check',action='store_true');a=p.parse_args()
 R=Path(__file__).resolve().parents[1]
-P=Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary')
+P=resolve_580_binary()
 EXPECTED='5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b'
 assert hashlib.sha256(P.read_bytes()).hexdigest()==EXPECTED
 TEXT=0x10000000;GLOBAL=0x20000000;GPU=0x30000000;STACK=0x40000000;STOP=0x50000000;RODATA=0x60000000;DATA=GPU+0x1e08

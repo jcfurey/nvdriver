@@ -42,6 +42,11 @@ import json
 import struct
 import sys
 
+
+def _require(condition, message=None):
+    if not condition:
+        raise AssertionError(message if message is not None else 'check failed')
+
 from unicorn import UC_HOOK_CODE
 from unicorn.x86_const import UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RSI
 
@@ -183,7 +188,7 @@ def setup(probed=(), attached=()):
     """A freshly initialized RM API. `probed`: (gpu_id, extra, excluded); `attached`: dicts."""
     E.reset()
     state.update(admin=0, diag=[], purge=0, gpu_flags={})
-    assert E.call("_nv059519rm") & 0xffffffff == 0          # TLS and port layer
+    _require(E.call("_nv059519rm") & 0xffffffff == 0)          # TLS and port layer
     system = E.allocate(0x2000)
     manager = E.allocate(0x40000)
     boost = E.allocate(0x1000)
@@ -221,8 +226,8 @@ def setup(probed=(), attached=()):
         state["gpu_flags"][obj] = gpu.get("services", {})
     E.wd(manager + 0x3f430, len(attached))
     E.wd(manager + 0x95c, mask)
-    assert E.call("_nv054244rm") & 0xffffffff == 0          # rmapiInitialize
-    assert not state["diag"], state["diag"]
+    _require(E.call("_nv054244rm") & 0xffffffff == 0)          # rmapiInitialize
+    _require(not state["diag"], state["diag"])
     files = [E.allocate(0x100) for _ in range(4)]
     control = E.allocate(0x400)
     E.wd(control + 0x10, 4)                                 # NV_FLAG_CONTROL
@@ -372,7 +377,7 @@ def dispatcher_table():
                "_nv019663rm", "nv_get_file_private", "nv_put_file_private",
                "nv_get_adapter_state"]
     for name in targets:
-        assert name in E.by_name or name in E.externals, name
+        _require(name in E.by_name or name in E.externals, name)
         hooks.append(E.install(name, lambda a, name=name: called.append(name) or 0))
     lines = ["case dispatcher"]
     sizes = sorted({0, 4, 8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48,
@@ -798,9 +803,9 @@ def register_read(a):
     if offset not in gpu_state["registers"] and source is not None:
         # A stage body (GpuSequence.stage): the register enters the case with the value
         # the case names for it, else with its first read in the physical transcript.
-        assert offset in source, f"register {offset:#x} has no value for this stage"
+        _require(offset in source, f"register {offset:#x} has no value for this stage")
         gpu_state["registers"][offset] = source[offset]
-    assert offset in gpu_state["registers"], f"register {offset:#x} is not in the case"
+    _require(offset in gpu_state["registers"], f"register {offset:#x} is not in the case")
     gpu_state["read"].append(offset)
     return gpu_state["registers"][offset]
 
@@ -839,7 +844,7 @@ def cache_mode_address():
     start = E.by_name["_nv054210rm"]
     code = E.read(start, 0x40)
     position = code.index(b"\x83\x3d")
-    assert code[position + 6] == 2
+    _require(code[position + 6] == 2)
     return start + position + 7 + struct.unpack_from("<i", code, position + 2)[0]
 
 
@@ -857,10 +862,10 @@ def gpu_world(registers=None, pci=V100_PCI):
     state.update(admin=0, diag=[], purge=0, gpu_flags={})
     gpu_state.update(registers=dict(registers or transcript_registers()), accessible=1,
                      read=[], written=[], files={}, cache=0, source=None)
-    assert E.call("_nv021662rm") & 0xffffffff == 0          # coreInitializeRm
+    _require(E.call("_nv021662rm") & 0xffffffff == 0)          # coreInitializeRm
     gpu_state["cache_word"] = cache_mode_address()
     gpu_state["cache_default"] = E.d(gpu_state["cache_word"])
-    assert gpu_state["cache_default"] == 1
+    _require(gpu_state["cache_default"] == 1)
     system = E.q(SYSTEM_SLOT)
     manager = E.q(system + 0x1e0)
     # nv_state_t of the public open layer (offsets from kernel-open/common/inc/nv.h).
@@ -882,14 +887,14 @@ def gpu_world(registers=None, pci=V100_PCI):
     E.write(BAR0, bytes(0x1000))
     for offset in (0x0, 0x4, 0xa00):
         E.wd(BAR0 + offset, gpu_state["registers"][offset])
-    assert E.call("_nv000794rm", nv) & 0xff == 1             # RmInitPrivateState
+    _require(E.call("_nv000794rm", nv) & 0xff == 1)             # RmInitPrivateState
     E.wq(nv + 0xa8, BAR0)                                    # regs->map (RmSetupRegisters)
     slot = E.allocate(16)
-    assert E.call("_nv031506rm") & 0xffffffff == 0
-    assert E.call("_nv031359rm", slot) & 0xffffffff == 0
+    _require(E.call("_nv031506rm") & 0xffffffff == 0)
+    _require(E.call("_nv031359rm", slot) & 0xffffffff == 0)
     instance = E.d(slot)
-    assert E.call("_nv054107rm", instance) & 0xffffffff == 0
-    assert E.call("_nv031377rm", slot + 8, 1 << instance, 0) & 0xffffffff == 0
+    _require(E.call("_nv054107rm", instance) & 0xffffffff == 0)
+    _require(E.call("_nv031377rm", slot + 8, 1 << instance, 0) & 0xffffffff == 0)
     # GPUATTACHARG as osInitNvMapping fills it (public osinit.c).
     argument = E.allocate(0x12d0)
     E.wq(argument, BAR0)
@@ -900,9 +905,9 @@ def gpu_world(registers=None, pci=V100_PCI):
     E.wd(argument + 0xf7c, 0xffffffff)                       # no NUMA node
     E.wq(argument + 0x58, nv)
     status = E.call("_nv031364rm", instance, argument) & 0xffffffff
-    assert status == 0, hex(status)
+    _require(status == 0, hex(status))
     E.call("_nv031505rm")
-    assert not state["diag"], state["diag"]
+    _require(not state["diag"], state["diag"])
     gpu = E.q(manager + 0x3f230 + 16 * instance)
     files = [E.allocate(0x100) for _ in range(6)]
     control = E.allocate(0x400)
@@ -979,12 +984,12 @@ class GpuSequence(Sequence):
             instance = E.q(self.gpu + offset + 8 * index)
             if not instance:
                 continue
-            assert E.call("_nv031506rm") & 0xffffffff == 0
-            assert E.call("_nv054115rm", 0, 1) & 0xffffffff == 0
+            _require(E.call("_nv031506rm") & 0xffffffff == 0)
+            _require(E.call("_nv054115rm", 0, 1) & 0xffffffff == 0)
             status = E.call(body, self.gpu, instance, *extra) & 0xffffffff
-            assert E.call("_nv054117rm", 0, 0) & 0xffffffff == 0
+            _require(E.call("_nv054117rm", 0, 0) & 0xffffffff == 0)
             E.call("_nv031505rm")
-            assert status == 0, (name, index, hex(status), state["diag"])
+            _require(status == 0, (name, index, hex(status), state["diag"]))
         E.wb(self.gpu + 0x90d, initialized)
         for symbol, hook in hooks.items():
             E.cpu.hook_del(hook)
@@ -1026,9 +1031,9 @@ class GpuSequence(Sequence):
         immediates of the loop (`mov rbx, first` at +0x40, `cmp rbx, end` at +0x9e)."""
         start = E.by_name["_nv031235rm"]
         code = E.read(start, 0xa8)
-        assert code[0x40:0x43] == b"\x48\xc7\xc3" and code[0x9e:0xa1] == b"\x48\x81\xfb"
+        _require(code[0x40:0x43] == b"\x48\xc7\xc3" and code[0x9e:0xa1] == b"\x48\x81\xfb")
         first, end = (struct.unpack_from("<I", code, offset)[0] for offset in (0x43, 0xa1))
-        assert (end - first) % 16 == 0
+        _require((end - first) % 16 == 0)
         records = [struct.unpack("<IIIB", E.read(address, 13))
                    for address in range(first, end, 16)]
         # gpuGetNv2080EngineTypeList (_nv030671rm) gives the type the control reports.
@@ -1060,17 +1065,17 @@ class GpuSequence(Sequence):
         state["diag"].clear()
         initialized = E.b(self.gpu + 0x90d)
         E.wb(self.gpu + 0x90d, 0)
-        assert E.call("_nv031506rm") & 0xffffffff == 0
-        assert E.call("_nv054115rm", 0, 1) & 0xffffffff == 0     # rmGpuLocksAcquire
+        _require(E.call("_nv031506rm") & 0xffffffff == 0)
+        _require(E.call("_nv054115rm", 0, 1) & 0xffffffff == 0)     # rmGpuLocksAcquire
         status = E.call("_nv031220rm", self.gpu) & 0xffffffff
-        assert E.call("_nv054117rm", 0, 0) & 0xffffffff == 0     # rmGpuLocksRelease
+        _require(E.call("_nv054117rm", 0, 0) & 0xffffffff == 0)     # rmGpuLocksRelease
         E.call("_nv031505rm")
         E.wb(self.gpu + 0x90d, initialized)
         for hook in hooks + [watch]:
             E.cpu.hook_del(hook)
         for name in ("os_delay_us", "_nv026850rm"):
             E.handlers.pop(name)
-        assert not state["diag"], state["diag"]
+        _require(not state["diag"], state["diag"])
         self.lines.append("sweep-registers " + " ".join(
             f"{offset:x}={gpu_state['registers'][offset]:x}"
             for offset in dict.fromkeys(gpu_state["read"])))
@@ -1102,7 +1107,7 @@ def gpu_sequences():
     pattern = bytes([0xa5]) * 4096
 
     case = GpuSequence("gpu-classes")
-    assert case.alloc(0, 0, 0, 0)[1] == client
+    _require(case.alloc(0, 0, 0, 0)[1] == client)
     good = device_params(share=client, mode=2)               # the workload's parameters
     # Before the GPU is initialized nothing can be allocated on it.
     case.alloc(client, client, 0, 0x80, params=good)
@@ -1124,8 +1129,8 @@ def gpu_sequences():
     case.accessible(1)
     # hClientShare naming another client: of the same file, of another file, and with the
     # caller an administrator.
-    assert case.alloc(0, 0, 0, 0)[1] == client + 1
-    assert case.alloc(0, 0, 0, 0, file=1)[1] == client + 2
+    _require(case.alloc(0, 0, 0, 0)[1] == client + 1)
+    _require(case.alloc(0, 0, 0, 0, file=1)[1] == client + 2)
     for admin in (0, 1):
         case.admin(admin)
         for share in (client + 1, client + 2):
@@ -1436,7 +1441,7 @@ def slice4_sequences(client, good, pattern):
         gpu_state["written"].clear()
         result, handle = case.alloc(client, parent, 0, 0x90f1, params=params, **keywords)
         # The constructor is CPU-side only: no register access.
-        assert not gpu_state["read"] and not gpu_state["written"]
+        _require(not gpu_state["read"] and not gpu_state["written"])
         if result == 0 and not keep:
             case.free(client, 0, handle)
         return handle
@@ -1509,7 +1514,7 @@ def slice4_sequences(client, good, pattern):
         gpu_state["read"].clear()
         gpu_state["written"].clear()
         result = case.control(client, obj, command, params=bytes(block), **keywords)
-        assert not gpu_state["read"] and not gpu_state["written"]
+        _require(not gpu_state["read"] and not gpu_state["written"])
         return result
 
     # 0x801806 NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS (192 bytes, hVASpace at 164).
@@ -1639,7 +1644,7 @@ def slice3_sequences(client, good, pattern):
     case.initialized(1)
     _, device = case.alloc(client, client, 0, 0x80, params=good)
     _, subdevice = case.alloc(client, device, 0, 0x2080, params=bytes(4))
-    assert case.alloc(0, 0, 0, 0, file=1)[1] == client + 1
+    _require(case.alloc(0, 0, 0, 0, file=1)[1] == client + 1)
     other = client + 1
     _, device2 = case.alloc(other, other, 0, 0x80, params=device_params(share=other, mode=2),
                             file=1)
@@ -1765,7 +1770,7 @@ def slice3_sequences(client, good, pattern):
     _, device = case.alloc(client, client, 0, 0x80, params=good)
     _, subdevice = case.alloc(client, device, 0, 0x2080, params=bytes(4))
     _, subdevice1 = case.alloc(client, device, 0, 0x2080, params=struct.pack("<I", 1))
-    assert case.alloc(0, 0, 0, 0)[1] == client + 1
+    _require(case.alloc(0, 0, 0, 0)[1] == client + 1)
     other = client + 1
     _, device2 = case.alloc(other, other, 0, 0x80, params=device_params(share=other, mode=2))
     _, subdevice2 = case.alloc(other, device2, 0, 0x2080, params=bytes(4))
@@ -1869,7 +1874,7 @@ def slice3_sequences(client, good, pattern):
     run(subdevice, 0x2080182a, 112, block=bytes(112))
     run(subdevice, soft, 0)
     counters()
-    assert case.alloc(0, 0, 0, 0)[1] == client + 3
+    _require(case.alloc(0, 0, 0, 0)[1] == client + 3)
     case.free(client, 0, client)
     counters()
     cases.append(case)
@@ -1879,7 +1884,19 @@ def slice3_sequences(client, good, pattern):
     return cases
 
 
+def _verify_or_write_oracle(path, text, check, label):
+    if check:
+        if not path.is_file():
+            raise SystemExit(f"{label} missing: {path}")
+        if path.read_text() != text:
+            raise SystemExit(f"{label} differs from the checked copy: {path}")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
 def main():
+    check = "--check" in sys.argv
     lines = ["# Original RM API escape path under instruction emulation; see "
              "tools/check_rmapi_binary.py", f"# original sha256 {DIGEST}"]
     dispatcher = dispatcher_table()
@@ -1887,22 +1904,15 @@ def main():
     cases = client_sequences()
     for case in cases:
         lines += case.lines
-    OUT.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
     target = OUT / "original-rmapi.txt"
-    if "--check" in sys.argv:
-        assert target.read_text() == text, "oracle differs from the checked copy"
-    else:
-        target.write_text(text)
+    _verify_or_write_oracle(target, text, check, "oracle")
     operations = sum(1 for line in text.splitlines() if line[:2] in ("A ", "L ", "F ", "C "))
     # The GPU-backed cases run last: they replace the fabricated system by the original's.
     gpu_cases = gpu_sequences()
     gpu_text = "\n".join(lines[:2] + [line for case in gpu_cases for line in case.lines]) + "\n"
     gpu_target = OUT / "original-rmapi-gpu.txt"
-    if "--check" in sys.argv:
-        assert gpu_target.read_text() == gpu_text, "GPU oracle differs from the checked copy"
-    else:
-        gpu_target.write_text(gpu_text)
+    _verify_or_write_oracle(gpu_target, gpu_text, check, "GPU oracle")
     gpu_operations = sum(1 for line in gpu_text.splitlines()
                          if line[:2] in ("A ", "L ", "F ", "C ", "R "))
     report = dict(original_sha256=DIGEST, oracle=str(target.relative_to(ROOT)),

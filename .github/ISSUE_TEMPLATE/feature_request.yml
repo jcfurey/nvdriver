@@ -1,0 +1,23 @@
+name: Feature Request
+description: Propose a hardware unlock, architecture capability, or driver subsystem enhancement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation & hardware evidence
+      description: What hardware or workload benefits from this feature? Link public benchmarks, open-gpu-doc references, or 580.178.04/620.x behavior if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed design & safety invariants
+      description: Describe the clean-room Rust architecture, opt-in module parameters (if risky/OC), and rollback/fail-safe behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification plan
+      description: How can this be verified offline (unit tests, Unicorn/register oracles, QEMU EDU) and on physical hardware?

@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a build failure, runtime error, or parity divergence against stock NVIDIA 580.178.04 / 620.x.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check existing open issues and PRs before filing. Include exact hardware, kernel, commit SHA, and logs so maintainers can reproduce or trace the bug.
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU model & PCI ID
+      description: Output of `lspci -nn | grep -i nvidia`
+      placeholder: "e.g. Tesla P40 (10de:1b38), RTX 3060 (10de:2504)"
+    validations:
+      required: true
+  - type: input
+    id: kernel
+    attributes:
+      label: Linux distro, kernel & CONFIG_MODVERSIONS
+      description: Output of `uname -a` and `zgrep CONFIG_MODVERSIONS /proc/config.gz` (or `/boot/config-$(uname -r)`)
+      placeholder: "e.g. Ubuntu 26.04, 7.0.0-44-generic, CONFIG_MODVERSIONS=y"
+    validations:
+      required: true
+  - type: input
+    id: userspace
+    attributes:
+      label: NVIDIA userspace version & nvdriver commit SHA
+      description: Output of `git rev-parse --short HEAD` and installed `libcuda.so` / `nvidia-smi` version
+      placeholder: "e.g. userspace 580.178.04, nvdriver f817744"
+    validations:
+      required: true
+  - type: input
+    id: modparams
+    attributes:
+      label: Module parameters & launch method
+      description: Exact `insmod`/`modprobe` options or `./install.sh` environment variables used
+      placeholder: "e.g. pci_target=* runtime_engines=1"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce & observed behavior
+      description: What happened vs. what stock NVIDIA driver does on the same box?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Kernel log (dmesg) & validation output
+      description: Paste relevant `dmesg | grep -i nvidia_rs` lines, `RM_CONTROL`/`RM_ALLOC` status codes, or build errors.
+      render: text
+    validations:
+      required: true

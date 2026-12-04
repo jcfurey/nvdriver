@@ -106,6 +106,13 @@ pub fn detect_current_x86(vgx_build: bool) -> HypervisorType {
     })
 }
 
+/// Non-x86_64 fallback (e.g., ARM64/AArch64): CPUID hypervisor leaf probing
+/// does not exist outside x86_64.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn detect_current_x86(_vgx_build: bool) -> HypervisorType {
+    HypervisorType::Unknown
+}
+
 // ---------------------------------------------------------------------------
 // Pillar 3B: Unlocked SR-IOV / vGPU Host Hypervisor (NVIDIA 580.178.04)
 // ---------------------------------------------------------------------------
@@ -943,5 +950,12 @@ mod tests {
 
         assert_eq!(mgr.detach_vgpu(&u1), NvStatus::OK);
         assert_eq!(mgr.detach_vgpu(&u1), NvStatus(0x57));
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[test]
+    fn non_x86_hypervisor_probe_returns_unknown() {
+        assert_eq!(detect_current_x86(false), HypervisorType::Unknown);
+        assert_eq!(detect_current_x86(true), HypervisorType::Unknown);
     }
 }

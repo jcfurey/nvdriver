@@ -147,14 +147,22 @@ pub fn parse_vbios_volt_devices(table: &[u8], out: &mut [VbiosVoltDevice; 4]) ->
         return 0;
     }
     let mut n = 0usize;
-    for idx in 0..ecnt.min(out.len()) {
-        let off = hsz + idx * esz;
-        let Some(e) = table.get(off..off + esz) else {
+    for idx in 0..ecnt.min(32) {
+        let Some(off) = idx.checked_mul(esz).and_then(|d| hsz.checked_add(d)) else {
+            break;
+        };
+        let Some(end) = off.checked_add(esz) else {
+            break;
+        };
+        let Some(e) = table.get(off..end) else {
             break;
         };
         let dev_type = e[0];
         if dev_type == 0 || dev_type == 0xff {
             continue;
+        }
+        if n >= out.len() {
+            break;
         }
         // On GV100 P[20] (28-byte entry): step_uv is at +24..+26 (`0x1388` = 5,000 uV).
         let step_uv = if esz >= 26 {
@@ -517,6 +525,38 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(out[0].volt_step_uv, 5_000);
         assert_eq!(out[1].index, 1);
+    }
+
+    #[test]
+    fn parses_active_volt_devices_past_disabled_leading_slots() {
+        // 8 slots: slots 0..4 disabled (0x00/0xff), slots 4 and 6 active.
+        let mut tbl = [0u8; 10 + 8 * 28];
+        tbl[..10].copy_from_slice(&[0x10, 0x0a, 0x1c, 0x08, 0xff, 0xff, 0x01, 0xe0, 0x01, 0x00]);
+        for i in 0..4 {
+            tbl[10 + i * 28] = if i % 2 == 0 { 0x00 } else { 0xff };
+        }
+        let e4 = 10 + 4 * 28;
+        tbl[e4] = 0x03;
+        tbl[e4 + 24..e4 + 26].copy_from_slice(&6_250u16.to_le_bytes());
+        let e6 = 10 + 6 * 28;
+        tbl[e6] = 0x01;
+        tbl[e6 + 24..e6 + 26].copy_from_slice(&5_000u16.to_le_bytes());
+
+        let mut out = [VbiosVoltDevice {
+            index: 0,
+            dev_type: 0,
+            pwm_period_raw: 0,
+            volt_step_uv: 0,
+            min_uv: 0,
+            max_uv: 0,
+        }; 4];
+        let n = parse_vbios_volt_devices(&tbl, &mut out);
+        assert_eq!(n, 2);
+        assert_eq!(out[0].index, 4);
+        assert_eq!(out[0].dev_type, 0x03);
+        assert_eq!(out[0].volt_step_uv, 6_250);
+        assert_eq!(out[1].index, 6);
+        assert_eq!(out[1].dev_type, 0x01);
     }
 
     #[test]

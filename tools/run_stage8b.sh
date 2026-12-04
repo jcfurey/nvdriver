@@ -33,9 +33,37 @@ echo "=== PRE-RUN STOCK BASELINE ==="
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
 
 echo "=== STAGE 8B ($TAG) ==="
-DMESG_START_TS=$(sudo dmesg | awk 'END { if (match($0, /^\[[ ]*([0-9]+\.[0-9]+)\]/, m)) print m[1]; else print 0 }')
+DMESG_START_TS=$(sudo dmesg | awk 'END { if (match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/)) { s = substr($0, RSTART, RLENGTH); gsub(/[^0-9.]/, "", s); print s } else print 0 }')
 sudo python3 tools/gpu_binding.py release "$BDF" >/dev/null
+INSMOD_DONE=0
+teardown_nvidia_rs() {
+    rc=0
+    if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ]; then
+        if ! echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; then
+            rc=1
+        fi
+    fi
+    if [ -e "/sys/bus/pci/devices/$BDF/driver_override" ]; then
+        if ! echo "" | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null; then
+            rc=1
+        fi
+    fi
+    if [ "$INSMOD_DONE" -eq 1 ] && [ -d /sys/module/nvidia_rs ]; then
+        if ! sudo rmmod nvidia_rs; then
+            rc=1
+        fi
+    fi
+    if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ] || [ -d /sys/module/nvidia_rs ]; then
+        rc=1
+    fi
+    return "$rc"
+}
+cleanup_nvidia_rs() {
+    teardown_nvidia_rs || true
+}
+trap cleanup_nvidia_rs EXIT
 sudo insmod kernel-open/nvidia_rs.ko "pci_target=$BDF" runtime_engines=1
+INSMOD_DONE=1
 if [ ! -e "/sys/bus/pci/devices/$BDF/driver" ]; then
     echo nvidia_rs | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null
     echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null
@@ -49,13 +77,16 @@ sudo timeout -k 5 30 python3 tools/rmapi_namespace_launcher.py \
     -- target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
 HELLO_RC=$?
 echo "HELLO_RC=$HELLO_RC"
+teardown_nvidia_rs
+TEARDOWN_RC=$?
 set -e
+if [ "$TEARDOWN_RC" -ne 0 ]; then
+    echo "ERROR: nvidia_rs teardown failed; $BDF may remain bound. Check the device and module state."
+    exit 2
+fi
+trap - EXIT
 
-echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
-echo "" | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null
-sudo rmmod nvidia_rs
-
-sudo dmesg | awk -v ts="$DMESG_START_TS" '{ if (match($0, /^\[[ ]*([0-9]+\.[0-9]+)\]/, m) && (m[1] + 0) > (ts + 0)) print }' | grep -E "nvidia_rs|$BDF" > "$DMESG_OUT" || true
+sudo dmesg | awk -v ts="$DMESG_START_TS" '{ if (match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/)) { s = substr($0, RSTART, RLENGTH); gsub(/[^0-9.]/, "", s); if ((s + 0) > (ts + 0)) print } }' | grep -E "nvidia_rs|$BDF" > "$DMESG_OUT" || true
 
 echo "=== KEY DMESG LINES ($DMESG_OUT) ==="
 grep -E '474f000|rt |504d0070|4752001a|504d0071|504d0072|41430040|41430041' "$DMESG_OUT" || true

@@ -8,6 +8,7 @@ Fixture-supplied services: register read _nv053907rm and write _nv053912rm and
 the diagnostics _nv047869rm and _nv046745rm. No hardware is involved.
 """
 import bisect
+from _binary_path import resolve_580_binary
 import hashlib
 import itertools
 import json
@@ -21,7 +22,7 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path("/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary")
+ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TEXT, DATA, STACK, STOP = 0x10000000, 0x30000000, 0x40000000, 0x50000000
 GPU, GMMU, CHIP, RM, CHILD = DATA, DATA + 0x10000, DATA + 0x20000, DATA + 0x21000, DATA + 0x22000

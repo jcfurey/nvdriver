@@ -15,6 +15,8 @@ import tempfile
 
 
 def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> None:
+    if not source.is_file():
+        raise FileNotFoundError(f"source archive not found: {source}")
     if source.resolve() == destination.resolve():
         raise ValueError("source and destination must differ")
     output = subprocess.check_output(
@@ -50,6 +52,7 @@ def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> 
             or members.count(member) != 1
         ):
             raise ValueError(f"cannot safely omit builtin member {member}: {sorted(exports[member])}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
         temporary = Path(directory) / "kernel.a"
         shutil.copyfile(source, temporary)

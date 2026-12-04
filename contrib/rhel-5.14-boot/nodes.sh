@@ -35,7 +35,9 @@ for bdf in $targets; do
 done
 if [ -n "$takeover" ]; then
   umount -R /sys/module 2>/dev/null || true
-  for m in nvidia_drm nvidia_modeset nvidia; do modprobe -r "$m" 2>/dev/null || true; done
+  for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia_peermem nvidia; do
+    modprobe -r "$m" 2>/dev/null || true
+  done
   modprobe -r nvidia_rs 2>/dev/null || true
   modprobe nvidia_rs
   for bdf in $targets; do echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true; done
@@ -61,7 +63,9 @@ for _ in $(seq 1 100); do [ -e "$CTL" ] && break; sleep 0.1; done
 # probes the GPUs, and the udev rule fires on the control node: wait for the
 # nodes the aliases below are made from instead of symlinking what exists yet.
 want=0
+set -f
 for bdf in $targets; do want=$((want+1)); done
+set +f
 have=0
 for _ in $(seq 1 150); do
   have=0
@@ -81,13 +85,13 @@ ln -sfn nvidia-rs-rmapi-ctl /dev/nvidiactl
 rm -f /dev/nvidia[0-9]* /dev/char/195:[0-9]*
 mkdir -p /dev/char
 i=0
-for n in /dev/nvidia-rs-rmapi-gpu*; do
+while IFS= read -r n; do
   [ -e "$n" ] || continue
   chmod 0666 "$n" 2>/dev/null || true
   ln -sfn "$(basename "$n")" "/dev/nvidia$i"
   ln -sfn "../nvidia$i" "/dev/char/195:$i"
   i=$((i+1))
-done
+done < <(printf '%s\n' /dev/nvidia-rs-rmapi-gpu* | sort -V)
 ln -sfn ../nvidiactl /dev/char/195:255
 
 # libcuda tests access(/sys/module/{nvidia,nvidia_uvm}/initstate). sysfs cannot
@@ -136,11 +140,17 @@ for e in "$orig"/*; do
 done
 for m in nvidia nvidia_uvm; do
   mkdir -p "$stage/$m"
-  printf 'live\n' > "$stage/$m/initstate"
-  chmod 0444 "$stage/$m/initstate"
+  tmp="$stage/$m/.initstate.tmp.$$"
+  if printf 'live\n' > "$tmp" && chmod 0444 "$tmp"; then
+    mv -f "$tmp" "$stage/$m/initstate" || rm -f "$tmp"
+  else
+    rm -f "$tmp"
+  fi
 done
 
-mountpoint -q /usr/bin/nvidia-modprobe || mount --bind /etc/nvdriver/nvidia-modprobe.mask /usr/bin/nvidia-modprobe
+if [ -e /usr/bin/nvidia-modprobe ] && [ -e /etc/nvdriver/nvidia-modprobe.mask ]; then
+  mountpoint -q /usr/bin/nvidia-modprobe || mount --bind /etc/nvdriver/nvidia-modprobe.mask /usr/bin/nvidia-modprobe
+fi
 
 restorecon -F /dev/nvidia-rs-rmapi-ctl /dev/nvidia-rs-uvm /dev/nvidia-rs-rmapi-gpu* \
   /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia[0-9]* /dev/char/195:* 2>/dev/null || true

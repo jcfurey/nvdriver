@@ -102,7 +102,7 @@ impl<const N: usize> PushBuffer<N> {
     /// Emit a contiguous pitch-to-pitch Copy Engine memcopy (`OFFSET_IN`, `OFFSET_OUT`,
     /// `LINE_LENGTH_IN`, `LAUNCH_DMA`). Returns `false` if buffer capacity is insufficient.
     pub fn push_ce_memcopy(&mut self, dst: u64, src: u64, len_bytes: u32) -> bool {
-        if self.len + 9 > N {
+        if N.saturating_sub(self.len) < 9 {
             return false;
         }
         self.push_word(method_inc(SUBCH_COPY_ENGINE, CE_OFFSET_IN_UPPER, 4));
@@ -119,7 +119,7 @@ impl<const N: usize> PushBuffer<N> {
 
     /// Emit a Host 64-bit WFI semaphore release (`NVC46F_SEM_ADDR_LO..SEM_EXECUTE`).
     pub fn push_host_semaphore_release64(&mut self, gpu_va: u64, payload: u64) -> bool {
-        if self.len + 6 > N {
+        if N.saturating_sub(self.len) < 6 {
             return false;
         }
         self.push_word(method_inc(SUBCH_HOST, HOST_SEM_ADDR_LO, 5));
@@ -168,5 +168,16 @@ mod tests {
                 0x0110_0001,
             ]
         );
+    }
+
+    #[test]
+    fn insufficient_capacity_fails_atomically_without_partial_emit() {
+        let mut small_ce: PushBuffer<8> = PushBuffer::new();
+        assert!(!small_ce.push_ce_memcopy(0x1000, 0x2000, 0x100));
+        assert!(small_ce.as_slice().is_empty());
+
+        let mut small_sem: PushBuffer<5> = PushBuffer::new();
+        assert!(!small_sem.push_host_semaphore_release64(0x1000, 1));
+        assert!(small_sem.as_slice().is_empty());
     }
 }

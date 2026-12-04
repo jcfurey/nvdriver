@@ -9,14 +9,23 @@ of the two harnesses for what is original code and what is fixture.
 import sys
 from pathlib import Path
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_pmu_oracle_check import require  # noqa: E402
+
 import unicorn.x86_const as X86
 
 _ACR = Path(__file__).resolve().with_name("check_gpu_acr_load_binary.py")
 _source = _ACR.read_text()
 _marker = 'if "--traced" in sys.argv:'
-assert _marker in _source
+require(_marker in _source)
+_prefix = _source[:_source.index(_marker)]
+_write_marker = '(ROOT / "target/gpu-stage").mkdir('
+if _write_marker in _prefix:
+    _prefix = _prefix[:_prefix.index(_write_marker)]
+_PMU_ORIGINAL_ENV = True
 _saved_file, __file__ = __file__, str(_ACR)
-exec(compile(_source[:_source.index(_marker)], str(_ACR), "exec"), globals())  # noqa: S102
+exec(compile(_prefix, str(_ACR), "exec"), globals())  # noqa: S102
 __file__ = _saved_file
 
 calls, asserts, diag = [], [], []
@@ -42,7 +51,7 @@ def sym(name):
 def fixture(size=0x1000):
     address = heap[0]
     heap[0] += (size + 0x3f) & ~0x1f
-    assert heap[0] < HEAP + HEAP_BYTES
+    require(heap[0] < HEAP + HEAP_BYTES)
     cpu.mem_write(address, bytes(size))
     return address
 
@@ -85,15 +94,15 @@ conditional("_nv005245rm", lambda a: None if a[0] != GPU else CHIP if a[1] == sy
 
 @hook("_nv049086rm")
 def ancestor(a, low):
-    assert low[1] in (0x7ef3cb, 0x74bc71), hex(low[1])
+    require(low[1] in (0x7ef3cb, 0x74bc71), hex(low[1]))
     return GPU
 
 
 @hook("_nv053907rm")
 def register_read(a, low):
-    assert (a[0], low[1], low[2]) == (GPU + 0x4120, 0, 0), a
+    require((a[0], low[1], low[2]) == (GPU + 0x4120, 0, 0), a)
     values = state["reads"].get(low[3])
-    assert values, f"unexpected read {low[3]:#x}"
+    require(values, f"unexpected read {low[3]:#x}")
     value = values.pop(0) if len(values) > 1 else values[0]
     emit(f"r:{low[3]:x}:{value:x}")
     return value
@@ -101,7 +110,7 @@ def register_read(a, low):
 
 @hook("_nv028817rm")
 def falcon_on_gpu(a, low):
-    assert a[0] == GPU
+    require(a[0] == GPU)
     return pointer(a[1] + 0x18)
 
 
@@ -262,13 +271,13 @@ def construct_pmu():
     call("_nv005852rm", PMU, RM, CHIP)
     saved = byte(F_PMU + 0x511), word(F_PMU + 0x650)
     b(F_PMU + 0x511, 0)
-    assert call("_nv051986rm", PMU, sym("_nv003201rm")) == 0
+    require(call("_nv051986rm", PMU, sym("_nv003201rm")) == 0)
     b(F_PMU + 0x511, saved[0])
     d(F_PMU + 0x650, saved[1])
     # _nv051821rm stores the kernel-side object here (cast of PMU+b08).
     q(PMUX + 0x18d0, pointer(PMU + 0xb08) - 8)
     TRANSPORT = pointer(PMU + 0xf68) - 8
-    assert vslot(TRANSPORT, 0x68) == "_nv052433rm" and vslot(TRANSPORT, 0x60) == "_nv052441rm"
+    require(vslot(TRANSPORT, 0x68) == "_nv052433rm" and vslot(TRANSPORT, 0x60) == "_nv052441rm")
 
 
 def construct_engine(location=0x30000000):
@@ -304,7 +313,7 @@ READ_BACK = set()
 @hook("_nv053912rm")
 def register_write(a, low):
     """Registers in READ_BACK read back the value last written (queue positions)."""
-    assert (a[0], low[1], low[2]) == (GPU + 0x4120, 0, 0), a
+    require((a[0], low[1], low[2]) == (GPU + 0x4120, 0, 0), a)
     emit(f"w:{low[3]:x}:{low[4]:x}")
     if low[3] in READ_BACK:
         state["reads"][low[3]] = [low[4]]

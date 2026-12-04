@@ -1,0 +1,67 @@
+diff --git a/src/nvidia/kernel/gp107_gr.rs b/src/nvidia/kernel/gp107_gr.rs
+index 0742dee2..ba847742 100644
+--- a/src/nvidia/kernel/gp107_gr.rs
++++ b/src/nvidia/kernel/gp107_gr.rs
+@@ -15,6 +15,8 @@ const NOTE_GO_IDLE_INDEX: u32 = 0x4c47_0250;
+ const NOTE_GO_IDLE_BEFORE: u32 = 0x4c47_0251;
+ const NOTE_GO_IDLE_TIMEOUT: u32 = 0x4c47_0254;
+ const NOTE_P104_FIRST_GO_IDLE_SUBMITTED: u32 = 0x4c47_0329;
++const NOTE_P104_UNITS_BEFORE_GO_IDLE: u32 = 0x4c47_0330;
++const NOTE_P104_UNITS_ON_GO_IDLE_FAILURE: u32 = 0x4c47_0333;
+ const HUB_MMU_CONTROL: u32 = 0x100c80;
+ const GPC_MMU_CONTROL: u32 = 0x418880;
+
+@@ -165,6 +167,23 @@ fn go_idle_before(guard: &mut LockedGpuRegisters) -> [u32; 3] {
+     [status, activity, fifo]
+ }
+
++/// Read-only GPC_STATUS and ROP_STATUS from Envytools gf100_pgraph/pgraph.xml.
++fn p104_gr_unit_status(guard: &mut LockedGpuRegisters) -> [Option<u32>; 2] {
++    [trace_read(guard, 0x400604), trace_read(guard, 0x400608)]
++}
++
++fn log_p104_gr_unit_status(guard: &LockedGpuRegisters, base: u32, words: [Option<u32>; 2]) {
++    let pci = guard.pci_token();
++    let mut valid = 0;
++    for (index, word) in words.into_iter().enumerate() {
++        if let Some(word) = word {
++            valid |= 1 << index;
++            unsafe { nv_rs_bringup_note(pci, base + 1 + index as u32, word) };
++        }
++    }
++    unsafe { nv_rs_bringup_note(pci, base, valid) };
++}
++
+ fn log_go_idle_pair(
+     guard: &LockedGpuRegisters,
+     index: usize,
+@@ -577,10 +596,12 @@ impl GoldenInit {
+                 } else {
+                     None
+                 };
++                let first_go_idle = before.is_some() && (index, address, data) == (0x11, 0x1e100, 1);
++                let units_before = first_go_idle.then(|| p104_gr_unit_status(guard));
+                 // Keep the netlist group intact: ordinary entries wait for
+                 // the port, and GR idle is tested after submitting GO_IDLE.
+                 guard.write(0x400200, address)?;
+-                if before.is_some() && (index, address, data) == (0x11, 0x1e100, 1) {
++                if first_go_idle {
+                     unsafe {
+                         nv_rs_bringup_note(
+                             guard.pci_token(), NOTE_P104_FIRST_GO_IDLE_SUBMITTED, address,
+@@ -593,9 +614,15 @@ impl GoldenInit {
+                 } else {
+                     Ok(())
+                 };
++                let idle_failed = result.is_err();
+                 if let Err(error) = result.and_then(|()| {
+                     wait_graphics_capture(guard, GR_ACTIVITY, 4, before.as_ref().map(|_| &mut timeout))
+                 }) {
++                    if let Some(before) = units_before.filter(|_| idle_failed) {
++                        let after = p104_gr_unit_status(guard);
++                        log_p104_gr_unit_status(guard, NOTE_P104_UNITS_BEFORE_GO_IDLE, before);
++                        log_p104_gr_unit_status(guard, NOTE_P104_UNITS_ON_GO_IDLE_FAILURE, after);
++                    }
+                     if let Some(trace) = trace.as_deref() {
+                         trace.log_ctxctl_failure(guard);
+                         let bytes = BUNDLE_BYTES + PAGEPOOL_BYTES + topology.attr_bytes();

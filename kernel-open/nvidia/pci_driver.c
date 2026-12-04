@@ -105,7 +105,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (error) goto fail_lease;
     error = nv_rs_pci_read32(lease, 0xa00, &info.boot42);
     if (error) goto fail_lease;
-    if ((info.boot0 & info.boot42) == U32_MAX) {
+    if (info.boot0 == U32_MAX || info.boot42 == U32_MAX) {
         error = -ENODEV; goto fail_lease;
     }
     info.vendor = pdev->vendor; info.device = pdev->device;
@@ -162,12 +162,13 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     void *gpu;
     u32 gpu_id = 0;
     int decision;
+    bool lost;
 
     if (!owner)
         return 0;
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_suspend_begin(gpu, action,
-                                          nv_rs_runtime_engines(), &gpu_id);
+                                          nv_rs_gpu_owner_runtime_active(owner), &gpu_id);
     if (decision < 0)
         return -EIO;
     if (decision == 0) {
@@ -178,7 +179,9 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 
     /* Notify modeset first (nv.c:4527), then quiesce runtime engines/channels. */
     nv_rs_modeset_notify_suspend(gpu_id);
-    if (nv_rs_gpu_pm_verify_alive(gpu) == 0)
+    lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
+    nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
+    if (!lost)
         nv_rs_gpu_owner_runtime_stop(owner);
     else
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
@@ -212,6 +215,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     error = pci_enable_device_mem(pdev);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
+        nv_rs_gpu_pm_resume_finish(gpu);
         return -EIO;
     }
     pci_set_master(pdev);
@@ -219,12 +223,22 @@ static int nv_rs_pm_do_resume(struct device *dev)
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
+        nv_rs_gpu_pm_resume_finish(gpu);
         return -EIO;
     }
+    nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
     if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+        if (lease)
+            nv_rs_pci_pm_resume_enter(lease);
         error = nv_rs_gpu_owner_runtime_start(owner);
+        if (lease) {
+            nv_rs_pci_pm_resume_leave(lease);
+            nv_rs_pci_put(lease);
+        }
         if (error) {
             dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
+            nv_rs_gpu_pm_resume_finish(gpu);
             return -EIO;
         }
     }
@@ -290,7 +304,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (!owner)
         return 0;
     decision = nv_rs_gpu_pm_runtime_suspend(nv_rs_gpu_owner_state(owner),
-                                            nv_rs_runtime_engines());
+                                            nv_rs_gpu_owner_runtime_active(owner));
     if (decision == -EAGAIN)
         return -EAGAIN;
     if (decision < 0)
@@ -328,7 +342,15 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         if (nv_rs_gpu_pm_verify_alive(gpu))
             return -EIO;
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
-            if (nv_rs_gpu_owner_runtime_start(owner))
+            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+            if (lease)
+                nv_rs_pci_pm_resume_enter(lease);
+            error = nv_rs_gpu_owner_runtime_start(owner);
+            if (lease) {
+                nv_rs_pci_pm_resume_leave(lease);
+                nv_rs_pci_put(lease);
+            }
+            if (error)
                 return -EIO;
         }
     }
@@ -364,8 +386,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
-    if (owner)
+    if (owner) {
+        nv_rs_gpu_owner_set_aer_recovering(owner, true);
         nv_rs_gpu_owner_runtime_stop(owner);
+    }
     pci_clear_master(pdev);
     if (state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
@@ -382,6 +406,9 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
 static void nv_rs_aer_resume(struct pci_dev *pdev)
 {
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    if (owner)
+        nv_rs_gpu_owner_set_aer_recovering(owner, false);
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
 

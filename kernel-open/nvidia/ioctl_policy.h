@@ -16,7 +16,16 @@ typedef uint64_t nv_rs_u64;
 #define NV_RS_XFER_CMD 211U
 struct nv_rs_xfer { nv_rs_u32 command; nv_rs_u32 size; nv_rs_u64 pointer; };
 struct nv_rs_request { nv_rs_u32 command; nv_rs_u32 size; nv_rs_u64 pointer; };
-/* Native x86_64 only. A single XFER envelope; no recursive transport nesting. */
+/* LP64 wire/ioctl policy (x86_64 and AArch64 share asm-generic/ioctl.h bitfields
+ * and identical natural alignment for u32/u64). A single XFER envelope; no recursive transport nesting. */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct nv_rs_xfer) == 16, "nv_rs_xfer must be 16 bytes (LP64 ABI)");
+_Static_assert(sizeof(struct nv_rs_request) == 16, "nv_rs_request must be 16 bytes (LP64 ABI)");
+_Static_assert(__builtin_offsetof(struct nv_rs_xfer, size) == 4, "nv_rs_xfer.size offset");
+_Static_assert(__builtin_offsetof(struct nv_rs_xfer, pointer) == 8, "nv_rs_xfer.pointer offset");
+_Static_assert(__builtin_offsetof(struct nv_rs_request, size) == 4, "nv_rs_request.size offset");
+_Static_assert(__builtin_offsetof(struct nv_rs_request, pointer) == 8, "nv_rs_request.pointer offset");
+#endif
 static inline int nv_rs_plan(unsigned int ioctl_command, nv_rs_u64 user_pointer,
                               const struct nv_rs_xfer *xfer,
                               struct nv_rs_request *request)

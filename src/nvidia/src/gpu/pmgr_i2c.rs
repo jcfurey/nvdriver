@@ -152,11 +152,14 @@ pub fn i2c_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
     let ovr_reg = port_reg(port, OFF_OVERRIDE).ok_or(I2cError::InvalidPort)?;
 
     wait_idle(regs, cntl_reg, &mut delay_us)?;
-    // Clear PMU override bit (bit 2) so HW I2C controller owns the bus (`_nv036630rm`).
-    if let Ok(ovr) = regs.read32(ovr_reg) {
-        if (ovr & 0x04) != 0 {
-            let _ = regs.write32(ovr_reg, ovr & !0x04);
-        }
+    // Clear bit-bang override enable (bit 2) so HW I2C controller owns the bus (`_nv036630rm`).
+    let ovr = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+    if is_bad_read(ovr) {
+        return Err(I2cError::BusError);
+    }
+    if (ovr & OVERRIDE_SIGNALS_ENABLE) != 0 {
+        regs.write32(ovr_reg, ovr & !OVERRIDE_SIGNALS_ENABLE)
+            .map_err(|_| I2cError::BusError)?;
     }
 
     let addr_val = (u32::from(addr_7bit) & ADDR_DAB_MASK) | (u32::from(reg) << ADDR_RAB_SHIFT);
@@ -183,6 +186,9 @@ pub fn i2c_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
     }
 
     let raw = regs.read32(data_reg).map_err(|_| I2cError::BusError)?;
+    if is_bad_read(raw) {
+        return Err(I2cError::BusError);
+    }
     let msb = (raw & 0xff) as u16;
     let lsb = ((raw >> 8) & 0xff) as u16;
     Ok((msb << 8) | lsb)
@@ -289,6 +295,9 @@ fn bb_write_byte<R: RegisterIo, D: FnMut(u32)>(
     bb_set(regs, ovr_reg, true, true, delay_us)?;
     bb_wait_scl_high(regs, ovr_reg, delay_us)?;
     let ack = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+    if is_bad_read(ack) {
+        return Err(I2cError::BusError);
+    }
     bb_set(regs, ovr_reg, false, true, delay_us)?;
     if (ack & OVERRIDE_SDA_IN) != 0 {
         return Err(I2cError::NoAck);
@@ -308,6 +317,9 @@ fn bb_read_byte<R: RegisterIo, D: FnMut(u32)>(
         bb_set(regs, ovr_reg, true, true, delay_us)?;
         bb_wait_scl_high(regs, ovr_reg, delay_us)?;
         let s = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+        if is_bad_read(s) {
+            return Err(I2cError::BusError);
+        }
         val <<= 1;
         if (s & OVERRIDE_SDA_IN) != 0 {
             val |= 1;
@@ -462,5 +474,24 @@ mod tests {
         let shunt_raw = (1000u16) << 3;
         let bus_raw = (1500u16) << 3;
         assert_eq!(ina3221_channel_mw(shunt_raw, bus_raw, 5), 96_000);
+    }
+
+    #[test]
+    fn i2c_detects_lost_gpu_ff_reads_as_bus_error() {
+        let mut regs = MockRegs {
+            map: BTreeMap::new(),
+        };
+        regs.map.insert(0x0000_d04c, u32::MAX); // DATA returns 0xffff_ffff
+        assert_eq!(
+            i2c_read_reg16_be(&mut regs, 2, 0x40, 0x01, |_| {}),
+            Err(I2cError::BusError)
+        );
+
+        regs.map.clear();
+        regs.map.insert(0x0000_d054, u32::MAX); // OVERRIDE returns 0xffff_ffff
+        assert_eq!(
+            i2c_read_reg16_be(&mut regs, 2, 0x40, 0x01, |_| {}),
+            Err(I2cError::BusError)
+        );
     }
 }

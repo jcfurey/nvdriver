@@ -116,6 +116,10 @@ static void *must_sym(void *h, const char *name) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {
+        fprintf(stderr, "usage: %s [pci-bdf]\n", argv[0]);
+        return 2;
+    }
     const char *bdf = (argc > 1) ? argv[1] : "";
     void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
     if (!lib) {

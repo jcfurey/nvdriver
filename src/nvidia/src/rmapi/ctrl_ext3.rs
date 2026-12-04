@@ -1019,12 +1019,20 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
                 }
             }
         }
+        // NV2080_CTRL_CMD_OS_UNIX_GC6_BLOCKER_REFCNT (`0x20803d01`, `subdeviceCtrlCmdOsUnixGc6BlockerRefCnt_IMPL`)
+        // NV2080_CTRL_CMD_OS_UNIX_ALLOW_DISALLOW_GCOFF (`0x20803d02`, `subdeviceCtrlCmdOsUnixAllowDisallowGcoff_IMPL`)
+        // Action 1 (INC/ALLOW) and 2 (DEC/DISALLOW) return OK; all other values (including 0 and 0xaaaaaaaa) return INVALID_ARGUMENT.
+        CMD_HSHUB_3D01 | CMD_HSHUB_3D02 => {
+            if params.len() >= 4 && matches!(get_u32(params, 0), 1 | 2) {
+                status::OK
+            } else {
+                status::INVALID_ARGUMENT
+            }
+        }
         CMD_DEV_GR_1102 | CMD_DEV_FB_1301 | CMD_DEV_HOST_1401 | CMD_DEV_FIFO_1701
         | CMD_GPU_013D | CMD_GPIO_0620 | CMD_INTERNAL_0A1D | CMD_INTERNAL_0A4E
         | CMD_INTERNAL_0A64 | CMD_INTERNAL_0ACD | CMD_INTERNAL_0AD9 | CMD_RC_2204 | CMD_CE_2A07
-        | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 | CMD_HSHUB_3D01 | CMD_HSHUB_3D02 => {
-            status::INVALID_ARGUMENT
-        }
+        | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 => status::INVALID_ARGUMENT,
         CMD_GR_1124 => status::INVALID_PARAMETER,
         CMD_INTERNAL_0ACE | CMD_INTERNAL_0ACF => status::INVALID_POINTER,
         CMD_INTERNAL_0A1B | CMD_INTERNAL_0A79 | CMD_INTERNAL_0A88 | CMD_INTERNAL_0A8A

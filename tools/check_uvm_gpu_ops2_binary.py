@@ -24,6 +24,11 @@ import json
 import struct
 import sys
 
+
+def _require(condition, message=None):
+    if not condition:
+        raise AssertionError(message if message is not None else 'check failed')
+
 from unicorn import UC_HOOK_CODE
 from unicorn.x86_const import UC_X86_REG_RAX, UC_X86_REG_RSP
 
@@ -225,7 +230,7 @@ class Api:
         status, data = reply if isinstance(reply, tuple) else (
             (reply, None) if isinstance(reply, int) else (0, reply))
         if data is not None:
-            assert len(data) == size, (hex(command), len(data), size)
+            _require(len(data) == size, (hex(command), len(data), size))
             E.write(a[4], data)
         return finish(status, "canned")
 
@@ -295,7 +300,7 @@ class Api:
         how = "injected"
         if status is None:
             reply = self.reply("map", memory)
-            assert reply is not None, "MapToCpu is always answered by the case"
+            _require(reply is not None, "MapToCpu is always answered by the case")
             status, how = reply, "canned"
             if status == 0:
                 # A distinct token per mapped object; the original only stores it.
@@ -328,7 +333,7 @@ PAGES = {"registered": [], "fail": None}
 def register_phys_pages(a):
     """nv_register_phys_pages(nv, addresses, count, cache type, &private)."""
     count = a[2]
-    assert count < 0x10000, hex(count)
+    _require(count < 0x10000, hex(count))
     PAGES["registered"].append(("register", [E.q(a[1] + 8 * index) for index in range(count)],
                                 a[3] & 0xffffffff))
     if PAGES["fail"] is not None:
@@ -439,14 +444,14 @@ class World:
         self.case = R.GpuSequence(name)
         case = self.case
         self.gpu = case.gpu
-        assert case.alloc(0, 0, 0, 0)[1] == self.USER
+        _require(case.alloc(0, 0, 0, 0)[1] == self.USER)
         case.initialized(1)
         good = R.device_params(share=self.USER, mode=2)
         result, self.device = case.alloc(self.USER, self.USER, 0, 0x80, params=good)
-        assert result == 0
+        _require(result == 0)
         result, self.subdevice = case.alloc(self.USER, self.device, 0, 0x2080, params=bytes(4))
-        assert result == 0
-        assert case.sweep() == 0
+        _require(result == 0)
+        _require(case.sweep() == 0)
         case.stage("kms-preinit")
         # Data symbols of the open layer (os-interface.c): 4 KiB pages.
         E.wq(E.externals["os_page_size"], 0x1000)
@@ -455,7 +460,7 @@ class World:
         API.tables((1, 2, 3, 4, 5))
         self.stack = runtime_stack()
         out = E.allocate(16)
-        assert self.call("rm_gpu_ops_create_session", out) == 0
+        _require(self.call("rm_gpu_ops_create_session", out) == 0)
         self.session = E.q(out)
         self.session_client = E.d(self.session)
         self.saved = None
@@ -509,7 +514,7 @@ class World:
     def vaspace(self, flags=0x48, base=0x1000, parent=None, **fields):
         result, handle = self.user_alloc(parent or self.device, 0x90f1,
                                          R.vaspace_params(flags=flags, base=base, **fields))
-        assert result == 0, hex(result)
+        _require(result == 0, hex(result))
         return handle
 
     def call(self, name, *arguments, canned=None, fail=None, lock_fail=None):
@@ -668,14 +673,14 @@ class Runner:
 
     def standard_device(self, **keywords):
         status, device, _ = self.device_create(device_canned(ecc=V100_ECC), **keywords)
-        assert status == 0
+        _require(status == 0)
         return device
 
     def space_result(self, status, out, info):
         space = E.q(out)
         block = E.read(info, 0x30).hex()
         if status != 0:
-            assert space == 0, hex(space)
+            _require(space == 0, hex(space))
             return f"- - - {block}"
         self.spaces.append(space)
         return f"{E.d(space):x} {E.q(space + 0x40):x} {E.q(space + 0x48):x} {block}"
@@ -746,7 +751,7 @@ class Runner:
             summary = device_summary(device)
             self.devices.append(device)
         else:
-            assert device == 0xa5a5a5a5a5a5a5a5, hex(device)
+            _require(device == 0xa5a5a5a5a5a5a5a5, hex(device))
             summary, device = "-", None
         failing = "-" if fail is None else f"{fail[0]:x}:{fail[1]:x}"
         self.op(f"device_create {uuid.hex()} {smc} {sparse(info)} {failing}", status, summary)
@@ -765,7 +770,7 @@ def device_cases(world):
     # error recovery capability.
     run.begin("device-v100")
     status, device, calls = run.device_create(default)
-    assert status == 0
+    _require(status == 0)
     run.device_destroy(device, default)
     # Every RM API call of that path failing in turn (0x56 has a rule of its own for the ECC
     # status query).
@@ -823,12 +828,12 @@ def device_cases(world):
         canned = device_canned(ecc=V100_ECC)
         canned.update(edit)
         status, device, _ = run.device_create(canned)
-        assert status == 0
+        _require(status == 0)
         run.device_destroy(device, canned)
     run.begin("device-zero-fb", "poke gpu 92b 1")
     E.wb(world.gpu + 0x92b, 1)
     status, device, _ = run.device_create(default)
-    assert status == 0
+    _require(status == 0)
     run.device_destroy(device, default)
     # Class lists reach the device through findDeviceClasses.
     for label, classes in (("none", []), ("pascal", [0xc06f, 0xc0b5, 0xc0c0, 0xb069]),
@@ -845,31 +850,31 @@ def device_cases(world):
         devices = []
         for _ in range(2):
             status, device, _ = run.device_create(default)
-            assert status == 0
+            _require(status == 0)
             devices.append(device)
         for index in order:
             run.device_destroy(devices[index], default)
     run.begin("device-twice-second-fails")
     status, first, _ = run.device_create(default)
     status, second, _ = run.device_create(default, fail=(3, 0x65))
-    assert status != 0
+    _require(status != 0)
     run.device_destroy(first, default)
     # SMC: a GPU reported with SMC enabled gets no usermode region; a partition request on
     # a GPU without MIG is refused after the device exists.
     run.begin("device-smc-enabled-info")
     status, device, _ = run.device_create(default, info=gpu_info_block(smc_enabled=1, swizz=5))
-    assert status == 0
+    _require(status == 0)
     run.device_destroy(device, default)
     for label, info in (("no-smc", gpu_info_block()),
                         ("no-mig", gpu_info_block(smc_enabled=1, swizz=3, user_client=(1, 2)))):
         run.begin(f"device-partition-{label}")
         status, device, _ = run.device_create(default, info=info, smc=1)
-        assert status != 0
+        _require(status != 0)
     run.begin("device-info-copied")
     status, device, _ = run.device_create(default, info=gpu_info_block(fill=0x5a)[:0x88]
                                           + bytes(0x10) + bytes([0x5a]) * 0x58,
                                           uuid=bytes(range(0xf0, 0x100)))
-    assert status == 0
+    _require(status == 0)
     run.device_destroy(device, default)
     return run
 
@@ -901,13 +906,13 @@ def address_space_cases(world):
     # (video memory as stock UVM, system memory as option B), revoke, destroy.
     for video in (1, 0):
         device, external = start(f"as-workload-{'video' if video else 'system'}")
-        assert run.dup_address_space(device, user, external) == 0
+        _require(run.dup_address_space(device, user, external) == 0)
         space = run.spaces[0]
-        assert run.set_page_directory(space, 0x7fe345000, 4, video) == 0
-        assert run.set_page_directory(space, 0x7fe346000, 4, video) == 0x56
-        assert run.unset_page_directory(space) == 0
-        assert run.set_page_directory(space, 0x7fe346000, 4, video) == 0
-        assert run.unset_page_directory(space) == 0
+        _require(run.set_page_directory(space, 0x7fe345000, 4, video) == 0)
+        _require(run.set_page_directory(space, 0x7fe346000, 4, video) == 0x56)
+        _require(run.unset_page_directory(space) == 0)
+        _require(run.set_page_directory(space, 0x7fe346000, 4, video) == 0)
+        _require(run.unset_page_directory(space) == 0)
         run.unset_page_directory(space)
         run.address_space_destroy(space)
         run.device_destroy(device, device_canned(ecc=V100_ECC))
@@ -919,14 +924,14 @@ def address_space_cases(world):
             run.dup_address_space(device, user, external, fail=(index, failure))
     device, external = start("as-dup-fifo-values")
     for count in (0, 1, 0xffffffff):
-        assert run.dup_address_space(device, user, external, fifo=count) == 0
+        _require(run.dup_address_space(device, user, external, fifo=count) == 0)
     # What is refused: a space RM manages itself, a handle of another class, unknown
     # handles and clients, a space of another device.
     device, external = start("as-dup-managed")
     managed = run.user_vaspace(flags=0, base=0x5000000)
     fault_capable = run.user_vaspace(flags=0x40 | 8, base=0x200000)
-    assert run.dup_address_space(device, user, managed) == 0x29
-    assert run.dup_address_space(device, user, fault_capable) == 0
+    _require(run.dup_address_space(device, user, managed) == 0x29)
+    _require(run.dup_address_space(device, user, fault_capable) == 0)
     device, external = start("as-dup-not-a-space")
     run.note(f"object {user:x} {world.device:x} device {user:x} client - 0 0")
     run.note(f"object {user:x} {world.subdevice:x} subdevice {world.device:x} device 0 0 0")
@@ -937,22 +942,22 @@ def address_space_cases(world):
     run.dup_address_space(device, world.session_client, external)
     device, external = start("as-dup-other-device", "poke device 0 18 1")
     E.wd(device + 0x18, 1)
-    assert run.dup_address_space(device, user, external) == 0x5a
+    _require(run.dup_address_space(device, user, external) == 0x5a)
     # Without a usermode region (a GPU reported with SMC enabled) the timer words are
     # offsets from a null mapping.
     device, external = start("as-dup-no-usermode", info=gpu_info_block(smc_enabled=1))
-    assert run.dup_address_space(device, user, external) == 0
+    _require(run.dup_address_space(device, user, external) == 0)
     # Two duplicates of one space share its directory; two spaces do not.
     device, external = start("as-dup-twice")
     other = run.user_vaspace(base=0x2000)
     for handle in (external, external, other):
-        assert run.dup_address_space(device, user, handle) == 0
+        _require(run.dup_address_space(device, user, handle) == 0)
     first, second, third = run.spaces
-    assert run.set_page_directory(first, 0x1000000, 4, 1) == 0
-    assert run.set_page_directory(second, 0x2000000, 4, 1) == 0x56
-    assert run.set_page_directory(third, 0x2000000, 4, 0) == 0
-    assert run.unset_page_directory(second) == 0
-    assert run.set_page_directory(second, 0x3000000, 4, 1) == 0
+    _require(run.set_page_directory(first, 0x1000000, 4, 1) == 0)
+    _require(run.set_page_directory(second, 0x2000000, 4, 1) == 0x56)
+    _require(run.set_page_directory(third, 0x2000000, 4, 0) == 0)
+    _require(run.unset_page_directory(second) == 0)
+    _require(run.set_page_directory(second, 0x3000000, 4, 1) == 0)
     for space in (first, second, third):
         run.address_space_destroy(space)
     # Directory arguments. The entry point refuses a zero entry count itself; everything
@@ -982,17 +987,17 @@ def address_space_cases(world):
         device, external = start(f"as-set-fail-{failure:x}")
         run.dup_address_space(device, user, external)
         space = run.spaces[0]
-        assert run.set_page_directory(space, 0x7fe345000, 4, 1, fail=(0, failure)) == failure
-        assert run.set_page_directory(space, 0x7fe345000, 4, 1) == 0
-        assert run.unset_page_directory(space, fail=(0, failure)) == failure
-        assert run.unset_page_directory(space) == 0
+        _require(run.set_page_directory(space, 0x7fe345000, 4, 1, fail=(0, failure)) == failure)
+        _require(run.set_page_directory(space, 0x7fe345000, 4, 1) == 0)
+        _require(run.unset_page_directory(space, fail=(0, failure)) == failure)
+        _require(run.unset_page_directory(space) == 0)
     device, external = start("as-set-lock-fails")
     run.dup_address_space(device, user, external)
     space = run.spaces[0]
-    assert run.set_page_directory(space, 0x7fe345000, 4, 1, lock_fail=(0, 0x2f)) == 0x2f
-    assert run.set_page_directory(space, 0x7fe345000, 4, 1) == 0
-    assert run.unset_page_directory(space, lock_fail=(0, 0x2f)) == 0x2f
-    assert run.unset_page_directory(space) == 0
+    _require(run.set_page_directory(space, 0x7fe345000, 4, 1, lock_fail=(0, 0x2f)) == 0x2f)
+    _require(run.set_page_directory(space, 0x7fe345000, 4, 1) == 0)
+    _require(run.unset_page_directory(space, lock_fail=(0, 0x2f)) == 0x2f)
+    _require(run.unset_page_directory(space) == 0)
     device, external = start("as-set-system-registration-fails")
     run.dup_address_space(device, user, external)
     run.set_page_directory(run.spaces[0], 0x7fe345000, 4, 0, pages_fail=0x51)
@@ -1059,8 +1064,8 @@ _pte_array = {}
 def pte_array_offset(world):
     if "offset" not in _pte_array:
         out, marker = E.allocate(8), 0x5a17e5a17000
-        assert E.call("_nv043694rm", out, world.gpu, 0x1000, 0, 1, 2,
-                      stack=(0, 0)) & 0xffffffff == 0
+        _require(E.call("_nv043694rm", out, world.gpu, 0x1000, 0, 1, 2,
+                      stack=(0, 0)) & 0xffffffff == 0)
         E.call("_nv043698rm", E.q(out), 2, marker, 0x1000)
         _pte_array["offset"] = E.read(E.q(out), 0x200).index(struct.pack("<Q", marker))
     return _pte_array["offset"]
@@ -1077,7 +1082,7 @@ def fixture_memory(run, handle, space, base, size, page=0x1000, contiguous=True,
     # attribute, flags): the last two arguments are on the stack.
     status = E.call("_nv043694rm", out, world.gpu if gpu else 0, size, 0, 1 if contiguous else 0,
                     space, stack=(0, flags)) & 0xffffffff
-    assert status == 0, hex(status)
+    _require(status == 0, hex(status))
     descriptor = E.q(out)
     if contiguous:
         E.call("_nv043698rm", descriptor, space, base, size)
@@ -1094,7 +1099,7 @@ def fixture_memory(run, handle, space, base, size, page=0x1000, contiguous=True,
     E.wd(descriptor + 0x74, 0 if cached else 1)
     reference = E.allocate(16)
     target = {"device": world.device, "subdevice": world.subdevice, "client": world.USER}[parent]
-    assert E.call("_nv056387rm", world.USER, target, reference) & 0xffffffff == 0
+    _require(E.call("_nv056387rm", world.USER, target, reference) & 0xffffffff == 0)
     memory, first, second = E.allocate(0x400), E.allocate(0x100), E.allocate(0x100)
     E.wq(memory, no_class())
     E.wq(memory + 0xb8, first)
@@ -1133,7 +1138,7 @@ def memory_cases(world):
         run.begin(name)
         external = run.user_vaspace()
         device = run.standard_device()
-        assert run.dup_address_space(device, user, external) == 0
+        _require(run.dup_address_space(device, user, external) == 0)
         return device, run.spaces[0]
 
     def ptes(space, handle, offset, size, buffer_size=0x200, **fields):
@@ -1169,11 +1174,11 @@ def memory_cases(world):
     fixture_memory(run, 0x5002, 1, 0x123456000, 0x8000, cached=False)
     for handle, size in ((0x5001, 0x400000), (0x5002, 0x8000)):
         status, duplicate = dup(device, handle)
-        assert status == 0
+        _require(status == 0)
         FAKE_MEMORY[duplicate] = FAKE_MEMORY[handle]
         run.note(f"same {duplicate:x} {handle:x}")
-        assert ptes(space, duplicate, 0, size, mapping=1) == 0
-        assert free(device, duplicate) == 0
+        _require(ptes(space, duplicate, 0, size, mapping=1) == 0)
+        _require(free(device, duplicate) == 0)
     # PTE fields: every mapping type and caching type on video and system memory of each
     # page size, cached and uncached descriptors.
     for label, space_kind, base, size, page in (
@@ -1309,7 +1314,7 @@ def channel_cases(world):
         run.begin(name)
         external = run.user_vaspace()
         device = run.standard_device()
-        assert run.dup_address_space(device, user, external) == 0
+        _require(run.dup_address_space(device, user, external) == 0)
         return device, run.spaces[0]
 
     def ptes(space, handle, descriptor, offset, size, buffer_size=0x100, lock_fail=None,
@@ -1386,12 +1391,15 @@ def main():
             channel_cases(world)]
     for run in runs:
         lines += run.lines
-    OUT.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
     target = OUT / "original-gpu-ops2.txt"
     if "--check" in sys.argv:
-        assert target.read_text() == text, "oracle differs from the checked copy"
+        if not target.is_file():
+            raise SystemExit(f"oracle missing: {target}")
+        if target.read_text() != text:
+            raise SystemExit(f"oracle differs from the checked copy: {target}")
     else:
+        OUT.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
     print(json.dumps(dict(
         original_sha256=DIGEST, oracle=str(target.relative_to(ROOT)),
