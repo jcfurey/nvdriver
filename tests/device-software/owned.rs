@@ -39,6 +39,8 @@ static LOCK: Mutex<()> = Mutex::new(());
 unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(p: *mut c_void) -> i32;
+    fn fixture_set_dma_pending(pending: bool);
+    fn fixture_live_dma() -> u32;
     fn fixture_pci_remove(p: *mut c_void);
     fn fixture_module_pins() -> u32;
     fn fixture_fault_cpu_live() -> u32;
@@ -395,6 +397,38 @@ fn dma_close_failure_keeps_instance_after_all_cpu_children_closed() {
         );
         gpu::nv_rs_gpu_retry_cleanup(raw);
         assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+    }
+    teardown();
+}
+
+#[test]
+fn devinit_dma_survives_removal_until_transfers_are_drained() {
+    use nv_rs_core::dma::Backend;
+
+    let _lock = LOCK.lock().unwrap();
+    setup();
+    unsafe {
+        let (raw, pci, counts) = make();
+        let lease = gpu::GpuLease::acquire_pinned(raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        let mut dma = dma::LinuxDma::from_owned_pci(pci, 32).unwrap();
+        let backing = dma.allocate(4096, 4096).unwrap();
+        dma.map(&backing).unwrap();
+        guard.retain_devinit_dma(dma);
+        drop(guard);
+        fixture_set_dma_pending(true);
+        remove(raw, pci);
+        drop(lease);
+        assert_eq!(counts.retries.load(Ordering::Acquire), 1);
+        assert_eq!(counts.destroyed.load(Ordering::Acquire), 0);
+        assert_eq!(fixture_live_dma(), 1);
+        gpu::nv_rs_gpu_retry_cleanup(raw);
+        assert_eq!(counts.destroyed.load(Ordering::Acquire), 0);
+        assert_eq!(fixture_live_dma(), 1);
+        fixture_set_dma_pending(false);
+        gpu::nv_rs_gpu_retry_cleanup(raw);
+        assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(fixture_live_dma(), 0);
     }
     teardown();
 }

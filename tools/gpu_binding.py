@@ -51,7 +51,7 @@ def normalize_bdf(text):
     return f"{dom:04x}:{m.group(2).lower()}:{m.group(3).lower()}.{m.group(4)}"
 
 
-def check_no_d_state():
+def blocked_nvidia_task():
     result = subprocess.run(["ps", "-eo", "stat,comm"], capture_output=True, text=True, timeout=15)
     if result.returncode != 0:
         detail = result.stderr.strip() or f"exit status {result.returncode}"
@@ -59,7 +59,14 @@ def check_no_d_state():
     for line in result.stdout.splitlines():
         parts = line.split(None, 1)
         if len(parts) == 2 and parts[0].startswith("D") and ("nv_open_q" in parts[1] or "nvidia" in parts[1]):
-            raise SystemExit(f"D-state NVIDIA kernel task detected ({line.strip()}); refusing to touch /dev/nvidia*")
+            return line.strip()
+    return None
+
+
+def check_no_d_state():
+    task = blocked_nvidia_task()
+    if task:
+        raise SystemExit(f"D-state NVIDIA kernel task detected ({task}); refusing to touch /dev/nvidia*")
 
 
 def smi(*query):

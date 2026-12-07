@@ -61,7 +61,7 @@ pub fn write_wpr(
             gsp_fw_heap_size: ga102_heap_size(layout.fb_size),
             sysmem_addr_of_crash_report: 0,
             size_of_crash_report: 0,
-            vgpu_host: false,
+            vf_partition_count: 0,
             boost_clocks: true,
         },
         Some(256 * mib),

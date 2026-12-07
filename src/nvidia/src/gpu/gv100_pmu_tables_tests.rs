@@ -269,3 +269,76 @@ fn pstate_sub_entries_that_spill_into_the_next_record_are_refused() {
         assert_eq!(built.is_some(), fits, "sn = {sn}");
     }
 }
+
+/// PWR_DEVICE slot count = highest device index + 1: 8 for the reference board's mask
+/// (0x83), 16 for the #136 PCIe board's (0x83ff), where a fixed 8 faulted the PMU.
+#[test]
+fn pwr_device_slots_follow_the_highest_device() {
+    assert_eq!(pwr_device_slots(0x83), 8);
+    assert_eq!(pwr_device_slots(0x83ff), 16);
+    assert_eq!(pwr_device_slots(0x1), 1);
+    assert_eq!(pwr_device_slots(0x8000_0000), 32);
+    assert_eq!(copy_out_byte(0x83ff, 7, 4), 16);
+}
+
+/// A PWR_DEVICE table (P slot 0x3c -> 0x100: header 6 bytes, 22-byte entries, 20 entries)
+/// with these entry types and, for type 2, these input pairs.
+fn rom_with_pwr_devices(types: &[u8], inputs: &[(usize, u8, u8)]) -> Vec<u8> {
+    let mut rom = rom_with_p(0x80);
+    rom[0x40 + 0x3c..0x40 + 0x40].copy_from_slice(&0x100u32.to_le_bytes());
+    rom[0x100..0x106].copy_from_slice(&[0x20, 6, 22, 20, 0, 0]);
+    for (i, &ty) in types.iter().enumerate() {
+        rom[0x106 + i * 22] = ty;
+    }
+    for &(i, a, b) in inputs {
+        rom[0x106 + i * 22 + 14] = a;
+        rom[0x106 + i * 22 + 15] = b;
+    }
+    rom
+}
+
+fn pwr_device_header(rom: &[u8]) -> Option<[u8; 12]> {
+    let vb = Vbios::new(rom, 0, rom.len() as u32, 0).expect("token found");
+    let index = GROUPS.iter().position(|g| g.class == 0x28).unwrap();
+    let mut hdr = [0u8; 12];
+    emit(&vb, index, &mut |at, b| {
+        if (at as usize) < hdr.len() {
+            hdr[at as usize] = b;
+        }
+    })?;
+    Some(hdr)
+}
+
+#[test]
+fn pwr_device_header_count_is_derived_from_the_table() {
+    // The reference board's shape: devices 0, 1 (type 1) and 7 (type 2, inputs 5 and 6).
+    let reference = rom_with_pwr_devices(&[1, 1, 0, 0, 0, 0, 0, 2], &[(7, 5, 6)]);
+    let hdr = pwr_device_header(&reference).expect("reference shape builds");
+    assert_eq!(hdr[4], 8);
+    assert_eq!(hdr[8..12], 0x83u32.to_le_bytes());
+    let vb = Vbios::new(&reference, 0, reference.len() as u32, 0).unwrap();
+    assert_eq!(pwr_device_status_shape(&vb), Some((0x83, 7)));
+
+    // One type-2 device, a type-1 device at index 15: the count follows it to 16.
+    let mut types = [0u8; 16];
+    types[0] = 1;
+    types[7] = 2;
+    types[15] = 1;
+    let wide = rom_with_pwr_devices(&types, &[(7, 5, 6)]);
+    let hdr = pwr_device_header(&wide).expect("one type-2 device builds");
+    assert_eq!(hdr[4], 16);
+    assert_eq!(hdr[8..12], 0x8081u32.to_le_bytes());
+}
+
+/// The #136 PCIe board: four type-2 devices sharing inputs 1 and 2. The sub-group layout
+/// for that has no stock reference, so both the SET group and the copy-out shape refuse it.
+#[test]
+fn several_type_2_devices_are_refused() {
+    let rom = rom_with_pwr_devices(
+        &[2, 2, 1, 1, 1, 1, 2, 2, 1, 1, 0, 0, 0, 0, 0, 1],
+        &[(0, 0, 2), (1, 1, 3), (6, 1, 2), (7, 5, 6)],
+    );
+    assert_eq!(pwr_device_header(&rom), None);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_device_status_shape(&vb), None);
+}

@@ -1084,6 +1084,98 @@ pub fn configure_gv100_ce_pce2lce_for_topology<R: RegisterIo>(
     entry.expose_ce_mask
 }
 
+/// `NV_PMC_ENABLE` and its GV100 copy-engine bits (CE0..CE8), as used by the runtime
+/// PCE2LCE reprogram and fault recovery in `rmapi_engine.rs`.
+pub const PMC_ENABLE: u32 = 0x0000_0200;
+pub const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
+    | (1 << 7)
+    | (1 << 9)
+    | (1 << 10)
+    | (1 << 11)
+    | (1 << 21)
+    | (1 << 22)
+    | (1 << 23)
+    | (1 << 24);
+
+/// Returns `true` when `NV_CE_PCE2LCE_CONFIG(0..8)` already holds `entry.pce2lce`.
+pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTopoEntry) -> bool {
+    entry
+        .pce2lce
+        .iter()
+        .enumerate()
+        .all(|(pce, &lce)| rd(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4) & 0xf == lce & 0xf)
+}
+
+/// GV100 `NV_PMC_BOOT_0`.
+const PMC_BOOT_0_GV100: u32 = 0x1400_00a1;
+
+/// Before the first engine reset of a bring-up: if CE0..CE8 are still disabled in
+/// `NV_PMC_ENABLE` (as stock `nvidia.ko` leaves them on unload) and NVLink is present, writes
+/// the NVLink PCE2LCE/GRCE map (`GV100_PCE2LCE_TOPOLOGY_TABLE[4]`, the one bring-up programs
+/// later) so the CEs come out of reset already bonded. Returns `true` when it wrote the map.
+///
+/// The later `reset_and_configure_gv100_ce_pce2lce` then finds the map in place. Without
+/// this, a GPU handed over warm from stock (PCIe map `[f, 2, 3, 0, 1, f, f, f, f]`) can keep
+/// PCE 8 out of LCE 3, and the CE3 scrubber's first memset never completes (#134).
+pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(regs: &mut R) -> bool {
+    if rd(regs, 0) != PMC_BOOT_0_GV100 {
+        return false;
+    }
+    let pmc = rd(regs, PMC_ENABLE);
+    if pmc == u32::MAX || pmc & PMC_ENABLE_ALL_CE != 0 {
+        return false;
+    }
+    if !has_nvlink_ioctrl(regs) || nvlink_is_fused_off(regs) {
+        return false;
+    }
+    let entry = &GV100_PCE2LCE_TOPOLOGY_TABLE[4];
+    if gv100_pce2lce_matches(regs, entry) {
+        return false;
+    }
+    wr(regs, CE_GRCE_CONFIG_0, 0);
+    wr(regs, CE_GRCE_CONFIG_1, 0);
+    for (pce, &lce) in entry.pce2lce.iter().enumerate() {
+        wr(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4, lce);
+    }
+    wr(regs, CE_GRCE_CONFIG_0, entry.grce_config[0]);
+    wr(regs, CE_GRCE_CONFIG_1, entry.grce_config[1]);
+    true
+}
+
+/// Programs `entry` like `configure_gv100_ce_pce2lce_for_topology`. When the hardware map
+/// differs, it first writes the PCE2LCE and GRCE words with CE0..CE8 held in reset through
+/// `NV_PMC_ENABLE`, then releases them and runs the normal sequence (which also writes the
+/// per-CE prod and pipelined registers, so those land on running engines).
+///
+/// A PCE that the previous owner left unassigned (`0xf`) does not pick up a new bonding while
+/// its CE is running: after stock `nvidia.ko` (which leaves the PCIe map
+/// `[f, 2, 3, 0, 1, f, f, f, f]`) PCE 8 never joins LCE 3, the internal CE3 scrubber's first
+/// memset never completes, and every later `NV01_MEMORY_LOCAL_USER` alloc fails with
+/// `NV_ERR_TIMEOUT` (#134).
+pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    entry: &Gv100PceLceTopoEntry,
+    mut delay_us: D,
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    let pmc = regs.read32(PMC_ENABLE)?;
+    if !gv100_pce2lce_matches(regs, entry) && pmc != u32::MAX {
+        regs.write32(PMC_ENABLE, pmc & !PMC_ENABLE_ALL_CE)?;
+        let _ = regs.read32(PMC_ENABLE)?;
+        delay_us(20);
+        wr(regs, CE_GRCE_CONFIG_0, 0);
+        wr(regs, CE_GRCE_CONFIG_1, 0);
+        for (pce, &lce) in entry.pce2lce.iter().enumerate() {
+            wr(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4, lce);
+        }
+        wr(regs, CE_GRCE_CONFIG_0, entry.grce_config[0]);
+        wr(regs, CE_GRCE_CONFIG_1, entry.grce_config[1]);
+        regs.write32(PMC_ENABLE, pmc | PMC_ENABLE_ALL_CE)?;
+        let _ = regs.read32(PMC_ENABLE)?;
+        delay_us(20);
+    }
+    Ok(configure_gv100_ce_pce2lce_for_topology(regs, entry))
+}
+
 /// Programs GV100 `NV_CE_PCE2LCE_CONFIG(0..8)`, `NV_CE_GRCE_CONFIG(0..1)`, and CE prod/pipelined
 /// registers (`0x104204=0x40`, `0x104200=0xc242`, `0x104414+pce*0x80=0xa`) using the exact
 /// `580.178.04` `_nv019124rm` + `b3-bar0.txt` sequence.
@@ -1221,6 +1313,120 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    /// Records PMC_ENABLE / PCE2LCE writes in order, starting from the map stock leaves.
+    struct CeRegs {
+        pmc: u32,
+        pce2lce: [u32; 9],
+        log: [(u32, u32, u32); 32],
+        n: usize,
+    }
+
+    impl RegisterIo for CeRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                0 => PMC_BOOT_0_GV100,
+                IOCTRL_BASE => 0x8020_0005,
+                PMC_ENABLE => self.pmc,
+                a if (CE_PCE2LCE_CONFIG_BASE..CE_PCE2LCE_CONFIG_BASE + 36).contains(&a) => {
+                    self.pce2lce[((a - CE_PCE2LCE_CONFIG_BASE) / 4) as usize]
+                }
+                _ => 0,
+            })
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                PMC_ENABLE => self.pmc = value,
+                a if (CE_PCE2LCE_CONFIG_BASE..CE_PCE2LCE_CONFIG_BASE + 36).contains(&a) => {
+                    self.pce2lce[((a - CE_PCE2LCE_CONFIG_BASE) / 4) as usize] = value;
+                }
+                _ => return Ok(()),
+            }
+            self.log[self.n] = (offset, value, self.pmc);
+            self.n += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pce2lce_after_stock_handoff_is_written_with_ce_held_in_reset() {
+        let mut regs = CeRegs {
+            pmc: 0x1fec_dff1,
+            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[0].pce2lce,
+            log: [(0, 0, 0); 32],
+            n: 0,
+        };
+        let entry = &GV100_PCE2LCE_TOPOLOGY_TABLE[4];
+        let mut delays = 0;
+        reset_and_configure_gv100_ce_pce2lce(&mut regs, entry, |_| delays += 1).unwrap();
+        assert_eq!(regs.pce2lce, GV100_NVLINK_PCE2LCE);
+        assert_eq!(regs.pmc, 0x1fec_dff1 | PMC_ENABLE_ALL_CE);
+        assert_eq!(delays, 2);
+        // The first full map is written with the CEs in reset, the second (prod sequence)
+        // with them running again.
+        let mut ce_bits = [0u32; 32];
+        let mut writes = 0;
+        for &(off, _, pmc) in &regs.log[..regs.n] {
+            if off != PMC_ENABLE {
+                ce_bits[writes] = pmc & PMC_ENABLE_ALL_CE;
+                writes += 1;
+            }
+        }
+        assert_eq!(writes, 18);
+        assert_eq!(ce_bits[..9], [0; 9]);
+        assert_eq!(ce_bits[9..18], [PMC_ENABLE_ALL_CE; 9]);
+    }
+
+    #[test]
+    fn prebond_writes_map_only_while_ce_are_disabled() {
+        // Stock unloaded: CE bits clear, PCIe map left behind.
+        let mut regs = CeRegs {
+            pmc: 0x4200_1120,
+            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[0].pce2lce,
+            log: [(0, 0, 0); 32],
+            n: 0,
+        };
+        assert!(prebond_gv100_ce_pce2lce(&mut regs));
+        assert_eq!(regs.pce2lce, GV100_NVLINK_PCE2LCE);
+        assert_eq!(regs.pmc, 0x4200_1120);
+        // Already bonded: nothing to do, and the later configure skips the CE reset.
+        assert!(!prebond_gv100_ce_pce2lce(&mut regs));
+        let mut delays = 0;
+        reset_and_configure_gv100_ce_pce2lce(&mut regs, &GV100_PCE2LCE_TOPOLOGY_TABLE[4], |_| {
+            delays += 1
+        })
+        .unwrap();
+        assert_eq!(delays, 0);
+        // CEs running: never touch the map here.
+        let mut regs = CeRegs {
+            pmc: 0x1fec_dff1,
+            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[0].pce2lce,
+            log: [(0, 0, 0); 32],
+            n: 0,
+        };
+        assert!(!prebond_gv100_ce_pce2lce(&mut regs));
+        assert_eq!(regs.n, 0);
+    }
+
+    #[test]
+    fn pce2lce_already_programmed_skips_ce_reset() {
+        let mut regs = CeRegs {
+            pmc: 0x1fec_dff1,
+            pce2lce: GV100_NVLINK_PCE2LCE,
+            log: [(0, 0, 0); 32],
+            n: 0,
+        };
+        let mut delays = 0;
+        reset_and_configure_gv100_ce_pce2lce(&mut regs, &GV100_PCE2LCE_TOPOLOGY_TABLE[4], |_| {
+            delays += 1
+        })
+        .unwrap();
+        assert_eq!(delays, 0);
+        assert!(regs.log[..regs.n]
+            .iter()
+            .all(|&(off, _, _)| off != PMC_ENABLE));
     }
 
     #[test]

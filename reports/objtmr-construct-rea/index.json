@@ -1,0 +1,38 @@
+{
+ "subject": {
+  "name": "nv-kernel.o_binary",
+  "version": "580.178.04",
+  "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+ },
+ "tool": "GNU objdump 2.45 -dr --no-show-raw-insn (the REA MCP server was not available to this session)",
+ "functions": [
+  {
+   "name": "_nv059547rm",
+   "address": "0xa923d0",
+   "size": 198,
+   "file": "reports/objtmr-construct-rea/_nv059547rm.objdump.txt",
+   "role": "OBJTMR ConstructEngine"
+  },
+  {
+   "name": "_nv049710rm",
+   "address": "0x74840",
+   "size": null,
+   "file": "reports/objtmr-construct-rea/_nv049710rm.objdump.txt",
+   "role": "callback-pool initialiser called by the constructor"
+  },
+  {
+   "name": "_nv052691rm",
+   "address": "0xaf7f80",
+   "size": null,
+   "file": "reports/objtmr-construct-rea/_nv052691rm.objdump.txt",
+   "role": "returns the global allocator (.bss+0x39e50)"
+  },
+  {
+   "name": "_nv052744rm",
+   "address": "0xaf8ea0",
+   "size": null,
+   "file": "reports/objtmr-construct-rea/_nv052744rm.objdump.txt",
+   "role": "spinlock create: allocation via _nv015312rm, os_alloc_spinlock, allocator stored at +10; null on failure"
+  }
+ ]
+}

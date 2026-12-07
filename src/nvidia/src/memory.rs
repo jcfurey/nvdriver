@@ -45,7 +45,9 @@ impl<const N: usize> VaSpace<N> {
         }
         let owner = NEXT_SPACE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| VaError::Exhausted)?;
+            .map_err(|source| {
+                crate::note::translated("src/nvidia/src/memory.rs:48", VaError::Exhausted, source)
+            })?;
         Ok(Self {
             owner,
             start,

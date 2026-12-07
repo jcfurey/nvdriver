@@ -129,7 +129,7 @@ impl Window {
         }
         // Selected GV100 flags4 FB flush reads a valid PRAMIN window before
         // restoring it. This is not an RM TLB invalidate or channel idle test.
-        let _ = io.read32(PRAMIN).map_err(Error::Register)?;
+        crate::discard::status(io.read32(PRAMIN).map_err(Error::Register)?);
         self.select(io, original)?;
         self.restore = None;
         Ok(())

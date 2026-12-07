@@ -24,6 +24,7 @@ pub const PTE_VALID_TRUE: u64 = 1 << 0;
 pub const PTE_APERTURE_VIDEO_MEMORY: u64 = 0 << 1;
 pub const PTE_APERTURE_PEER_MEMORY: u64 = 1 << 1;
 pub const PTE_APERTURE_SYSTEM_COHERENT_MEMORY: u64 = 2 << 1;
+pub const PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY: u64 = 3 << 1;
 pub const PTE_VOL_TRUE: u64 = 1 << 3;
 pub const PTE_PRIVILEGE_TRUE: u64 = 1 << 5;
 pub const PTE_READ_ONLY_TRUE: u64 = 1 << 6;
@@ -150,6 +151,36 @@ pub const fn make_pte_4k_kind(
 #[inline]
 pub const fn make_pte_4k(phys: u64, is_video: bool, prot: Protection, cached: bool) -> u64 {
     make_pte_4k_kind(phys, is_video, prot, cached, PTE_KIND_PITCH)
+}
+
+/// Exact `make_pte_pascal` (`dev_mmu.h:609`) for `NV_MMU_VER2_PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY`
+/// (`aperture = 3`), used when mapping peer PCIe BAR1 MMIO windows where coherent snooping never
+/// receives a completion on Ampere/Ada/Blackwell (#522).
+#[inline]
+pub const fn make_pte_sys_non_coherent_4k_kind(
+    phys: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    let vol = if cached { 0 } else { PTE_VOL_TRUE };
+    let ro = match prot {
+        Protection::ReadOnly => PTE_READ_ONLY_TRUE,
+        Protection::ReadWrite | Protection::ReadWriteAtomic => 0,
+    };
+    let atomic_disable = match prot {
+        Protection::ReadWriteAtomic => 0,
+        Protection::ReadOnly | Protection::ReadWrite => PTE_ATOMIC_DISABLE_TRUE,
+    };
+    // NV_MMU_VER2_PTE_ADDRESS_SYS 53:8 (46 bits, dev_mmu.h:628)
+    let addr_bits = ((phys >> 12) & 0x0000_3fff_ffff_ffff) << 8;
+    PTE_VALID_TRUE
+        | PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY
+        | vol
+        | ro
+        | atomic_disable
+        | addr_bits
+        | ((kind & 0xff) << 56)
 }
 
 /// Exact `make_pte_pascal` (`uvm_pascal_mmu.c:244-311`, `gv100/dev_mmu.h:604-642`) for

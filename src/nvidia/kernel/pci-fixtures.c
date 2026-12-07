@@ -100,5 +100,55 @@ int main(void){
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
  CHECK(mapped==11&&physical==22&&extent==33);
  nv_rs_pci_put(lease);CHECK(p.references==2&&p.region==1);nv_rs_pci_put(lease);clean(&p);CHECK(!p.master);CHECK(warnings==0);
+ /* Exercise the real remove and deferred-drain paths. */
+ p=initial();p.pcie=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_devinit_dma(lease);
+ nv_rs_pci_retain_devinit_dma(lease);
+ CHECK(fixture_pci_module_refs==1);
+ p.pending_timeout=true;
+ nv_rs_pci_mark_removed(lease);
+ p.driver=NULL;
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-ETIMEDOUT);
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-ETIMEDOUT);
+ p.pending_timeout=false;p.master=true;p.dev.locked=true;
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-EBUSY&&p.master);
+ p.dev.locked=false;p.driver=&other;
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-EBUSY&&p.master);
+ p.driver=NULL;
+ CHECK(!nv_rs_pci_drain_removed_dma(lease)&&!p.master);
+ /* A new driver can enable DMA before the drained owner's last put. */
+ p.driver=&other;
+ CHECK(!pci_enable_device_mem(&p));
+ pci_set_master(&p);
+ nv_rs_pci_put(lease);
+ CHECK(p.master&&p.enables==1);
+ pci_disable_device(&p);clean(&p);
+ CHECK(fixture_pci_module_refs==0);
+
+ /* A rebinding probe owns the device lock. It can drain the old binding
+  * before BAR setup, even though the unbound worker cannot take that lock. */
+ p=initial();p.pcie=true;p.pending_timeout=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_devinit_dma(lease);
+ nv_rs_pci_mark_removed(lease);
+ p.dev.locked=true;
+ CHECK(nv_rs_pci_open(&p,&second_lease)==-ETIMEDOUT&&!second_lease);
+ CHECK(fixture_pci_module_refs==1&&p.region==1&&p.mappings==1);
+ p.pending_timeout=false;
+ CHECK(nv_rs_pci_open(&p,&second_lease)==-EAGAIN&&!second_lease);
+ CHECK(!nv_rs_pci_drain_removed_dma(lease));
+ nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ CHECK(!nv_rs_pci_open(&p,&second_lease));
+ nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
+
+ /* A permanent config error must keep the pin and mappings until disconnect. */
+ p=initial();p.pcie=true;p.command_read_error=-EIO;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_devinit_dma(lease);nv_rs_pci_mark_removed(lease);p.driver=NULL;
+ CHECK(nv_rs_pci_drain_removed_dma(lease)==-EIO&&fixture_pci_module_refs==1);
+ p.disconnected=true;
+ CHECK(!nv_rs_pci_drain_removed_dma(lease));
+ nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

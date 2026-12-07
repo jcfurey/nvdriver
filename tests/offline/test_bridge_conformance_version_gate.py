@@ -36,6 +36,8 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
             tmp = Path(tmpdir)
             for name in ("rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers"):
                 (tmp / name).write_text("dummy\n")
+            for name in ("stock-uvm.ko", "stock-ms.ko", "stock-drm.ko", "stock-nv.ko"):
+                (tmp / name).touch()
             report_path = tmp / "report.json"
 
             ffi_syms = {f"nv_rs_uvm_iface_fn{i}" for i in range(75)}
@@ -109,6 +111,8 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
             tmp = Path(tmpdir)
             for name in ("rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers"):
                 (tmp / name).write_text("dummy\n")
+            for name in ("stock-uvm.ko", "stock-ms.ko", "stock-drm.ko", "stock-nv.ko"):
+                (tmp / name).touch()
             report_path = tmp / "report.json"
 
             ffi_syms = {

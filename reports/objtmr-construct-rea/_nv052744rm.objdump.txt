@@ -1,0 +1,32 @@
+0000000000af8ea0 <_nv052744rm>:
+  af8ea0:	endbr64
+  af8ea4:	push   %r13
+  af8ea6:	mov    %rdi,%r13
+  af8ea9:	push   %r12
+  af8eab:	sub    $0x8,%rsp
+  af8eaf:	mov    0x0(%rip),%rsi        # af8eb6 <_nv052744rm+0x16>
+			af8eb2: R_X86_64_PC32	_nv052748rm-0x4
+  af8eb6:	call   af8ebb <_nv052744rm+0x1b>
+			af8eb7: R_X86_64_PC32	_nv015312rm-0x4
+  af8ebb:	mov    %rax,%r12
+  af8ebe:	test   %rax,%rax
+  af8ec1:	je     af8edc <_nv052744rm+0x3c>
+  af8ec3:	movq   $0x0,0x10(%rax)
+  af8ecb:	mov    %rax,%rdi
+  af8ece:	call   af8ed3 <_nv052744rm+0x33>
+			af8ecf: R_X86_64_PC32	os_alloc_spinlock-0x4
+  af8ed3:	test   %eax,%eax
+  af8ed5:	jne    af8ef0 <_nv052744rm+0x50>
+  af8ed7:	mov    %r13,0x10(%r12)
+  af8edc:	add    $0x8,%rsp
+  af8ee0:	mov    %r12,%rax
+  af8ee3:	pop    %r12
+  af8ee5:	pop    %r13
+  af8ee7:	ret
+  af8ee8:	nopl   0x0(%rax,%rax,1)
+  af8ef0:	mov    %r12,%rsi
+  af8ef3:	mov    %r13,%rdi
+  af8ef6:	xor    %r12d,%r12d
+  af8ef9:	call   af8efe <_nv052744rm+0x5e>
+			af8efa: R_X86_64_PC32	_nv015317rm-0x4
+  af8efe:	jmp    af8edc <_nv052744rm+0x3c>

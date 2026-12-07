@@ -185,7 +185,10 @@ impl<B: Backend, const N: usize> Manager<B, N> {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
         {
             Ok(owner) => owner,
-            Err(_) => return Err((Error::Capacity, backend)),
+            Err(source) => {
+                crate::note::dropped("src/nvidia/src/dma.rs:188", source);
+                return Err((Error::Capacity, backend));
+            }
         };
         Ok(Self {
             owner,

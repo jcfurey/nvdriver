@@ -52,3 +52,4 @@ int nv_rs_thread_current(struct snapshot *out)
 bool nv_rs_gpu_module_get(void)
 { if(module_fail)return false; atomic_fetch_add(&modules,1); return true; }
 void nv_rs_gpu_module_put(void) { atomic_fetch_sub(&modules,1); }
+bool nv_rs_is_runtime_kthread(void) { return false; }

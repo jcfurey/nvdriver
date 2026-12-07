@@ -153,6 +153,8 @@ pub struct Slab<T, const CAP: usize = 0, A: RmAlloc = DefaultAlloc> {
     slots: A::Slots<T>,
     /// Next slot index likely to be free (O(1) allocation when removals use `clear_slot`).
     free_hint: usize,
+    /// Allocations since `alloc_slot` last looked behind `free_hint`.
+    since_search: usize,
 }
 
 impl<T, const CAP: usize, A: RmAlloc> Default for Slab<T, CAP, A> {
@@ -166,12 +168,21 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         Self {
             slots: A::Slots::<T>::EMPTY,
             free_hint: 0,
+            since_search: 0,
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
         self.slots.as_slice().len()
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<T>
+    where
+        T: Copy,
+    {
+        self.slots.as_slice().get(index).copied().flatten()
     }
 
     #[inline]
@@ -228,6 +239,7 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     pub fn alloc_slot(&mut self) -> Option<usize> {
         let len = self.slots.as_slice().len();
         let hint = self.free_hint.min(len);
+        self.since_search += 1;
         if let Some(rel) = self.slots.as_slice()[hint..]
             .iter()
             .position(Option::is_none)
@@ -236,22 +248,35 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
             self.free_hint = idx + 1;
             return Some(idx);
         }
+        // Slots that were cleared in place (`*slot = None`) are behind the hint. Looking for them costs up to `len`, so
+        // it waits until half as many allocations were made since the last time: O(1) amortized, and the slab stays
+        // within twice the most slots ever in use.
+        let search = self.since_search > len / 2;
+        if search {
+            self.since_search = 0;
+            if let Some(idx) = self.free_before(hint) {
+                return Some(idx);
+            }
+        }
         if CAP == 0 || len < CAP {
             if let Some(idx) = self.slots.push_none() {
                 self.free_hint = idx + 1;
                 return Some(idx);
             }
         }
-        if hint > 0 {
-            if let Some(idx) = self.slots.as_slice()[..hint]
-                .iter()
-                .position(Option::is_none)
-            {
-                self.free_hint = idx + 1;
-                return Some(idx);
-            }
+        if search {
+            return None;
         }
-        None
+        self.free_before(hint)
+    }
+
+    /// The first free slot before `hint`, which then becomes the start of the next search.
+    fn free_before(&mut self, hint: usize) -> Option<usize> {
+        let idx = self.slots.as_slice()[..hint]
+            .iter()
+            .position(Option::is_none)?;
+        self.free_hint = idx + 1;
+        Some(idx)
     }
 
     /// Removes and returns the value at `idx`, updating the O(1) free-slot hint.
@@ -283,6 +308,22 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         let idx = self.alloc_slot()?;
         self.slots.as_mut_slice()[idx] = Some(value);
         Some(idx)
+    }
+
+    /// Ensures at least `extra` free (`None`) slots exist in the slab before mutating state.
+    /// Returns `false` if `CAP != 0` would be exceeded or allocation fails.
+    pub fn reserve_extra(&mut self, extra: usize) -> bool {
+        let mut free = self.slots.as_slice().iter().filter(|s| s.is_none()).count();
+        while free < extra {
+            if CAP != 0 && self.slots.as_slice().len() >= CAP {
+                return false;
+            }
+            if self.slots.push_none().is_none() {
+                return false;
+            }
+            free += 1;
+        }
+        true
     }
 
     /// Reserves space and returns a mutable reference to a free (`None`) slot.
@@ -527,5 +568,65 @@ impl<A: RmAlloc> HandleIndex<A> {
             cur = self.next[slot];
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_cleared_in_place_are_reused() {
+        // One at a time, as the waiter of a fence that signals before the next one is made.
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..1000 {
+            let idx = slab.insert(value).unwrap();
+            assert_eq!(slab[idx], Some(value));
+            slab[idx] = None;
+        }
+        assert_eq!(slab.len(), 1);
+
+        // Up to 100 in use, the oldest cleared first.
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..10_000u32 {
+            slab.insert(value).unwrap();
+            for slot in slab.iter_mut() {
+                if slot.is_some_and(|old| old + 100 <= value) {
+                    *slot = None;
+                }
+            }
+        }
+        assert_eq!(slab.count(), 100);
+        assert!(slab.len() <= 200, "{}", slab.len());
+    }
+
+    #[test]
+    fn a_nearly_full_slab_is_not_searched_every_time() {
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..1024 {
+            slab.insert(value).unwrap();
+        }
+        // The last slot is cleared in place and replaced. An index that does not go up means a search from the start.
+        let (mut last, mut searches) = (1023, 0);
+        for value in 0..10_000 {
+            slab[last] = None;
+            let idx = slab.insert(value).unwrap();
+            searches += usize::from(idx <= last);
+            last = idx;
+        }
+        assert!(searches <= 20, "{searches}");
+        assert!(slab.len() <= 2048, "{}", slab.len());
+    }
+
+    #[test]
+    fn a_full_capped_slab_refuses_and_reuses() {
+        let mut slab: Slab<u32, 4> = Slab::new();
+        for value in 0..4 {
+            assert!(slab.insert(value).is_some());
+        }
+        assert_eq!(slab.insert(4), None);
+        slab[1] = None;
+        assert_eq!(slab.insert(5), Some(1));
+        assert_eq!(slab.insert(6), None);
     }
 }

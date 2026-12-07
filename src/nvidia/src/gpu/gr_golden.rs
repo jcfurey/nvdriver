@@ -8,6 +8,7 @@
 //! `_nv033352rm`), and method class filter (`_nv041172rm`) is verified against
 //! `nv-kernel.o_binary` (580.178.04) and physical GV100 transcript lines
 //! 169469-177468.
+use crate::mmu::ramin::Aperture;
 use nv_rs_abi::NvStatus;
 
 pub const GR_STATUS: u32 = 0x40_0700;
@@ -79,7 +80,7 @@ pub struct GlobalCtxBuffers {
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
 
-const MAX_POLLS: u32 = 200_000;
+pub(crate) const MAX_POLLS: u32 = 200_000;
 
 /// Netlist regions and floorsweep geometry replayed by `_nv033275rm` + `_nv033195rm`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -107,11 +108,27 @@ pub trait Io {
     fn delay_us(&mut self, microseconds: u32);
 }
 
-/// `_nv033352rm(gpu, gr, phys_addr, 1)` for `ADDR_FBMEM` (VID_MEM, target = 0):
-/// `0x8000_0000 | ((phys_addr >> 12) & 0x0fff_ffff)`.
+/// Instance-block target field (bits 29:28) of the FECS operand; same
+/// encoding as the RAMIN PDB aperture (`VID_MEM` 0, `SYS_MEM_COH` 2, `SYS_MEM_NCOH` 3).
+const fn aperture_target(aperture: Aperture) -> u32 {
+    match aperture {
+        Aperture::Video => 0,
+        Aperture::SystemCoherent => 2,
+        Aperture::SystemNoncoherent => 3,
+    }
+}
+
+/// `_nv033352rm(gpu, gr, phys_addr, 1)`: FECS instance operand
+/// `0x8000_0000 | (target << 28) | ((phys_addr >> 12) & 0x0fff_ffff)`.
+#[inline]
+pub const fn inst_block_word(phys_addr: u64, aperture: Aperture) -> u32 {
+    0x8000_0000 | (aperture_target(aperture) << 28) | (((phys_addr >> 12) as u32) & 0x0fff_ffff)
+}
+
+/// `inst_block_word` for `ADDR_FBMEM` (VID_MEM, target = 0).
 #[inline]
 pub const fn inst_block_word_vidmem(phys_addr: u64) -> u32 {
-    0x8000_0000 | (((phys_addr >> 12) as u32) & 0x0fff_ffff)
+    inst_block_word(phys_addr, Aperture::Video)
 }
 
 /// `_nv041172rm(class_id)`: maps a method-init class ID to its GR class kind:
@@ -130,7 +147,7 @@ pub const fn method_class_kind(class_id: u16) -> u32 {
 
 /// Returns true for PCIe bus-loss (`0xffff_ffff`) or PRI error (`0xbad0_xxxx`) readbacks.
 #[inline]
-const fn is_pri_error(v: u32) -> bool {
+pub(crate) const fn is_pri_error(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 
@@ -255,10 +272,19 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     TIMEOUT
 }
 
-/// `_nv031605rm`: clears `0x409840 = 0x30`, submits FECS method `0x03` with
-/// `inst_block_word_vidmem(inst_block_phys)`, polls `0x409800` for `0x10` (ok) or `0x21` (fail).
+/// `_nv031605rm` for a video-memory instance block.
 pub fn fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
-    let inst_word = inst_block_word_vidmem(inst_block_phys);
+    fecs_bind_with_aperture(io, inst_block_phys, Aperture::Video)
+}
+
+/// `_nv031605rm`: clears `0x409840 = 0x30`, submits FECS method `0x03` with
+/// `inst_block_word(inst_block_phys, aperture)`, polls `0x409800` for `0x10` (ok) or `0x21` (fail).
+pub fn fecs_bind_with_aperture<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    aperture: Aperture,
+) -> NvStatus {
+    let inst_word = inst_block_word(inst_block_phys, aperture);
     io.write32(FECS_MAILBOX0_CLEAR, 0x30);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
@@ -278,11 +304,21 @@ pub fn fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     TIMEOUT
 }
 
-/// `_nv013582rm` mode 0 (method `0x01`) or mode 2 (method `0x09`):
-/// clears `0x409840 = 0x03`, submits FECS method with `inst_block_word_vidmem(inst_block_phys)`,
-/// polls `0x409800` for `0x01` (ok) or `0x02` (fail).
+/// `_nv013582rm` for a video-memory instance block.
 pub fn fecs_save<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStatus {
-    let inst_word = inst_block_word_vidmem(inst_block_phys);
+    fecs_save_with_aperture(io, inst_block_phys, Aperture::Video, method)
+}
+
+/// `_nv013582rm` mode 0 (method `0x01`) or mode 2 (method `0x09`):
+/// clears `0x409840 = 0x03`, submits FECS method with `inst_block_word(inst_block_phys, aperture)`,
+/// polls `0x409800` for `0x01` (ok) or `0x02` (fail).
+pub fn fecs_save_with_aperture<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    aperture: Aperture,
+    method: u32,
+) -> NvStatus {
+    let inst_word = inst_block_word(inst_block_phys, aperture);
     io.write32(FECS_MAILBOX0_CLEAR, 0x03);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, method);
@@ -763,6 +799,107 @@ mod tests {
     fn inst_block_word_matches_gv100_transcript() {
         // Observed [T]: instance block 0x7_fdb9_0000 -> 0x807f_db90.
         assert_eq!(inst_block_word_vidmem(0x7_fdb9_0000), 0x807f_db90);
+    }
+
+    #[test]
+    fn inst_block_word_encodes_aperture_target() {
+        let phys = 0x7_fdb9_0000;
+        assert_eq!(inst_block_word(phys, Aperture::Video), 0x807f_db90);
+        assert_eq!(inst_block_word(phys, Aperture::SystemCoherent), 0xa07f_db90);
+        assert_eq!(
+            inst_block_word(phys, Aperture::SystemNoncoherent),
+            0xb07f_db90
+        );
+        // 40-bit sysmem address: bits above 39 are outside the 28-bit page field.
+        assert_eq!(
+            inst_block_word(0xff_ffff_f000, Aperture::SystemNoncoherent),
+            0xbfff_ffff
+        );
+        assert_eq!(
+            inst_block_word(0x100_0000_0000, Aperture::Video),
+            0x8000_0000
+        );
+    }
+
+    struct MailboxGr {
+        writes: Vec<(u32, u32)>,
+        reply: u32,
+    }
+
+    impl Io for MailboxGr {
+        fn read32(&mut self, offset: u32) -> u32 {
+            if offset == FECS_MAILBOX0 {
+                self.reply
+            } else {
+                0
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) {
+            self.writes.push((offset, value));
+        }
+        fn delay_us(&mut self, _us: u32) {}
+    }
+
+    fn mailbox_gr(reply: u32) -> MailboxGr {
+        MailboxGr {
+            writes: Vec::new(),
+            reply,
+        }
+    }
+
+    #[test]
+    fn fecs_bind_and_save_with_aperture_emit_target_bits() {
+        let mut gr = mailbox_gr(0x10);
+        let st = fecs_bind_with_aperture(&mut gr, 0x8000_0000, Aperture::SystemNoncoherent);
+        assert_eq!(st, NvStatus::OK);
+        assert_eq!(
+            gr.writes,
+            [
+                (FECS_MAILBOX0_CLEAR, 0x30),
+                (FECS_METHOD_DATA, 0xb008_0000),
+                (FECS_METHOD_PUSH, FECS_METHOD_BIND),
+            ]
+        );
+        let mut gr = mailbox_gr(0x01);
+        let st = fecs_save_with_aperture(
+            &mut gr,
+            0x8000_0000,
+            Aperture::SystemCoherent,
+            FECS_METHOD_GOLDEN_SAVE,
+        );
+        assert_eq!(st, NvStatus::OK);
+        assert_eq!(
+            gr.writes,
+            [
+                (FECS_MAILBOX0_CLEAR, 0x03),
+                (FECS_METHOD_DATA, 0xa008_0000),
+                (FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE),
+            ]
+        );
+    }
+
+    #[test]
+    fn fecs_bind_and_save_video_delegates_are_unchanged() {
+        let phys = 0x7_fdb9_0000;
+        let mut a = mailbox_gr(0x10);
+        let mut b = mailbox_gr(0x10);
+        assert_eq!(fecs_bind(&mut a, phys), NvStatus::OK);
+        assert_eq!(
+            fecs_bind_with_aperture(&mut b, phys, Aperture::Video),
+            NvStatus::OK
+        );
+        assert_eq!(a.writes, b.writes);
+        assert!(a.writes.contains(&(FECS_METHOD_DATA, 0x807f_db90)));
+
+        let mut a = mailbox_gr(0x02);
+        let mut b = mailbox_gr(0x02);
+        assert_eq!(fecs_save(&mut a, phys, FECS_METHOD_SAVE), GENERIC);
+        assert_eq!(
+            fecs_save_with_aperture(&mut b, phys, Aperture::Video, FECS_METHOD_SAVE),
+            GENERIC
+        );
+        assert_eq!(a.writes, b.writes);
+        assert_eq!(fecs_bind(&mut mailbox_gr(0x21), phys), GENERIC);
     }
 
     #[test]

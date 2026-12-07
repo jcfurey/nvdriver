@@ -9,6 +9,7 @@
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/version.h>
+#include "gpu_owner.h"
 #endif
 #include "pci_adapter.h"
 #include "irq_adapter.h"
@@ -27,7 +28,7 @@ struct nv_rs_irq {
     struct nv_rs_irq_ops ops;
     void *context;
     unsigned int count, mode;
-    bool armed, lines_enabled;
+    bool armed, lines_enabled, pinned_module;
     struct nv_rs_irq_vector vectors[];
 };
 static irqreturn_t nv_rs_irq_top(int number, void *cookie)
@@ -97,6 +98,7 @@ static int nv_rs_irq_prepare_internal(struct nv_rs_pci *pci, unsigned int allowe
 {
     struct nv_rs_irq *owner;
     unsigned int i, flags = 0;
+    bool pin_module;
     int error;
     if (!out) return -EINVAL;
     *out = NULL;
@@ -104,9 +106,11 @@ static int nv_rs_irq_prepare_internal(struct nv_rs_pci *pci, unsigned int allowe
         !max_vectors || max_vectors > NV_RS_IRQ_MAX_VECTORS || !allowed || (allowed & ~7U)) return -EINVAL;
     if (!nv_rs_pci_get(pci)) return -ENODEV;
     if (nv_rs_pci_is_removed(pci)) { error = -ENODEV; goto fail_lease; }
-    if (!try_module_get(THIS_MODULE)) { error = -ENODEV; goto fail_lease; }
+    pin_module = !nv_rs_is_runtime_kthread();
+    if (pin_module && !try_module_get(THIS_MODULE)) { error = -ENODEV; goto fail_lease; }
     owner = kzalloc(sizeof(*owner) + max_vectors * sizeof(owner->vectors[0]), GFP_KERNEL);
     if (!owner) { error = -ENOMEM; goto fail_module; }
+    owner->pinned_module = pin_module;
     owner->pci = pci;
     owner->pdev = to_pci_dev(nv_rs_pci_device(pci));
     mutex_init(&owner->transition);
@@ -148,7 +152,8 @@ fail_vectors:
 fail_owner:
     kfree(owner);
 fail_module:
-    module_put(THIS_MODULE);
+    if (pin_module)
+        module_put(THIS_MODULE);
 fail_lease:
     nv_rs_pci_put(pci);
     return error;
@@ -311,14 +316,45 @@ done:
 int nv_rs_irq_close(struct nv_rs_irq *owner)
 {
     int error;
+    bool pinned_module;
     if (!owner) return -EINVAL;
     error = nv_rs_irq_quiesce(owner);
-    if (error) return error;
+    if (error) {
+        bool forced_teardown = false;
+        mutex_lock(&owner->transition);
+        if (!owner->pinned_module) {
+            if (try_module_get(THIS_MODULE)) {
+                owner->pinned_module = true;
+            } else {
+                /* Module is already unloading so a pin cannot be acquired;
+                 * silence the device and free handlers so no callback can
+                 * outlive module text. For shared INTx, disable INTx at the
+                 * PCI device command register without touching the shared line. */
+                unsigned int i;
+                WRITE_ONCE(owner->armed, false);
+                if (owner->mode == NV_RS_IRQ_INTX) {
+                    pci_intx(owner->pdev, 0);
+                } else if (owner->lines_enabled) {
+                    for (i = 0; i < owner->count; i++)
+                        disable_irq(owner->vectors[i].linux_irq);
+                    owner->lines_enabled = false;
+                }
+                for (i = 0; i < owner->count; i++)
+                    synchronize_irq(owner->vectors[i].linux_irq);
+                forced_teardown = true;
+            }
+        }
+        mutex_unlock(&owner->transition);
+        if (!forced_teardown)
+            return error;
+    }
+    pinned_module = owner->pinned_module;
     nv_rs_irq_free_handlers(owner);
     pci_free_irq_vectors(owner->pdev);
     nv_rs_pci_put(owner->pci);
     kfree(owner);
-    module_put(THIS_MODULE);
+    if (pinned_module)
+        module_put(THIS_MODULE);
     return 0;
 }
 unsigned int nv_rs_irq_vectors(const struct nv_rs_irq *owner) { return owner ? owner->count : 0; }

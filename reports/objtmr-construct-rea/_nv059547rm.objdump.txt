@@ -1,0 +1,44 @@
+0000000000a923d0 <_nv059547rm>:
+  a923d0:	endbr64
+  a923d4:	push   %rbx
+  a923d5:	mov    %rsi,%rbx
+  a923d8:	movb   $0x0,0x251c(%rsi)
+  a923df:	call   a923e4 <_nv059547rm+0x14>
+			a923e0: R_X86_64_PC32	_nv052691rm-0x4
+  a923e4:	mov    %rax,%rdi
+  a923e7:	call   a923ec <_nv059547rm+0x1c>
+			a923e8: R_X86_64_PC32	_nv052744rm-0x4
+  a923ec:	mov    %rax,0x2500(%rbx)
+  a923f3:	test   %rax,%rax
+  a923f6:	je     a92480 <_nv059547rm+0xb0>
+  a923fc:	lea    0x268(%rbx),%rax
+  a92403:	lea    0x2068(%rbx),%rdx
+  a9240a:	movq   $0x0,0x250(%rbx)
+  a92415:	movq   $0x0,0x258(%rbx)
+  a92420:	mov    %rax,0x260(%rbx)
+  a92427:	lea    0x2b8(%rbx),%rax
+  a9242e:	xchg   %ax,%ax
+  a92430:	mov    %rax,-0x8(%rax)
+  a92434:	add    $0x50,%rax
+  a92438:	movb   $0x0,-0x70(%rax)
+  a9243c:	movb   $0x1,-0x80(%rax)
+  a92440:	cmp    %rdx,%rax
+  a92443:	jne    a92430 <_nv059547rm+0x60>
+  a92445:	movq   $0x0,0x2060(%rbx)
+  a92450:	mov    %rbx,%rdi
+  a92453:	movb   $0x0,0x2048(%rbx)
+  a9245a:	movb   $0x1,0x2038(%rbx)
+  a92461:	call   a92466 <_nv059547rm+0x96>
+			a92462: R_X86_64_PC32	_nv049710rm-0x4
+  a92466:	xor    %eax,%eax
+  a92468:	movq   $0x3,0x2510(%rbx)
+  a92473:	movq   $0x0,0x2520(%rbx)
+  a9247e:	pop    %rbx
+  a9247f:	ret
+  a92480:	mov    $0x410000,%esi
+  a92485:	mov    $0xe75cd9b,%edi
+  a9248a:	call   a9248f <_nv059547rm+0xbf>
+			a9248b: R_X86_64_PC32	_nv047869rm-0x4
+  a9248f:	mov    $0x1a,%eax
+  a92494:	pop    %rbx
+  a92495:	ret

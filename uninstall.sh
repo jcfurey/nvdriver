@@ -35,7 +35,44 @@ if [ "$UNLOAD" = "1" ]; then
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
     module_list=$(lsmod)
     if grep -q "^$m " <<<"$module_list"; then
-      sudo rmmod "$m" 2>/dev/null || echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
+      if [ "$m" = nvidia_rs ]; then
+        # fuser exits 1 both for "no clients" and for a scanner that cannot run, so prove it
+        # works first: this shell holds /dev/null open, and a working fuser must see that.
+        exec 9</dev/null
+        if ! sudo fuser -s /dev/null 2>/dev/null; then
+          echo "WARN: fuser is missing or cannot see open files, so open clients cannot be checked; $m stays loaded and its GPUs stay bound until the next boot (install psmisc and run ./uninstall.sh again)." >&2
+          continue
+        fi
+        # A process with a device node open is a real client: leave its GPUs bound.
+        if sudo fuser -s /dev/nvidia* 2>/dev/null; then
+          echo "WARN: $m has open clients and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
+          continue
+        fi
+        # GSP-RM and the runtime engines hold module references until the GPU
+        # is removed; unbinding runs that teardown (docs/GPU_BRINGUP_GUIDE.md).
+        unbound=()
+        for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+          [ -e "$d" ] || continue
+          if echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; then
+            unbound+=("${d##*/}")
+          fi
+        done
+        # The check above and the unbind are separate steps, so a program can open a GPU node
+        # between them; the unbind then removes that GPU under it. Name that loss.
+        if [ ${#unbound[@]} -gt 0 ] && sudo fuser -s /dev/nvidia* 2>/dev/null; then
+          echo "WARN: a program opened a GPU node during uninstall and has lost its GPU (sudo fuser -v /dev/nvidia*); restart it after the module is reloaded." >&2
+        fi
+        if ! sudo rmmod "$m" 2>/dev/null; then
+          echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt)." >&2
+          # The module stays loaded, so it takes back the GPUs this run unbound.
+          for bdf in ${unbound[@]+"${unbound[@]}"}; do
+            echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null ||
+              echo "WARN: $bdf has no driver; rebind it with: echo $bdf | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind" >&2
+          done
+        fi
+        continue
+      fi
+      sudo rmmod "$m" 2>/dev/null || echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt)." >&2
     fi
   done
 fi

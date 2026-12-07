@@ -1,0 +1,187 @@
+{
+ "subject": {
+  "name": "nv-kernel.o_binary",
+  "version": "580.178.04",
+  "sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+ },
+ "evidence_categories": {
+  "[D]": "static disassembly of the stock object (files in this directory)",
+  "[E]": "instruction emulation of the original constructor inside tools/check_gpu_engine_live_binary.py (D.construct(), the original gpumgrAttachGpu over Unicorn); fields read from the constructed OBJTMR",
+  "[T]/[O]": "none: no hardware and no trace of the original driver was used for this report"
+ },
+ "call": {
+  "function": "_nv059547rm",
+  "arguments": "rdi = GPU (unused except as caller context), rsi = OBJTMR (kept in rbx)",
+  "category": "[D]"
+ },
+ "stores_in_order": [
+  {
+   "offset": "+251c",
+   "width": 1,
+   "value": "0",
+   "category": "[D]",
+   "insn": "a923d8"
+  },
+  {
+   "offset": "+2500",
+   "width": 8,
+   "value": "_nv052744rm(_nv052691rm()) \u2014 stored before the null test",
+   "category": "[D]",
+   "insn": "a923ec"
+  },
+  {
+   "branch": "+2500 == null",
+   "effect": "_nv047869rm(0xe75cd9b, 0x410000); return 0x1a (NV_ERR_INSUFFICIENT_RESOURCES); no further store",
+   "category": "[D]",
+   "insn": "a92480..a92495"
+  },
+  {
+   "offset": "+250",
+   "width": 8,
+   "value": "0",
+   "category": "[D]",
+   "insn": "a9240a"
+  },
+  {
+   "offset": "+258",
+   "width": 8,
+   "value": "0",
+   "category": "[D]",
+   "insn": "a92415"
+  },
+  {
+   "offset": "+260",
+   "width": 8,
+   "value": "&OBJTMR+268",
+   "category": "[D]",
+   "insn": "a92420"
+  },
+  {
+   "loop": "rax = OBJTMR+2b8 step 0x50 until OBJTMR+2068 (95 iterations)",
+   "per_entry_i_0_to_94": {
+    "base": "+268 + 0x50*i",
+    "+48": "&entry(i+1)",
+    "+30": "0 (byte)",
+    "+20": "1 (byte)"
+   },
+   "store_order": "+48, +30, +20",
+   "category": "[D]",
+   "insn": "a92430..a92443"
+  },
+  {
+   "offset": "+2060",
+   "width": 8,
+   "value": "0 (entry 95 +48)",
+   "category": "[D]",
+   "insn": "a92445"
+  },
+  {
+   "offset": "+2048",
+   "width": 1,
+   "value": "0 (entry 95 +30)",
+   "category": "[D]",
+   "insn": "a92453"
+  },
+  {
+   "offset": "+2038",
+   "width": 1,
+   "value": "1 (entry 95 +20)",
+   "category": "[D]",
+   "insn": "a9245a"
+  },
+  {
+   "call": "_nv049710rm(OBJTMR); return value ignored",
+   "category": "[D]",
+   "insn": "a92461"
+  },
+  {
+   "in": "_nv049710rm",
+   "offset": "+2068",
+   "width": 8,
+   "value": "0",
+   "category": "[D]",
+   "insn": "74854"
+  },
+  {
+   "in": "_nv049710rm",
+   "offset": "+2070",
+   "width": 8,
+   "value": "&OBJTMR+2078",
+   "category": "[D]",
+   "insn": "7485f"
+  },
+  {
+   "in": "_nv049710rm",
+   "loop": "rsi = OBJTMR+2098 step 0x20 until OBJTMR+24f8 (35 iterations)",
+   "per_entry_i_0_to_34": {
+    "base": "+2078 + 0x20*i",
+    "+18": "&entry(i+1)"
+   },
+   "category": "[D]",
+   "insn": "74870..7487b"
+  },
+  {
+   "in": "_nv049710rm",
+   "offset": "+24f0",
+   "width": 8,
+   "value": "0 (entry 35 +18)",
+   "category": "[D]",
+   "insn": "7487d"
+  },
+  {
+   "in": "_nv049710rm",
+   "branch": "byte +24b != 0",
+   "effect": "_nv059559rm(OBJTMR, OBJTMR+24f8, .text+0x74bc0, 0, 1); on non-zero status _nv047869rm(0xe6e1714, 0x411000, status) and _nv046747rm(status, 0x41); _nv049710rm returns the status, which the constructor discards",
+   "category": "[D]",
+   "insn": "7488b..748d5"
+  },
+  {
+   "offset": "+2510",
+   "width": 8,
+   "value": "3 (u32 +2510 = 3, u32 +2514 = 0)",
+   "category": "[D]",
+   "insn": "a92468"
+  },
+  {
+   "offset": "+2520",
+   "width": 8,
+   "value": "0",
+   "category": "[D]",
+   "insn": "a92473"
+  },
+  {
+   "return": "0",
+   "category": "[D]",
+   "insn": "a92466"
+  }
+ ],
+ "emulated_gv100_object": {
+  "category": "[E]",
+  "object_size": "0x2530",
+  "fields": {
+   "+24b": "00",
+   "+24e": "00",
+   "+248": "01000000 (not written by this constructor)",
+   "+250": "null",
+   "+258": "null",
+   "+2068": "0",
+   "+2510": "0300000000000000",
+   "+2518": "0",
+   "+2520": "0",
+   "+251c": "0",
+   "+2500": "outside the object (the spinlock)",
+   "+260": "+268",
+   "+2070": "+2078",
+   "+24f8": "null",
+   "+24f0": "null",
+   "+2060": "null"
+  },
+  "pools": "all 96 alarm entries (+20 = 1, +30 = 0, +48 = next/null) and all 36 callback entries (+18 = next/null) as derived above: 0 mismatches",
+  "how": "tools/check_gpu_engine_live_binary.py `construct` / `construct-pointer` lines (target/gpu-stage/original-engine-live.txt)"
+ },
+ "not_derived": [
+  "_nv059559rm (event create) and its callback .text+0x74bc0: not reached on GV100 (+24b = 0 [E]); the Rust treats it as a service",
+  "_nv047869rm / _nv046747rm: diagnostics, treated as services",
+  "the spinlock object's layout (_nv015312rm allocation size _nv052748rm): outside OBJTMR, not modelled"
+ ]
+}

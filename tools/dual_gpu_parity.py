@@ -23,6 +23,11 @@ import sys
 import time
 from pathlib import Path
 
+if __package__:
+    from .gpu_binding import blocked_nvidia_task
+else:
+    from gpu_binding import blocked_nvidia_task
+
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
 SUITE_BIN = ROOT / "target/hardware-hello/cuda-parity-suite"
@@ -44,8 +49,7 @@ def sh(cmd: str, check: bool = True, timeout: int = 45) -> subprocess.CompletedP
 
 def check_health() -> tuple[int, bool]:
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
-    ps = sh("ps -eo stat,comm | grep -E '^D.*(nv_open_q|nvidia)' || true").stdout.strip()
-    return taint, (ps == "")
+    return taint, blocked_nvidia_task() is None
 
 
 DMESG_TS_RE = re.compile(r"^\[\s*([0-9]+\.[0-9]+)\]")

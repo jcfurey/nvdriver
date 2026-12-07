@@ -9,6 +9,9 @@
 #include <linux/types.h>
 #include <linux/ioctl.h>
 
+struct sg_table;
+struct module;
+
 #define NV_RS_KMS_MAX_GPUS        32
 #define NV_RS_KMS_MAX_HEADS        4
 #define NV_RS_KMS_MAX_CONNECTORS  16
@@ -212,6 +215,16 @@ struct nv_rs_kms_ops {
 			     struct nv_rs_kms_memory *mem, u64 *out_handle_id);
 	int (*export_memory_fd)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_memory *mem, u32 fd);
+	/* Wraps an imported PRIME DMA-BUF scatterlist in a temporary RM 0x0071
+	 * external-memory handle, exports it to `fd` via 0x00003d05, and drops
+	 * the temporary handle (the export FD and any imported RM handles keep
+	 * `(release_priv, release_owner)` pinned until the last RM ref drops).
+	 * Always consumes `(release_priv, release_owner)` on both success and error. */
+	int (*export_dmabuf_sgt_fd)(struct nv_rs_kms_device *dev,
+				    const struct sg_table *sgt, u64 size, u32 fd,
+				    void (*release_fn)(void *),
+				    void *release_priv,
+				    struct module *release_owner);
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
 
@@ -238,10 +251,11 @@ struct nv_rs_kms_ops {
 	bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *ss,
 				      struct nv_rs_kms_semsurf_waiter *waiter);
 
-	int (*grant_permissions)(struct nv_rs_kms_device *dev,
+	int (*grant_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				 s32 fd, u32 dpy_id, u32 type);
-	int (*revoke_permissions)(struct nv_rs_kms_device *dev,
+	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
+	void (*release_issuer_permissions)(u64 issuer_id);
 };
 
 int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);

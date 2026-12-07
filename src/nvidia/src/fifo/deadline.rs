@@ -262,9 +262,13 @@ pub fn service(owner: &mut impl Owner, mode: Mode) -> Result<(), NvStatus> {
             if entry.key > timer.sample()? {
                 return Ok(None);
             }
-            queue
-                .claim_expiry(entry.group)
-                .map_err(|_| NvStatus(0x40))?;
+            queue.claim_expiry(entry.group).map_err(|source| {
+                crate::note::mapped(
+                    "src/nvidia/src/fifo/deadline.rs:267",
+                    NvStatus(0x40),
+                    source,
+                )
+            })?;
             Ok(Some(entry))
         })?;
         let Some(entry) = expired else {

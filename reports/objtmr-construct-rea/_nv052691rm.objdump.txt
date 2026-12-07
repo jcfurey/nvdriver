@@ -1,0 +1,5 @@
+0000000000af7f80 <_nv052691rm>:
+  af7f80:	endbr64
+  af7f84:	mov    $0x0,%rax
+			af7f87: R_X86_64_32S	.bss+0x39e50
+  af7f8b:	ret

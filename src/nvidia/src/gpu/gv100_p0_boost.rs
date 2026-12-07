@@ -51,6 +51,10 @@ pub const WARM_GPC_NDIV: u16 = 180; // 1350.0 MHz (thermal step 1)
 pub const HOT_GPC_NDIV: u16 = 160; // 1200.0 MHz (thermal step 2)
 pub const MIN_SAFE_GPC_NDIV: u16 = 74; // 555.0 MHz (boot)
 pub const MAX_SAFE_GPC_NDIV: u16 = 204; // 1530.0 MHz (V100-SXM2 factory max boost)
+/// Highest GPC NDIV applied while the LOGIC rail is still at its VBIOS boot voltage.
+/// This cap is nvdriver policy (all-silicon-bin stability without PMU VOLT scaling),
+/// not a stock 580.178.04 value.
+pub const BOOT_VOLT_MAX_GPC_NDIV: u16 = 172; // 1290.0 MHz
 
 /// Thermal guard thresholds (deg C) with 4-5 C hysteresis (V100 TjMax throttle = 83 C).
 pub const TEMP_WARM_ENTER_C: u32 = 75;
@@ -66,6 +70,113 @@ const VID_POLL_LIMIT: u32 = 1_000;
 #[inline]
 pub const fn ndiv_to_khz(ndiv: u16) -> u32 {
     (ndiv as u32) * 7_500
+}
+
+/// Applies the boot-voltage GPC cap to a requested P0 GPC NDIV.
+///
+/// Returns `(effective_ndiv, was_clamped)`. A request above
+/// [`BOOT_VOLT_MAX_GPC_NDIV`] is honoured only when the LOGIC rail was raised
+/// (`volt_raised`); otherwise it is lowered to the cap and `was_clamped` is set so the
+/// caller can tell the operator (#367). `0` (leave the boot clock) passes through.
+#[inline]
+pub const fn clamp_p0_gpc_ndiv_for_volt(requested: u16, volt_raised: bool) -> (u16, bool) {
+    if requested > BOOT_VOLT_MAX_GPC_NDIV && !volt_raised {
+        (BOOT_VOLT_MAX_GPC_NDIV, true)
+    } else {
+        (requested, false)
+    }
+}
+
+/// Outcome of one [`P0GpcClampNotice::retune`] pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P0GpcRetune {
+    /// NDIV the request maps to after the boot-voltage cap.
+    pub target: u16,
+    /// NDIV in effect after this pass (unchanged when no write ran or the write failed).
+    pub applied: u16,
+    /// The clock write ran and succeeded.
+    pub retuned: bool,
+    /// The cap lowered the request, the capped clock is in effect, and this request has
+    /// not been reported yet: log it now.
+    pub report_clamp: bool,
+}
+
+impl P0GpcRetune {
+    /// NDIV to name as "applied" in the capped-request notice.
+    ///
+    /// After a successful write that is the NDIV just written. When the write was
+    /// skipped, the thermal guard, idle governor or power cap may have lowered the clock
+    /// below the retune target without changing the retune baseline, so the notice
+    /// names the live clock (`live_ndiv`, `SavedP0State::cur_gpc_ndiv`) instead. The
+    /// live value is for the report only; it never feeds the write decision, which
+    /// would raise the clock back to the cap during a hot tick.
+    #[inline]
+    pub const fn notice_ndiv(&self, live_ndiv: Option<u16>) -> u16 {
+        if self.retuned {
+            return self.applied;
+        }
+        match live_ndiv {
+            Some(live) => live,
+            None => self.applied,
+        }
+    }
+}
+
+/// Decides, for the bring-up path and for the governor tick (which re-reads the sysfs
+/// parameter every pass), whether the GPC clock must be rewritten and whether a capped
+/// request should be reported (#367).
+///
+/// A capped request is reported only once the capped clock is really in effect: either
+/// this pass wrote it successfully, or an earlier boost is active and already sits at
+/// the cap. A failed write is never reported as applied and is not remembered, so the
+/// retry that succeeds reports it. Each capped request is reported once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P0GpcClampNotice {
+    /// Last capped request already reported; `0` = none.
+    reported: u16,
+}
+
+impl P0GpcClampNotice {
+    pub const fn new() -> Self {
+        Self { reported: 0 }
+    }
+
+    /// `applied` is the NDIV currently in effect (`0` before the first boost) and
+    /// `boost_active` says whether an earlier boost took effect on this GPU. `write`
+    /// performs the clock change to the given NDIV and returns whether it succeeded; it
+    /// is called only when the target is non-zero and differs from `applied`.
+    pub fn retune<F: FnOnce(u16) -> bool>(
+        &mut self,
+        requested: u16,
+        volt_raised: bool,
+        applied: u16,
+        boost_active: bool,
+        write: F,
+    ) -> P0GpcRetune {
+        let (target, clamped) = clamp_p0_gpc_ndiv_for_volt(requested, volt_raised);
+        let retuned = target != applied && target > 0 && write(target);
+        let applied = if retuned { target } else { applied };
+        if !clamped {
+            self.reported = 0;
+        }
+        let in_effect = applied == target && (retuned || boost_active);
+        let report_clamp = clamped && in_effect && self.reported != requested;
+        if report_clamp {
+            self.reported = requested;
+        }
+        P0GpcRetune {
+            target,
+            applied,
+            retuned,
+            report_clamp,
+        }
+    }
+}
+
+impl Default for P0GpcClampNotice {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Calibrated GV100 VID0 PWM duty for a given GPC NDIV (period = 160).
@@ -597,6 +708,247 @@ mod tests {
             self.regs.insert(offset, stored);
             Ok(())
         }
+    }
+
+    #[test]
+    fn p0_gpc_request_is_capped_at_boot_voltage_and_reported() {
+        // Issue #367: `v100_p0_gpc_ndiv=204` with the LOGIC rail at boot voltage is
+        // applied as 172 (1290 MHz); the caller must be told so it can log it.
+        assert_eq!(ndiv_to_khz(BOOT_VOLT_MAX_GPC_NDIV), 1_290_000);
+        assert_eq!(clamp_p0_gpc_ndiv_for_volt(204, false), (172, true));
+        assert_eq!(clamp_p0_gpc_ndiv_for_volt(190, false), (172, true));
+        assert_eq!(clamp_p0_gpc_ndiv_for_volt(173, false), (172, true));
+        assert_eq!(clamp_p0_gpc_ndiv_for_volt(511, false), (172, true));
+        // At or below the cap, and 0 (leave the boot clock), pass through unreported.
+        assert_eq!(clamp_p0_gpc_ndiv_for_volt(172, false), (172, false));
+        assert_eq!(clamp_p0_gpc_ndiv_for_volt(160, false), (160, false));
+        assert_eq!(clamp_p0_gpc_ndiv_for_volt(0, false), (0, false));
+        // A raised rail lifts the cap.
+        assert_eq!(clamp_p0_gpc_ndiv_for_volt(204, true), (204, false));
+        assert_eq!(clamp_p0_gpc_ndiv_for_volt(190, true), (190, false));
+    }
+
+    fn never_write(_: u16) -> bool {
+        panic!("no clock write expected");
+    }
+
+    #[test]
+    fn p0_gpc_initial_capped_boost_is_reported_once_and_ticks_do_not_repeat_it() {
+        let mut notice = P0GpcClampNotice::new();
+        // Bring-up: nothing applied yet, request 204 at boot voltage, boost succeeds.
+        let mut wrote = 0u16;
+        let step = notice.retune(204, false, 0, false, |ndiv| {
+            wrote = ndiv;
+            true
+        });
+        assert_eq!(wrote, 172);
+        assert_eq!(
+            step,
+            P0GpcRetune {
+                target: 172,
+                applied: 172,
+                retuned: true,
+                report_clamp: true
+            }
+        );
+        // Governor ticks re-reading the same request: no write, no second report.
+        for _ in 0..3 {
+            let step = notice.retune(204, false, 172, true, never_write);
+            assert_eq!(
+                step,
+                P0GpcRetune {
+                    target: 172,
+                    applied: 172,
+                    retuned: false,
+                    report_clamp: false
+                }
+            );
+        }
+        // A different capped request maps to the clock already applied: no write, one
+        // report for the new request, then quiet again.
+        assert!(
+            notice
+                .retune(190, false, 172, true, never_write)
+                .report_clamp
+        );
+        assert!(
+            !notice
+                .retune(190, false, 172, true, never_write)
+                .report_clamp
+        );
+        // An honoured request is not reported and clears the memory.
+        let step = notice.retune(160, false, 172, true, |ndiv| ndiv == 160);
+        assert_eq!(
+            (step.applied, step.retuned, step.report_clamp),
+            (160, true, false)
+        );
+        let step = notice.retune(190, false, 160, true, |ndiv| ndiv == 172);
+        assert_eq!(
+            (step.applied, step.retuned, step.report_clamp),
+            (172, true, true)
+        );
+    }
+
+    #[test]
+    fn p0_gpc_failed_retune_is_not_reported_as_applied() {
+        let mut notice = P0GpcClampNotice::new();
+        // Boost active at an honoured 160 (1200 MHz).
+        let step = notice.retune(160, false, 0, false, |_| true);
+        assert_eq!((step.applied, step.report_clamp), (160, false));
+        // sysfs write of 204: capped to 172, but the clock write fails
+        // (`P0BoostStatus::NafllNotReady`). 160 stays applied; nothing may claim 172.
+        let step = notice.retune(204, false, 160, true, |_| false);
+        assert_eq!(
+            step,
+            P0GpcRetune {
+                target: 172,
+                applied: 160,
+                retuned: false,
+                report_clamp: false
+            }
+        );
+        // The next tick retries; once the write succeeds the cap is reported, once.
+        let step = notice.retune(204, false, 160, true, |_| true);
+        assert_eq!(
+            (step.applied, step.retuned, step.report_clamp),
+            (172, true, true)
+        );
+        assert!(
+            !notice
+                .retune(204, false, 172, true, never_write)
+                .report_clamp
+        );
+    }
+
+    #[test]
+    fn p0_gpc_skipped_retune_notice_names_the_live_clock() {
+        let mut notice = P0GpcClampNotice::new();
+        // Request 190 at boot voltage: boosted to the cap and reported.
+        let step = notice.retune(190, false, 0, false, |ndiv| ndiv == 172);
+        assert!(step.report_clamp);
+        // A successful write names what was written, whatever the stale live value is.
+        assert_eq!(step.notice_ndiv(None), 172);
+        assert_eq!(step.notice_ndiv(Some(74)), 172);
+        // A hot thermal tick lowers the hardware clock to HOT_GPC_NDIV (160); only the
+        // live state changes, the retune baseline stays 172. The request then becomes 204.
+        let step = notice.retune(204, false, 172, true, never_write);
+        // The write decision still uses the retune target: no write back up to the cap.
+        assert_eq!(
+            step,
+            P0GpcRetune {
+                target: 172,
+                applied: 172,
+                retuned: false,
+                report_clamp: true
+            }
+        );
+        // The notice must name the clock that is in effect, 160, not the baseline 172.
+        assert_eq!(step.notice_ndiv(Some(HOT_GPC_NDIV)), 160);
+        // With the live clock at the cap, or no live state, it names the baseline.
+        assert_eq!(step.notice_ndiv(Some(172)), 172);
+        assert_eq!(step.notice_ndiv(None), 172);
+    }
+
+    #[test]
+    fn p0_gpc_skipped_retune_notice_names_the_idle_clock() {
+        use crate::gpu::pmu_pmgr::{IdlePstateGovernor, IdlePstateMode};
+        // Same sequence as the governor tick in kernel/pmu_bringup.rs: retune, then the
+        // idle governor writing through boost_gv100_p0 and updating the live state.
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        let mut notice = P0GpcClampNotice::new();
+        let mut p0_restore = None;
+        let step = notice.retune(190, false, 0, false, |ndiv| {
+            match boost_gv100_p0(&mut gpu, ndiv, |_| {}) {
+                P0BoostStatus::Boosted { saved, .. } => {
+                    p0_restore = Some(saved);
+                    true
+                }
+                _ => false,
+            }
+        });
+        assert!(step.report_clamp);
+        let applied_gpc_ndiv = step.applied;
+        assert_eq!(applied_gpc_ndiv, 172);
+        let mut idle_gov = IdlePstateGovernor::new();
+        let mut idle_tick =
+            |gpu: &mut MockGv100, st: &mut Option<SavedP0State>, util: u32, idle_ndiv: u16| {
+                idle_gov.tick_tracking_live_ndiv(
+                    true,
+                    1,
+                    util,
+                    false,
+                    idle_ndiv,
+                    applied_gpc_ndiv,
+                    st.as_mut().map(|st| &mut st.cur_gpc_ndiv),
+                    |_, ndiv| {
+                        matches!(
+                            boost_gv100_p0(gpu, ndiv, |_| {}),
+                            P0BoostStatus::Boosted { .. }
+                        )
+                    },
+                )
+            };
+        let live_gpc =
+            |gpu: &mut MockGv100| (rd(gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff;
+        // One idle second: the governor enters LowPower and writes the idle floor.
+        assert_eq!(
+            idle_tick(&mut gpu, &mut p0_restore, 0, MIN_SAFE_GPC_NDIV),
+            Some(IdlePstateMode::LowPower)
+        );
+        assert_eq!(live_gpc(&mut gpu), u32::from(MIN_SAFE_GPC_NDIV));
+        // Request 190 -> 204 while idle: the retune write is skipped (baseline 172), and
+        // the notice names the idle clock in effect, not the baseline.
+        let step = notice.retune(204, false, applied_gpc_ndiv, true, never_write);
+        assert!(step.report_clamp && !step.retuned && step.applied == 172);
+        let live = p0_restore.as_ref().map(|st| st.cur_gpc_ndiv);
+        assert_eq!(step.notice_ndiv(live), MIN_SAFE_GPC_NDIV);
+        // The idle clock changes while already idle: the next notice names the new one.
+        assert_eq!(idle_tick(&mut gpu, &mut p0_restore, 0, 80), None);
+        assert_eq!(live_gpc(&mut gpu), 80);
+        let step = notice.retune(190, false, applied_gpc_ndiv, true, never_write);
+        let live = p0_restore.as_ref().map(|st| st.cur_gpc_ndiv);
+        assert_eq!(step.notice_ndiv(live), 80);
+        // Waking restores the active clock, and the notice follows it.
+        assert_eq!(
+            idle_tick(&mut gpu, &mut p0_restore, 50, 80),
+            Some(IdlePstateMode::Active)
+        );
+        assert_eq!(live_gpc(&mut gpu), 172);
+        let step = notice.retune(204, false, applied_gpc_ndiv, true, never_write);
+        let live = p0_restore.as_ref().map(|st| st.cur_gpc_ndiv);
+        assert_eq!(step.notice_ndiv(live), 172);
+    }
+
+    #[test]
+    fn p0_gpc_clamp_is_not_reported_where_no_boost_took_effect() {
+        // Bring-up boost failed (not a GV100, or NAFLL not ready).
+        let mut notice = P0GpcClampNotice::new();
+        let step = notice.retune(204, false, 0, false, |_| false);
+        assert_eq!(
+            (step.target, step.applied, step.report_clamp),
+            (172, 0, false)
+        );
+        // The tick keeps the pre-existing bookkeeping (`applied` = bring-up target) with
+        // no active boost: no write and no report.
+        assert!(
+            !notice
+                .retune(204, false, 172, false, never_write)
+                .report_clamp
+        );
+        // Request 0 (leave the boot clock) never writes and never reports.
+        let mut off = P0GpcClampNotice::new();
+        let step = off.retune(0, false, 0, false, never_write);
+        assert_eq!(
+            (step.target, step.retuned, step.report_clamp),
+            (0, false, false)
+        );
+        // With the rail raised nothing is capped.
+        let mut raised = P0GpcClampNotice::new();
+        let step = raised.retune(204, true, 0, false, |ndiv| ndiv == 204);
+        assert_eq!(
+            (step.applied, step.retuned, step.report_clamp),
+            (204, true, false)
+        );
     }
 
     #[test]

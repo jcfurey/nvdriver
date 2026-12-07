@@ -9,6 +9,7 @@ exact output text and SHA-256 digest for stock vs nvidia_rs.ko parity.
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -75,9 +76,13 @@ def main() -> int:
     cuda_devs = [
         ln.strip()
         for ln in proc.stderr.splitlines()
-        if any(k in ln for k in ("CUDA0", "CUDA1", "Tesla V100", "ggml_cuda_init", "offloaded", "graphs reused"))
+        if re.search(r"\bCUDA\d+\b", ln)
+        or any(k in ln for k in ("Tesla V100", "ggml_cuda_init", "offloaded", "graphs reused"))
     ]
-    passed = proc.returncode == 0 and len(out_text) > 20 and len(cuda_devs) > 0
+    offloaded = re.search(r"\boffloaded [1-9]\d*/\d+ layers to GPU\b", proc.stderr)
+    cuda_buffers = re.findall(r"\bCUDA\d+ model buffer size\s*=\s*(\d+(?:\.\d+)?) MiB\b", proc.stderr)
+    passed = (proc.returncode == 0 and len(out_text) > 20 and offloaded is not None
+              and any(float(size) > 0 for size in cuda_buffers))
     result = {
         "passed": passed,
         "rc": proc.returncode,

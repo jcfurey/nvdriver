@@ -72,6 +72,9 @@ pub struct Block {
 pub struct Live {
     /// (object, offset) -> bytes at construction.
     pub construct: Vec<(String, u32, Vec<u8>)>,
+    /// (object, offset) -> pointer at construction: `null`, `+<offset>`
+    /// into the same object, or `outside`.
+    pub construct_pointers: Vec<(String, u32, String)>,
     /// Fields of other engines' objects; `None` when the object is absent.
     pub foreign: BTreeMap<String, Option<Vec<u8>>>,
     /// GPU child offset -> pointer set.
@@ -136,6 +139,11 @@ pub fn load() -> Live {
             ("construct", _) => {
                 let (object, offset) = place(rest[0]);
                 live.construct.push((object, offset, bytes(rest[1])));
+            }
+            ("construct-pointer", _) => {
+                let (object, offset) = place(rest[0]);
+                live.construct_pointers
+                    .push((object, offset, rest[1].to_string()));
             }
             ("absent", _) => {
                 live.absent = rest

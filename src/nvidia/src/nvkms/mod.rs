@@ -4,6 +4,9 @@
 //! Reference table verified directly from `target/stock-580-kmods/nvidia-modeset.ko`
 //! (`nvKmsIoctl` `.rodata+0x25ee0`, 66 entries, stride 72, `paramsSize` at `+0x18`).
 
+pub mod modes;
+pub mod state;
+
 pub const EINVAL: i32 = -22;
 pub const EPERM: i32 = -1;
 pub const EBUSY: i32 = -16;
@@ -581,6 +584,39 @@ impl SurfaceRegistry {
         )
     }
 
+    /// Returns `true` if `surface_handle` is a live owned or acquired surface for `(file_id, device_handle)`.
+    pub fn exists(&self, file_id: u64, device_handle: u32, surface_handle: u32) -> bool {
+        if file_id == 0 || device_handle == 0 || surface_handle == 0 {
+            return false;
+        }
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            let s = &self.surfaces[i];
+            if s.in_use
+                && !s.orphaned
+                && s.owner_file_id == file_id
+                && s.owner_device_handle == device_handle
+                && s.owner_surface_handle == surface_handle
+            {
+                return true;
+            }
+            i += 1;
+        }
+        let mut a = 0;
+        while a < MAX_SURFACE_ACQUIRES {
+            let ac = &self.acquires[a];
+            if ac.in_use
+                && ac.acquirer_file_id == file_id
+                && ac.acquirer_device_handle == device_handle
+                && ac.acquirer_surface_handle == surface_handle
+            {
+                return true;
+            }
+            a += 1;
+        }
+        false
+    }
+
     /// Unregisters a surface owned by `(file_id, device_handle, surface_handle)`.
     /// Rejects userspace `skip_sync == true` with `EINVAL`. For a valid device,
     /// unregistering an absent surface handle is a successful no-op matching stock
@@ -911,6 +947,829 @@ impl SurfaceRegistry {
     }
 }
 
+/// Maximum number of display heads supported by NVKMS (`NVKMS_MAX_HEADS_PER_DISP`).
+pub const MAX_HEADS_PER_DISP: u32 = 8;
+
+/// Maximum clip rects accepted by `NVKMS_IOCTL_SET_SWAP_GROUP_CLIP_LIST`.
+pub const MAX_SWAP_GROUP_CLIP_RECTS: u32 = 4096;
+
+#[inline]
+const fn check_addr_and_size(address: u64, size: u32, expected: u32) -> Result<(), i32> {
+    if address == 0 || size != expected || address > u64::MAX - (size as u64) {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_CURSOR_IMAGE` (`cmd = 10`, 52 bytes).
+pub const fn validate_set_cursor_image(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 52).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_MOVE_CURSOR` (`cmd = 11`, 20 bytes).
+pub const fn validate_move_cursor(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 20).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_LUT` (`cmd = 12`, 72 bytes).
+pub const fn validate_set_lut(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 72).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_CHECK_LUT_NOTIFIER` (`cmd = 13`, 20 bytes).
+pub const fn validate_check_lut_notifier(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 20).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_IDLE_BASE_CHANNEL` (`cmd = 14`, 36 bytes).
+pub const fn validate_idle_base_channel(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head_mask: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 36).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head_mask == 0
+        || (head_mask & !((1u32 << MAX_HEADS_PER_DISP) - 1)) != 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_DECLARE_DYNAMIC_DPY_INTEREST` (`cmd = 16`, 20 bytes).
+pub const fn validate_declare_dynamic_dpy_interest(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    dpy_id: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 20).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || dpy_id == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GRANT_PERMISSIONS` (`cmd = 40`, 144 bytes).
+/// Stock 580.178.04 `NvKmsPermissionsType`: `1 = FLIPPING`, `2 = MODESET`, `3 = SUB_OWNER`.
+pub const fn validate_grant_permissions(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    fd: i32,
+    perm_type: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 144).is_err()
+        || device_handle == 0
+        || fd < 0
+        || perm_type == 0
+        || perm_type > 3
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_ACQUIRE_PERMISSIONS` (`cmd = 41`, 140 bytes).
+pub const fn validate_acquire_permissions(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    fd: i32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 140).is_err() || device_handle == 0 || fd < 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_REVOKE_PERMISSIONS` (`cmd = 42`, 144 bytes).
+/// Stock 580.178.04 `nvkms-api.h`: `typeMask == 0` selects explicit `NvKmsPermissions` record
+/// revocation; non-zero `typeMask` valid bits are `(1<<1)|(1<<2)|(1<<3) = 0x0e`.
+pub const fn validate_revoke_permissions(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    type_mask: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 144).is_err()
+        || device_handle == 0
+        || (type_mask & !0x0e) != 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_QUERY_DPY_CRC32` (`cmd = 43`, 36 bytes).
+/// Stock 580.178.04 `_nv000711kms`: `+0x08` is `head` (`0..=3`), not `dpyId`.
+pub const fn validate_query_dpy_crc32(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 36).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= 4
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_JOIN_SWAP_GROUP` (`cmd = 48`, 2,568 bytes).
+pub const fn validate_join_swap_group(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    swap_group_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 2568).is_err()
+        || device_handle == 0
+        || swap_group_handle == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_LEAVE_SWAP_GROUP` (`cmd = 49`, 1,032 bytes).
+pub const fn validate_leave_swap_group(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    swap_group_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 1032).is_err()
+        || device_handle == 0
+        || swap_group_handle == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_SWAP_GROUP_CLIP_LIST` (`cmd = 50`, 32 bytes).
+pub const fn validate_set_swap_group_clip_list(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    swap_group_handle: u32,
+    n_clip_rects: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 32).is_err()
+        || device_handle == 0
+        || swap_group_handle == 0
+        || n_clip_rects > MAX_SWAP_GROUP_CLIP_RECTS
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT` (`cmd = 56`, 12 bytes).
+pub const fn validate_enable_vblank_sync_object(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 12).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT` (`cmd = 57`, 20 bytes).
+pub const fn validate_disable_vblank_sync_object(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 20).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_NOTIFY_VBLANK` (`cmd = 58`, 20 bytes).
+pub const fn validate_notify_vblank(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 20).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_QUERY_CONNECTOR_STATIC_DATA` (`cmd = 3`, 44 bytes).
+pub const fn validate_query_connector_static_data(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    connector_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 44).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || connector_handle == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_QUERY_CONNECTOR_DYNAMIC_DATA` (`cmd = 4`, 20 bytes).
+pub const fn validate_query_connector_dynamic_data(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    connector_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 20).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || connector_handle == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_QUERY_DPY_STATIC_DATA` (`cmd = 5`, 92 bytes).
+pub const fn validate_query_dpy_static_data(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    dpy_id: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 92).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || dpy_id == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA` (`cmd = 6`, 37,160 bytes).
+pub const fn validate_query_dpy_dynamic_data(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    dpy_id: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 37_160).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || dpy_id == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_VALIDATE_MODE_INDEX` (`cmd = 7`, 720 bytes).
+pub const fn validate_mode_index(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    dpy_id: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 720).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || dpy_id == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_VALIDATE_MODE` (`cmd = 8`, 640 bytes).
+pub const fn validate_mode(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    dpy_id: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 640).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || dpy_id == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_MODE` (`cmd = 9`, 171,936 bytes).
+pub const fn validate_set_mode(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    requested_disps_bitmask: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 171_936).is_err()
+        || device_handle == 0
+        || requested_disps_bitmask == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_FLIP` (`cmd = 15`, 3,112 bytes).
+pub const fn validate_flip(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 3_112).is_err() || device_handle == 0 || disp_handle == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates exact 580.178.04 `NVKMS_IOCTL_FLIP` (`cmd = 15`, 3,112 bytes, REA `_nv000399kms`):
+/// `+0x00 deviceHandle`, `+0x08 pFlipHead`, `+0x10 numFlipHeads`, `+0x14 commit`.
+pub const fn validate_flip_580(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    p_flip_head: u64,
+    num_flip_heads: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 3_112).is_err()
+        || device_handle == 0
+        || p_flip_head == 0
+        || num_flip_heads == 0
+        || num_flip_heads > (MAX_HEADS_PER_DISP * 8)
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_DPY_ATTRIBUTE` (`cmd = 22`, 32 bytes).
+pub const fn validate_set_dpy_attribute(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    dpy_id: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 32).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || dpy_id == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GET_DPY_ATTRIBUTE` (`cmd = 23`, 24 bytes).
+pub const fn validate_get_dpy_attribute(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    dpy_id: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 24).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || dpy_id == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GET_DPY_ATTRIBUTE_VALID_VALUES` (`cmd = 24`, 40 bytes).
+pub const fn validate_get_dpy_attribute_valid_values(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    dpy_id: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 40).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || dpy_id == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_DISP_ATTRIBUTE` (`cmd = 25`, 32 bytes).
+pub const fn validate_set_disp_attribute(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 32).is_err() || device_handle == 0 || disp_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GET_DISP_ATTRIBUTE` (`cmd = 26`, 24 bytes).
+pub const fn validate_get_disp_attribute(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 24).is_err() || device_handle == 0 || disp_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GET_DISP_ATTRIBUTE_VALID_VALUES` (`cmd = 27`, 40 bytes).
+pub const fn validate_get_disp_attribute_valid_values(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 40).is_err() || device_handle == 0 || disp_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_FRAMELOCK_ATTRIBUTE` (`cmd = 29`, 24 bytes).
+pub const fn validate_set_framelock_attribute(
+    address: u64,
+    size: u32,
+    framelock_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 24).is_err() || framelock_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GET_FRAMELOCK_ATTRIBUTE` (`cmd = 30`, 16 bytes).
+pub const fn validate_get_framelock_attribute(
+    address: u64,
+    size: u32,
+    framelock_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 16).is_err() || framelock_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GET_FRAMELOCK_ATTRIBUTE_VALID_VALUES` (`cmd = 31`, 32 bytes).
+pub const fn validate_get_framelock_attribute_valid_values(
+    address: u64,
+    size: u32,
+    framelock_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 32).is_err() || framelock_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_CLEAR_UNICAST_EVENT` (`cmd = 34`, 8 bytes).
+pub const fn validate_clear_unicast_event(
+    address: u64,
+    size: u32,
+    event_fd: i32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 8).is_err() || event_fd < 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GET_3DVISION_DONGLE_PARAM_BYTES` (`cmd = 35`, 32 bytes).
+pub const fn validate_get_3dvision_dongle_param_bytes(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 32).is_err() || device_handle == 0 || disp_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_3DVISION_AEGIS_PARAMS` (`cmd = 36`, 24 bytes).
+pub const fn validate_set_3dvision_aegis_params(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 24).is_err() || device_handle == 0 || disp_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_LAYER_POSITION` (`cmd = 37`, 1,196 bytes).
+pub const fn validate_set_layer_position(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 1_196).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_REGISTER_DEFERRED_REQUEST_FIFO` (`cmd = 44`, 12 bytes).
+pub const fn validate_register_deferred_request_fifo(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    surface_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 12).is_err() || device_handle == 0 || surface_handle == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_UNREGISTER_DEFERRED_REQUEST_FIFO` (`cmd = 45`, 12 bytes).
+pub const fn validate_unregister_deferred_request_fifo(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    fifo_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 12).is_err() || device_handle == 0 || fifo_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GRANT_SWAP_GROUP` (`cmd = 51`, 16 bytes).
+pub const fn validate_grant_swap_group(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    swap_group_handle: u32,
+    fd: i32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 16).is_err()
+        || device_handle == 0
+        || swap_group_handle == 0
+        || fd < 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_ACQUIRE_SWAP_GROUP` (`cmd = 52`, 12 bytes).
+pub const fn validate_acquire_swap_group(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    fd: i32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 12).is_err() || device_handle == 0 || fd < 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_RELEASE_SWAP_GROUP` (`cmd = 53`, 12 bytes).
+pub const fn validate_release_swap_group(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    swap_group_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 12).is_err()
+        || device_handle == 0
+        || swap_group_handle == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SWITCH_MUX` (`cmd = 54`, 24 bytes).
+pub const fn validate_switch_mux(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 24).is_err() || device_handle == 0 || disp_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_GET_MUX_STATE` (`cmd = 55`, 16 bytes).
+pub const fn validate_get_mux_state(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 16).is_err() || device_handle == 0 || disp_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_FLIPLOCK_GROUP` (`cmd = 59`, 20 bytes).
+pub const fn validate_set_fliplock_group(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 20).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL` (`cmd = 60`, 328 bytes).
+pub const fn validate_enable_vblank_sem_control(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 328).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL` (`cmd = 61`, 32 bytes).
+pub const fn validate_disable_vblank_sem_control(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+    head: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 32).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || head >= MAX_HEADS_PER_DISP
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS` (`cmd = 62`, 16 bytes).
+pub const fn validate_accel_vblank_sem_controls(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    disp_handle: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 16).is_err() || device_handle == 0 || disp_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_580_CMD_63` (`cmd = 63`, 16 bytes).
+pub const fn validate_580_cmd_63(address: u64, size: u32, device_handle: u32) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 16).is_err() || device_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_580_CMD_64` (`cmd = 64`, 12 bytes).
+pub const fn validate_580_cmd_64(address: u64, size: u32, device_handle: u32) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 12).is_err() || device_handle == 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,5 +2018,502 @@ mod tests {
         reg.release_file(99);
         assert_eq!(reg.pop_reaped_backing(), 0xdead_beef);
         assert_eq!(reg.pop_reaped_backing(), 0);
+    }
+
+    #[test]
+    fn test_set_cursor_image() {
+        assert_eq!(validate_set_cursor_image(0x1000, 52, 1, 1, 0), Ok(()));
+        assert_eq!(validate_set_cursor_image(0x1000, 52, 1, 1, 7), Ok(()));
+        assert_eq!(validate_set_cursor_image(0, 52, 1, 1, 0), Err(EINVAL));
+        assert_eq!(validate_set_cursor_image(0x1000, 48, 1, 1, 0), Err(EINVAL));
+        assert_eq!(validate_set_cursor_image(0x1000, 52, 0, 1, 0), Err(EINVAL));
+        assert_eq!(validate_set_cursor_image(0x1000, 52, 1, 0, 0), Err(EINVAL));
+        assert_eq!(validate_set_cursor_image(0x1000, 52, 1, 1, 8), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_move_cursor() {
+        assert_eq!(validate_move_cursor(0x1000, 20, 1, 1, 0), Ok(()));
+        assert_eq!(validate_move_cursor(0x1000, 16, 1, 1, 0), Err(EINVAL));
+        assert_eq!(validate_move_cursor(0x1000, 20, 1, 0, 0), Err(EINVAL));
+        assert_eq!(validate_move_cursor(0x1000, 20, 1, 1, 8), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_set_lut() {
+        assert_eq!(validate_set_lut(0x1000, 72, 1, 1, 0), Ok(()));
+        assert_eq!(validate_set_lut(0x1000, 68, 1, 1, 0), Err(EINVAL));
+        assert_eq!(validate_set_lut(0x1000, 72, 0, 1, 0), Err(EINVAL));
+        assert_eq!(validate_set_lut(0x1000, 72, 1, 1, 8), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_check_lut_notifier() {
+        assert_eq!(validate_check_lut_notifier(0x1000, 20, 1, 1, 0), Ok(()));
+        assert_eq!(
+            validate_check_lut_notifier(0x1000, 24, 1, 1, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_check_lut_notifier(0x1000, 20, 1, 0, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_check_lut_notifier(0x1000, 20, 1, 1, 8),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_idle_base_channel() {
+        assert_eq!(validate_idle_base_channel(0x1000, 36, 1, 1, 0x1), Ok(()));
+        assert_eq!(
+            validate_idle_base_channel(0x1000, 36, 1, 1, 0x100),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_idle_base_channel(0x1000, 32, 1, 1, 0x1),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_idle_base_channel(0x1000, 36, 0, 1, 0x1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_declare_dynamic_dpy_interest() {
+        assert_eq!(
+            validate_declare_dynamic_dpy_interest(0x1000, 20, 1, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_declare_dynamic_dpy_interest(0x1000, 20, 1, 1, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_declare_dynamic_dpy_interest(0x1000, 16, 1, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_grant_permissions() {
+        assert_eq!(validate_grant_permissions(0x1000, 144, 1, 3, 1), Ok(()));
+        assert_eq!(validate_grant_permissions(0x1000, 144, 1, 3, 3), Ok(()));
+        assert_eq!(
+            validate_grant_permissions(0x1000, 144, 1, -1, 1),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_grant_permissions(0x1000, 144, 1, 3, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_grant_permissions(0x1000, 144, 1, 3, 4),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_grant_permissions(0x1000, 140, 1, 3, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_acquire_permissions() {
+        assert_eq!(validate_acquire_permissions(0x1000, 140, 1, 3), Ok(()));
+        assert_eq!(
+            validate_acquire_permissions(0x1000, 140, 1, -1),
+            Err(EINVAL)
+        );
+        assert_eq!(validate_acquire_permissions(0x1000, 144, 1, 3), Err(EINVAL));
+        assert_eq!(validate_acquire_permissions(0x1000, 140, 0, 3), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_revoke_permissions() {
+        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0x02), Ok(()));
+        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0x0e), Ok(()));
+        // typeMask == 0 selects explicit NvKmsPermissions record revocation.
+        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0), Ok(()));
+        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 1), Err(EINVAL));
+        assert_eq!(
+            validate_revoke_permissions(0x1000, 144, 1, 0x10),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_revoke_permissions(0x1000, 140, 1, 0x02),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_query_dpy_crc32() {
+        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 0), Ok(()));
+        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 3), Ok(()));
+        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 4), Err(EINVAL));
+        assert_eq!(validate_query_dpy_crc32(0x1000, 32, 1, 1, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_join_swap_group() {
+        assert_eq!(validate_join_swap_group(0x1000, 2568, 1, 1), Ok(()));
+        assert_eq!(validate_join_swap_group(0x1000, 2568, 1, 0), Err(EINVAL));
+        assert_eq!(validate_join_swap_group(0x1000, 2560, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_leave_swap_group() {
+        assert_eq!(validate_leave_swap_group(0x1000, 1032, 1, 1), Ok(()));
+        assert_eq!(validate_leave_swap_group(0x1000, 1032, 0, 1), Err(EINVAL));
+        assert_eq!(validate_leave_swap_group(0x1000, 1024, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_set_swap_group_clip_list() {
+        assert_eq!(
+            validate_set_swap_group_clip_list(0x1000, 32, 1, 1, 4),
+            Ok(())
+        );
+        assert_eq!(
+            validate_set_swap_group_clip_list(0x1000, 32, 1, 1, 4097),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_set_swap_group_clip_list(0x1000, 28, 1, 1, 4),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_enable_vblank_sync_object() {
+        assert_eq!(
+            validate_enable_vblank_sync_object(0x1000, 12, 1, 1, 0),
+            Ok(())
+        );
+        assert_eq!(
+            validate_enable_vblank_sync_object(0x1000, 12, 1, 1, 8),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_enable_vblank_sync_object(0x1000, 16, 1, 1, 0),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_disable_vblank_sync_object() {
+        assert_eq!(
+            validate_disable_vblank_sync_object(0x1000, 20, 1, 1, 0),
+            Ok(())
+        );
+        assert_eq!(
+            validate_disable_vblank_sync_object(0x1000, 20, 1, 0, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_disable_vblank_sync_object(0x1000, 16, 1, 1, 0),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_notify_vblank() {
+        assert_eq!(validate_notify_vblank(0x1000, 20, 1, 1, 0), Ok(()));
+        assert_eq!(validate_notify_vblank(0x1000, 20, 0, 1, 0), Err(EINVAL));
+        assert_eq!(validate_notify_vblank(0x1000, 20, 1, 1, 8), Err(EINVAL));
+        assert_eq!(validate_notify_vblank(0x1000, 16, 1, 1, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_query_connector_static_data() {
+        assert_eq!(
+            validate_query_connector_static_data(0x1000, 44, 1, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_query_connector_static_data(0x1000, 44, 1, 1, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_query_connector_static_data(0x1000, 40, 1, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_query_connector_dynamic_data() {
+        assert_eq!(
+            validate_query_connector_dynamic_data(0x1000, 20, 1, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_query_connector_dynamic_data(0x1000, 20, 1, 0, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_query_dpy_static_data() {
+        assert_eq!(validate_query_dpy_static_data(0x1000, 92, 1, 1, 1), Ok(()));
+        assert_eq!(
+            validate_query_dpy_static_data(0x1000, 88, 1, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_query_dpy_dynamic_data() {
+        assert_eq!(
+            validate_query_dpy_dynamic_data(0x1000, 37_160, 1, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_query_dpy_dynamic_data(0x1000, 37_156, 1, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_validate_mode_index() {
+        assert_eq!(validate_mode_index(0x1000, 720, 1, 1, 1), Ok(()));
+        assert_eq!(validate_mode_index(0x1000, 716, 1, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_validate_mode() {
+        assert_eq!(validate_mode(0x1000, 640, 1, 1, 1), Ok(()));
+        assert_eq!(validate_mode(0x1000, 636, 1, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_set_mode() {
+        assert_eq!(validate_set_mode(0x1000, 171_936, 1, 1), Ok(()));
+        assert_eq!(validate_set_mode(0x1000, 171_936, 1, 0), Err(EINVAL));
+        assert_eq!(validate_set_mode(0x1000, 171_932, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_flip() {
+        assert_eq!(validate_flip(0x1000, 3_112, 1, 1), Ok(()));
+        assert_eq!(validate_flip(0x1000, 3_112, 1, 0), Err(EINVAL));
+        assert_eq!(validate_flip(0x1000, 3_108, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_set_dpy_attribute() {
+        assert_eq!(validate_set_dpy_attribute(0x1000, 32, 1, 1, 1), Ok(()));
+        assert_eq!(validate_set_dpy_attribute(0x1000, 28, 1, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_get_dpy_attribute() {
+        assert_eq!(validate_get_dpy_attribute(0x1000, 24, 1, 1, 1), Ok(()));
+        assert_eq!(validate_get_dpy_attribute(0x1000, 20, 1, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_get_dpy_attribute_valid_values() {
+        assert_eq!(
+            validate_get_dpy_attribute_valid_values(0x1000, 40, 1, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_get_dpy_attribute_valid_values(0x1000, 36, 1, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_set_disp_attribute() {
+        assert_eq!(validate_set_disp_attribute(0x1000, 32, 1, 1), Ok(()));
+        assert_eq!(validate_set_disp_attribute(0x1000, 28, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_get_disp_attribute() {
+        assert_eq!(validate_get_disp_attribute(0x1000, 24, 1, 1), Ok(()));
+        assert_eq!(validate_get_disp_attribute(0x1000, 20, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_get_disp_attribute_valid_values() {
+        assert_eq!(
+            validate_get_disp_attribute_valid_values(0x1000, 40, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_get_disp_attribute_valid_values(0x1000, 36, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_set_framelock_attribute() {
+        assert_eq!(validate_set_framelock_attribute(0x1000, 24, 1), Ok(()));
+        assert_eq!(validate_set_framelock_attribute(0x1000, 24, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_get_framelock_attribute() {
+        assert_eq!(validate_get_framelock_attribute(0x1000, 16, 1), Ok(()));
+        assert_eq!(validate_get_framelock_attribute(0x1000, 16, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_get_framelock_attribute_valid_values() {
+        assert_eq!(
+            validate_get_framelock_attribute_valid_values(0x1000, 32, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_get_framelock_attribute_valid_values(0x1000, 32, 0),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_clear_unicast_event() {
+        assert_eq!(validate_clear_unicast_event(0x1000, 8, 3), Ok(()));
+        assert_eq!(validate_clear_unicast_event(0x1000, 8, -1), Err(EINVAL));
+        assert_eq!(validate_clear_unicast_event(0x1000, 4, 3), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_get_3dvision_dongle_param_bytes() {
+        assert_eq!(
+            validate_get_3dvision_dongle_param_bytes(0x1000, 32, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_get_3dvision_dongle_param_bytes(0x1000, 28, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_set_3dvision_aegis_params() {
+        assert_eq!(validate_set_3dvision_aegis_params(0x1000, 24, 1, 1), Ok(()));
+        assert_eq!(
+            validate_set_3dvision_aegis_params(0x1000, 20, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_set_layer_position() {
+        assert_eq!(validate_set_layer_position(0x1000, 1_196, 1, 1, 0), Ok(()));
+        assert_eq!(
+            validate_set_layer_position(0x1000, 1_196, 1, 1, 8),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_register_deferred_request_fifo() {
+        assert_eq!(
+            validate_register_deferred_request_fifo(0x1000, 12, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_register_deferred_request_fifo(0x1000, 12, 1, 0),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_unregister_deferred_request_fifo() {
+        assert_eq!(
+            validate_unregister_deferred_request_fifo(0x1000, 12, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_unregister_deferred_request_fifo(0x1000, 12, 0, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_grant_swap_group() {
+        assert_eq!(validate_grant_swap_group(0x1000, 16, 1, 1, 3), Ok(()));
+        assert_eq!(validate_grant_swap_group(0x1000, 16, 1, 1, -1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_acquire_swap_group() {
+        assert_eq!(validate_acquire_swap_group(0x1000, 12, 1, 3), Ok(()));
+        assert_eq!(validate_acquire_swap_group(0x1000, 12, 1, -1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_release_swap_group() {
+        assert_eq!(validate_release_swap_group(0x1000, 12, 1, 1), Ok(()));
+        assert_eq!(validate_release_swap_group(0x1000, 12, 1, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_switch_mux() {
+        assert_eq!(validate_switch_mux(0x1000, 24, 1, 1), Ok(()));
+        assert_eq!(validate_switch_mux(0x1000, 20, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_get_mux_state() {
+        assert_eq!(validate_get_mux_state(0x1000, 16, 1, 1), Ok(()));
+        assert_eq!(validate_get_mux_state(0x1000, 12, 1, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_set_fliplock_group() {
+        assert_eq!(validate_set_fliplock_group(0x1000, 20, 1, 1, 0), Ok(()));
+        assert_eq!(
+            validate_set_fliplock_group(0x1000, 20, 1, 1, 8),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_enable_vblank_sem_control() {
+        assert_eq!(
+            validate_enable_vblank_sem_control(0x1000, 328, 1, 1, 0),
+            Ok(())
+        );
+        assert_eq!(
+            validate_enable_vblank_sem_control(0x1000, 324, 1, 1, 0),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_disable_vblank_sem_control() {
+        assert_eq!(
+            validate_disable_vblank_sem_control(0x1000, 32, 1, 1, 0),
+            Ok(())
+        );
+        assert_eq!(
+            validate_disable_vblank_sem_control(0x1000, 28, 1, 1, 0),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_accel_vblank_sem_controls() {
+        assert_eq!(validate_accel_vblank_sem_controls(0x1000, 16, 1, 1), Ok(()));
+        assert_eq!(
+            validate_accel_vblank_sem_controls(0x1000, 12, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn test_580_cmd_63() {
+        assert_eq!(validate_580_cmd_63(0x1000, 16, 1), Ok(()));
+        assert_eq!(validate_580_cmd_63(0x1000, 16, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_580_cmd_64() {
+        assert_eq!(validate_580_cmd_64(0x1000, 12, 1), Ok(()));
+        assert_eq!(validate_580_cmd_64(0x1000, 12, 0), Err(EINVAL));
     }
 }

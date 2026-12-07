@@ -149,6 +149,17 @@ class TestNvNice(unittest.TestCase):
         self.assertEqual(writes, [(nv_nice.DEFAULT_PROC_PATH, "pid 5556 10")])
         self.assertEqual(execs, [("python3", ["python3", "train.py"])])
 
+    def test_invalid_policy_batch_does_not_write(self) -> None:
+        for invalid in (
+            ["--policy", "preempt=2"],
+            ["--desktop-comm", "add", "name with space"],
+        ):
+            with self.subTest(invalid=invalid):
+                write = mock.Mock()
+                with self.assertRaises(ValueError):
+                    nv_nice.run(["--policy", "auto=0", *invalid, "--sync"], write_fn=write)
+                write.assert_not_called()
+
     def test_policy_and_desktop_comm(self) -> None:
         writes = []
         rc = nv_nice.run(

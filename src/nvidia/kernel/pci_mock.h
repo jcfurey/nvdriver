@@ -41,7 +41,12 @@ typedef uint64_t resource_size_t;
 #define NV_RS_IS_ENABLED_1(x) NV_RS_IS_ENABLED_2(NV_RS_ARG_PLACEHOLDER_##x)
 #define IS_ENABLED(option) NV_RS_IS_ENABLED_1(option)
 #endif
+static unsigned int fixture_pci_module_refs;
+#define THIS_MODULE NULL
+#define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
+#define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)
 struct mutex {int placeholder;};
+#define DEFINE_MUTEX(name) struct mutex name = {0}
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}
@@ -57,7 +62,11 @@ struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask,stream;};
+struct device {u64 mask,stream;bool locked;};
+static inline bool device_trylock(struct device *d)
+{ if (d->locked) return false; d->locked = true; return true; }
+static inline void device_unlock(struct device *d)
+{ assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource {struct resource *child; resource_size_t start,len; unsigned long flags;};

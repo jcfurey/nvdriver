@@ -375,21 +375,24 @@ def run(
 
     # Policy / desktop_comm / sync commands
     if args.policy or args.desktop_comm or args.sync:
+        commands = []
         for item in args.policy:
             if "=" not in item:
                 raise ValueError(f"expected key=0|1, got {item!r}")
             k, v = item.split("=", 1)
             if k not in ("auto", "desktop_boost", "preempt") or v not in ("0", "1"):
                 raise ValueError(f"invalid policy setting: {item!r}")
-            _proc_write(write_fn, args.proc_file, f"{k} {v}")
+            commands.append(f"{k} {v}")
         if args.desktop_comm:
             op, name = args.desktop_comm
             if op not in ("add", "del") or not name:
                 raise ValueError("expected --desktop-comm add|del <NAME>")
             validate_desktop_comm_name(name)
-            _proc_write(write_fn, args.proc_file, f"desktop_comm {op} {name}")
+            commands.append(f"desktop_comm {op} {name}")
         if args.sync:
-            _proc_write(write_fn, args.proc_file, "sync")
+            commands.append("sync")
+        for command in commands:
+            _proc_write(write_fn, args.proc_file, command)
         if not (args.pid or args.pgid or rest or args.list or args.json):
             return 0
 

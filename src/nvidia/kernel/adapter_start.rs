@@ -6,21 +6,23 @@ use crate::{
     gpu_registry, gr_bringup,
     hypervisor::BuildProduct,
     irq::ColdRegistration,
-    nvdec_bringup,
-    pci::{PmuStartup, PmuStartupOwner},
-    pmu_bringup, runtime_threads,
+    nvdec_bringup, pmu_bringup, runtime_threads,
     scheduling::{Diagnostics, ThreadServices},
     thread_state, timeout_runtime,
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     bringup::ExecutedStatus,
-    bus_stage, mc_load, mc_reset, pmu_sequence, pmu_wait,
+    bus_stage, mc_load, mc_reset,
     stage::{self, Nv033863Record, Sanity},
     thread_timeout::Node,
-    timeout,
     timer::init as timer_init,
 };
+// used only by the codegen audit's PMU wrappers (see `PmuWaitError`)
+#[cfg(feature = "codegen_audit")]
+use crate::pci::{PmuStartup, PmuStartupOwner};
+#[cfg(feature = "codegen_audit")]
+use nv_rs_core::gpu::{pmu_sequence, pmu_wait, timeout};
 use nv_rs_core::mmu::{bar2_setup, placement, pramin};
 
 unsafe extern "C" {
@@ -30,7 +32,9 @@ unsafe extern "C" {
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
+    fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    fn nv_rs_open_trace_enabled() -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -257,6 +261,7 @@ impl mc_load::Io for McRegisters<'_> {
 /// Note codes logged by the first-open hardware bring-up stages.
 const NOTE_MC_RESET: u32 = 0x4d43_0003;
 const NOTE_MC_RESET_ENABLE: u32 = 0x4d43_0004;
+const NOTE_CE_PREBOND: u32 = 0x5343_0002;
 const NOTE_RESET_DIAGNOSTIC: u32 = 0x4d43_00d0;
 const NOTE_MC_LOAD: u32 = 0x4d43_0001;
 /// The PMC enable word or the bus interrupt mask could not be written back
@@ -1220,6 +1225,13 @@ impl<'a> StageOwner<'a> {
             }
         };
         self.saved_regs = Some((saved, saved_bus_mask));
+        if self.level >= 3
+            && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() }
+            && nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard)
+        {
+            // CEs were left disabled with another PCE2LCE map (warm handoff from stock, #134).
+            unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) };
+        }
         if self.level >= 3 {
             let mut state = mc_reset::State {
                 gpu_96c: 0,
@@ -1716,7 +1728,6 @@ fn run_legacy_acr_hs_falcon(
 
     unsafe extern "C" {
         fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
-        fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
     }
 
     let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
@@ -1867,31 +1878,29 @@ fn run_legacy_acr_hs_falcon(
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
-/// returning the last read value (if any).
+/// returning the last read value (if any). A poll that reads a lost BAR0 or never
+/// matches reports `-5` (`-EIO`) / `-110` (`-ETIMEDOUT`) instead of continuing
+/// silently with a stale readback.
 #[inline(never)]
 fn exec_legacy_mmio_ops(
     guard: &mut LockedGpuRegisters,
     ops: &[nv_rs_core::gpu::legacy_hal::MmioOp],
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::legacy_hal::MmioOp;
-    let mut last_read = 0u32;
-    for &op in ops {
-        match op {
-            MmioOp::Write32 { reg, val } => guard.write(reg, val)?,
-            MmioOp::Read32 { reg } => last_read = guard.read(reg)?,
-            MmioOp::Poll32 { reg, mask, expect } => {
-                for _ in 0..10_000 {
-                    let v = guard.read(reg)?;
-                    last_read = v;
-                    if (v & mask) == expect {
-                        break;
-                    }
-                    unsafe { nv_rs_os_busy_us(1) };
-                }
-            }
-        }
-    }
-    Ok(last_read)
+    nv_rs_core::gpu::legacy_hal::pre_gsp_boot::exec_mmio_ops(
+        |op| match op {
+            MmioOp::Write32 { reg, val } => guard.write(reg, val).map(|()| 0),
+            MmioOp::Read32 { reg } => guard.read(reg),
+            MmioOp::Poll32 { .. } => Err(-22),
+        },
+        ops,
+        || unsafe { nv_rs_os_busy_us(1) },
+    )
+    .map_err(|error| match error {
+        nv_rs_core::gpu::legacy_hal::pre_gsp_boot::ExecError::Register(errno) => errno,
+        nv_rs_core::gpu::legacy_hal::pre_gsp_boot::ExecError::BusLost => -5,
+        nv_rs_core::gpu::legacy_hal::pre_gsp_boot::ExecError::Timeout => -110,
+    })
 }
 
 /// Live pre-GSP bring-up for Maxwell (`GM107`–`GM206`) and Pascal (`GP100`–`GP108`),
@@ -2258,13 +2267,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
         }
         let _ = nv_rs_pci_bus_master(pci, true);
+        open_trace_note(pci, 0x06);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
     }
     if level == 0 {
         return Err(-95);
     }
-
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
@@ -2280,20 +2289,73 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
-    // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
+    // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
+    //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
     let family = if profile.id.is_pascal() {
         nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
-    } else if profile.hal_index <= 1 {
+    } else if profile.id.is_maxwell_gen1() {
+        // GM107/GM108 (HAL 0x18/0x19) take `_nv043986rm`; `hal_index <= 1` never matched (#245).
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
-    let probed_vram_bytes =
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok());
-    let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
-    let vram_bytes =
-        nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
+    #[cfg(nv_rs_edu_guest)]
+    let posted_vram = None;
+    #[cfg(not(nv_rs_edu_guest))]
+    let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
+    } else {
+        None
+    };
+    let probed_vram_bytes = posted_vram.or_else(|| {
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
+    });
+    // Capacity admission precedes every dependent hardware setup (PCIe and HBM
+    // restore/tune below): a cold GP100 with no physical probe fails here with
+    // -5 before any NEW obligation is created. Pre-existing retained state is
+    // not orphaned: a pending HBM/GDDR5X baseline stays owned by the lease and
+    // is retried on the next open, and the wrapper-owned flush page is retired
+    // or retained by its own path - this early return does not claim complete
+    // initial hardware quiescence. The configured vram_limit_mb clamp is
+    // applied after admission, so a probed board with a small administrative
+    // limit stays admitted and is clamped, never rejected.
+    let probed = probed_vram_bytes.is_some();
+    let vram_bytes = match nv_rs_core::mmu::vram::legacy_runtime_capacity(
+        profile.id,
+        probed,
+        probed_vram_bytes.unwrap_or(0),
+        effective_vram_limit_mb(pci),
+    ) {
+        Some(bytes) => bytes,
+        None => {
+            // No NEW obligation exists yet, but a retained HBM baseline from
+            // an earlier session still belongs to this board: attempt its
+            // restore so repeated failed opens cannot leave it dangling.
+            // Tuning and initialization stay refused.
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+                if let Some(pending) = lease.gp100_hbm_baseline() {
+                    if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
+                        lease.clear_gp100_hbm_baseline();
+                    }
+                }
+            }
+            return Err(-5);
+        }
+    };
+    // USERD-BAR1 eligibility keeps the base semantics for every legacy chip
+    // (physically probed and clamped to at least 256 MiB); it is deliberately
+    // independent of the GP100 admission gate above.
+    // USERD eligibility uses the base pre-promotion computation: the
+    // probed value (or the absent-probe fallback) clamped by the limit.
+    // A small measured probe must NOT be promoted by the RM fallback when
+    // deciding whether USERD BAR1 setup may run.
+    let eligible_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(
+        probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024),
+        effective_vram_limit_mb(pci),
+    );
+    let userd_eligible =
+        nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
@@ -2465,7 +2527,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 profile,
                 main_ctx_size,
                 vram_bytes,
-                probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+                userd_eligible,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
@@ -2840,6 +2902,15 @@ unsafe fn resolve_bringup_mode() -> (bool, u32) {
     (runtime, level)
 }
 
+/// Emit an open-path trace step (note `0x4c4700f0`) when the `open_trace`
+/// module parameter is enabled. Used to time the sequence between the
+/// device-node open and the first legacy bring-up note.
+fn open_trace_note(pci: *mut core::ffi::c_void, step: u32) {
+    if unsafe { nv_rs_open_trace_enabled() } != 0 {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00f0, step) };
+    }
+}
+
 /// # Safety
 /// A published owner serializes device-node access against destruction of
 /// the key storage. This entry runs in sleepable VFS context.
@@ -2854,12 +2925,15 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
         let result: Result<(), i32> = (|| {
             let key = key.read();
             let lease = gpu_registry::acquire(key)?;
+            open_trace_note(lease.pci_token(), 0x02);
             lease.with_open_power(|| {
+                open_trace_note(lease.pci_token(), 0x03);
                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
                 // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
                 // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.
                 // - Volta (GV100) -> existing pre-GSP faithful first-open path (100% unchanged).
                 let boot = lease.boot()?;
+                open_trace_note(lease.pci_token(), 0x04);
                 let boot_id =
                     nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
                 #[cfg(not(nv_rs_edu_guest))]
@@ -2886,6 +2960,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 if let Some(legacy_profile) =
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
+                    open_trace_note(lease.pci_token(), 0x05);
                     let (runtime, level) = resolve_bringup_mode();
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
@@ -2946,7 +3021,14 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
     }
 }
 
+/// The PMU readiness wrappers below are the native-codegen audit's targets (`codegen_audit.rs`,
+/// `tools/check_native_codegen.py`): the module itself does not call them.
+#[cfg(feature = "codegen_audit")]
 #[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "the payloads are the cause, kept for `Debug`; the audit only compiles the wrappers"
+)]
 pub(crate) enum PmuWaitError {
     Device(device_software::Error),
     TimeoutAssociation(timeout_runtime::Error),
@@ -2957,6 +3039,7 @@ pub(crate) enum PmuWaitError {
 /// # Safety
 /// The caller owns the startup phase, same-GPU PMU lifecycle, IRQ dispatcher
 /// and any firmware storage. Providers must not reacquire the operation lock.
+#[cfg(feature = "codegen_audit")]
 pub(crate) unsafe fn wait_pmu_ready(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -2970,6 +3053,7 @@ pub(crate) unsafe fn wait_pmu_ready(
     }
 }
 
+#[cfg(feature = "codegen_audit")]
 unsafe fn pmu_timeout_data(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -2990,6 +3074,7 @@ unsafe fn pmu_timeout_data(
 /// # Safety
 /// The supplied startup owns the serialized services for this GPU for the
 /// duration of the wait. Its callbacks must not reacquire the GPU operation lock.
+#[cfg(feature = "codegen_audit")]
 pub(crate) unsafe fn wait_pmu_startup<O: PmuStartupOwner + ?Sized>(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -3008,6 +3093,7 @@ pub(crate) unsafe fn wait_pmu_startup<O: PmuStartupOwner + ?Sized>(
 /// # Safety
 /// Same GPU and serialization contract as the startup wait. The completion
 /// receiver must remain valid if the command remains in flight after an error.
+#[cfg(feature = "codegen_audit")]
 pub(crate) unsafe fn submit_pmu_sync<O: PmuStartupOwner + ?Sized>(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,

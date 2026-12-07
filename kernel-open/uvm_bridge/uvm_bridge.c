@@ -106,9 +106,12 @@ extern u32 nv_rs_uvm_iface_csl_decrypt(u64 csl_ctx, const u8 *input, u8 *output,
 extern u32 nv_rs_uvm_iface_get_p2p_caps(u64 dev_a, u64 dev_b, void *out_caps);
 extern u32 nv_rs_uvm_iface_csl_sign(u64 csl_ctx, const u8 *input, size_t len, u8 *auth_tag_out);
 /* R620 nvUvmInterface* extensions (5 new symbols). */
-extern u32 nv_rs_uvm_iface_access_bits_buf_alloc(u64 device, u64 *handle_out);
+extern u32 nv_rs_uvm_iface_access_bits_buf_alloc(u64 device, u64 *handle_out,
+						 u8 *dirty_out, u32 *granularity_out,
+						 u64 *enabled_mask_out);
 extern u32 nv_rs_uvm_iface_access_bits_buf_free(u64 device, u64 handle);
-extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 *count_out);
+extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 mode,
+						u64 *current_bits_out, u32 *count_out);
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 
@@ -1248,27 +1251,45 @@ NV_STATUS nvUvmInterfaceDisableAccessCntr(uvmGpuDeviceHandle device,
 EXPORT_SYMBOL(nvUvmInterfaceDisableAccessCntr);
 
 /*
- * Access-bits buffer interface (new in 620.73.04). Stock forwards to
- * rm_gpu_ops_access_bits_buffer_alloc/free/dump (seen: nv_uvm_interface.c).
- * The RM-side implementation is not in this tree and the feature targets
- * newer GPUs than GV100 (inferred), so report NV_ERR_NOT_SUPPORTED. Argument
- * validation order of the closed rm_gpu_ops_* is unverified (inferred).
+ * Access-bits buffer interface (R620 nv_gpu_ops.c:nvGpuOpsAccessBitsBufAlloc/Free/Dump).
+ * Wired to Rust UvmInterfaceRegistry NVC763 access-bits state machine (AGGREGATE/DIFF/CURRENT).
  */
 NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device,
 					   UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
 {
+	u64 handle = 0;
+	u8 dirty = 0;
+	u32 gran = 0;
+	NV_STATUS st;
+
 	if (!device || !pAccessBitsInfo)
 		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
+	pAccessBitsInfo->accessBitsBufferHandle = 0;
+	st = nv_rs_uvm_iface_access_bits_buf_alloc(h2u(device), &handle,
+						   &dirty, &gran,
+						   pAccessBitsInfo->enabledMask);
+	if (st != NV_OK)
+		return st;
+	pAccessBitsInfo->accessBitsBufferHandle = (NvHandle)handle;
+	pAccessBitsInfo->bDirtyBits = dirty;
+	pAccessBitsInfo->granularity = gran;
+	memset(pAccessBitsInfo->currentBits, 0, sizeof(pAccessBitsInfo->currentBits));
+	return NV_OK;
 }
 EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufAlloc);
 
 NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device,
 					  UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
 {
+	NV_STATUS st;
+
 	if (!device || !pAccessBitsInfo)
 		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
+	st = nv_rs_uvm_iface_access_bits_buf_free(h2u(device),
+						  pAccessBitsInfo->accessBitsBufferHandle);
+	if (st == NV_OK)
+		pAccessBitsInfo->accessBitsBufferHandle = 0;
+	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufFree);
 
@@ -1278,7 +1299,11 @@ NV_STATUS nvUvmInterfaceAccessBitsDump(uvmGpuDeviceHandle device,
 {
 	if (!device || !pAccessBitsInfo || (unsigned int)mode > UVM_ACCESS_BITS_DUMP_MODE_CURRENT)
 		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
+	return nv_rs_uvm_iface_access_bits_buf_dump(h2u(device),
+						    pAccessBitsInfo->accessBitsBufferHandle,
+						    (u32)mode,
+						    pAccessBitsInfo->currentBits,
+						    NULL);
 }
 EXPORT_SYMBOL(nvUvmInterfaceAccessBitsDump);
 

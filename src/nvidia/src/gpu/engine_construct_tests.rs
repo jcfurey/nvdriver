@@ -10,11 +10,13 @@ use std::{collections::BTreeMap, string::String, vec::Vec};
 type Service<T> = Result<T, NvStatus>;
 
 /// The constructors' callees as the oracle's emulation answers them: the
-/// registry has no key, the vector and list initialisers succeed.
+/// registry has no key, the vector and list initialisers succeed, the OBJTMR
+/// spinlock is created.
 #[derive(Default)]
 struct Fixture {
     calls: Vec<String>,
     fail_vector: Option<u32>,
+    no_timer_lock: bool,
 }
 
 impl intr_init::Diagnostics for Fixture {
@@ -44,6 +46,18 @@ impl intr_init::ConstructServices for Fixture {
             .push(std::format!("list {offset:x} {node_size:x}"));
         Ok(())
     }
+}
+impl timer::construct::ConstructServices for Fixture {
+    fn timer_lock_create(&mut self) -> Service<bool> {
+        self.calls.push("timer lock".into());
+        Ok(!self.no_timer_lock)
+    }
+    fn timer_lock_unavailable(&mut self) {}
+    fn timer_event_create_24f8(&mut self) -> Service<NvStatus> {
+        self.calls.push("timer event".into());
+        Ok(NvStatus::OK)
+    }
+    fn timer_event_create_failed(&mut self, _status: NvStatus) {}
 }
 impl bus_stage::ConstructServices for Fixture {
     fn disable_fast_flush(&mut self) -> Service<Result<u32, NvStatus>> {
@@ -94,6 +108,85 @@ pub(in crate::gpu) fn constructed(live: &Live) -> Constructed {
         .unwrap()
 }
 
+/// Compares every pointer the OBJTMR constructor stores with the oracle's
+/// `construct-pointer` lines, and returns its other stores (and the byte
+/// +24b it tests) as bytes of the object. The list heads +250 and +258 are
+/// left out: they are compared as null or not through `timer_lists`.
+fn timer_construct_bytes(live: &Live, built: &Constructed) -> BTreeMap<(&'static str, u32), u8> {
+    use timer::construct::Value;
+    let pointer_lines: BTreeMap<u32, &str> = live
+        .construct_pointers
+        .iter()
+        .filter(|(object, _, _)| object == "OBJTMR")
+        .map(|(_, offset, target)| (*offset, target.as_str()))
+        .collect();
+    let mut bytes = BTreeMap::new();
+    bytes.insert(("OBJTMR", 0x24b), u8::from(built.timer_construct.tmr_24b));
+    let mut pointers = 0;
+    built.timer_construct.for_each_store(|offset, value| {
+        if let Some(target) = pointer_lines.get(&offset) {
+            let expected = match value {
+                Value::Quad(0) => String::from("null"),
+                Value::Object(at) => std::format!("+{at:x}"),
+                // `outside` shows only a non-null pointer outside OBJTMR,
+                // not that it is the lock _nv052744rm returned.
+                Value::Lock => String::from("outside"),
+                other => panic!("OBJTMR+{offset:x} {other:?} is not a pointer"),
+            };
+            assert_eq!(*target, expected, "OBJTMR+{offset:x}");
+            pointers += 1;
+            return;
+        }
+        let stored: Vec<u8> = match value {
+            Value::Byte(byte) => std::vec![byte],
+            Value::Quad(quad) => quad.to_le_bytes().to_vec(),
+            other => panic!("OBJTMR+{offset:x} {other:?} has no pointer line"),
+        };
+        if matches!(offset, 0x250 | 0x258) {
+            assert_eq!(value, Value::Quad(0));
+            return;
+        }
+        for (index, byte) in stored.into_iter().enumerate() {
+            assert!(bytes
+                .insert(("OBJTMR", offset + index as u32), byte)
+                .is_none());
+        }
+    });
+    // The +24f8 event is created only when +24b is set; on a GV100 it is
+    // not, and the pointer stays null.
+    assert_eq!(built.timer_construct.event_24f8, None);
+    assert_eq!(pointer_lines.get(&0x24f8), Some(&"null"));
+    assert_eq!(pointers + 1, pointer_lines.len());
+    bytes
+}
+
+#[test]
+#[ignore = "requires the engine live oracle"]
+fn the_timer_constructor_equals_the_object_the_original_constructs() {
+    let live = load();
+    let built = constructed(&live);
+    let bytes = timer_construct_bytes(&live, &built);
+    // +248 (4 bytes) and +24b overlap, so count bytes, not lines.
+    let mut compared = std::collections::BTreeSet::new();
+    for (object, offset, expected) in &live.construct {
+        if object != "OBJTMR" {
+            continue;
+        }
+        for (index, byte) in expected.iter().enumerate() {
+            let at = offset + index as u32;
+            if let Some(stated) = bytes.get(&("OBJTMR", at)) {
+                assert_eq!(stated, byte, "OBJTMR+{at:x}");
+                compared.insert(at);
+            }
+        }
+    }
+    // +24b, +251c, 8 bytes each of +2068, +2510 and +2520, and two bytes
+    // of each of the 96 alarm entries: every one is in the oracle.
+    assert_eq!(compared.len(), bytes.len());
+    assert_eq!(compared.len(), 1 + 1 + 3 * 8 + 2 * 96);
+    assert_eq!(live.construct_pointers.len(), 4 + 96 + 36);
+}
+
 #[test]
 #[ignore = "requires the engine live oracle"]
 fn every_field_equals_the_object_the_original_constructs() {
@@ -118,6 +211,10 @@ fn every_field_equals_the_object_the_original_constructs() {
     }
     bytes.insert(("Intr", 0x3f7), u8::from(built.intr_3f7));
     bytes.insert(("OBJTMR", 0x24e), u8::from(built.timer_24e));
+    // The OBJTMR constructor: the byte it tests, then every store it makes.
+    for (key, byte) in timer_construct_bytes(&live, &built) {
+        assert!(bytes.insert(key, byte).is_none(), "{}+{:x}", key.0, key.1);
+    }
     let mut compared = 0;
     let mut seen = Vec::new();
     for (object, offset, expected) in &live.construct {
@@ -197,8 +294,15 @@ fn the_constructors_run_in_creation_order_with_their_callees() {
     let built = gv100(&mut fixture, NO_FOREIGN).unwrap().unwrap();
     assert_eq!(
         fixture.calls,
-        ["vector 430 0 10", "list 15c0 28", "vector 15e8 0 8"]
+        [
+            "vector 430 0 10",
+            "list 15c0 28",
+            "vector 15e8 0 8",
+            "timer lock"
+        ]
     );
+    assert_eq!(built.timer_construct.retry_times_2510(), 3);
+    assert_eq!(built.timer_construct.event_24f8, None);
     assert_eq!(built.states.intr.intr_3f5, 1);
     assert_eq!(
         built.states.bus.bus_668,
@@ -225,6 +329,23 @@ fn a_declining_constructor_is_reported_and_is_not_a_state() {
             status: NvStatus(0x51),
         }
     );
+}
+
+#[test]
+fn a_timer_without_a_lock_declines_before_objbus() {
+    let mut fixture = Fixture {
+        no_timer_lock: true,
+        ..Fixture::default()
+    };
+    let declined = gv100(&mut fixture, NO_FOREIGN).unwrap().err().unwrap();
+    assert_eq!(
+        declined,
+        Declined {
+            class_id: crate::gpu::engine_bodies::OBJTMR,
+            status: NvStatus::INSUFFICIENT_RESOURCES,
+        }
+    );
+    assert_eq!(fixture.calls.last().map(String::as_str), Some("timer lock"));
 }
 
 #[test]

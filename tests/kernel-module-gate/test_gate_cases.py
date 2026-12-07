@@ -428,6 +428,35 @@ class KernelModuleGate(unittest.TestCase):
                     self.assertEqual(report["checks"]["no_naked_ret_under_rethunk"], hardened)
                     CASES_RUN.append(f"rethunk-{name}-{hardened}")
 
+    def test_rust_object_calls_to_memcpy_memset_memmove_are_refused(self):
+        # CLAUDE.md and AGENTS.md say the module check fails on these calls; it did not
+        # look for them. prepare_kernel_archive.py drops the compiler_builtins copies, so a lowered copy or
+        # fill in Rust would bind to the kernel's symbol and pass unnoticed. "defined" keeps a local
+        # definition beside the call: a builtin that survived the archive step is still a call. strlen is
+        # allowed on purpose (456fafd2 binds Rust's CStr calls to Linux's strlen), so it must stay green.
+        OUT.mkdir(parents=True, exist_ok=True)
+        for name, refused in (("memcpy", True), ("memset", True), ("memmove", True), ("strlen", False)):
+            for defined in (False, True):
+                with self.subTest(name=name, defined=defined):
+                    path = OUT / f"call-{name}-{'defined' if defined else 'undefined'}.o"
+                    source = ".text\n.globl caller\n.type caller, @function\ncaller:\n endbr64\n call " + name + "\n int3\n"
+                    if defined:
+                        source += f".globl {name}\n.type {name}, @function\n{name}:\n endbr64\n int3\n"
+                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    result = subprocess.run(
+                        [sys.executable, str(CHECKER), str(path), "--object-only"],
+                        capture_output=True, text=True, env=dict(os.environ, NV_RS_KERNEL_IBT="1"),
+                    )
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["checks"]["no_Rust_object_calls_to_memcpy_memset_memmove"], not refused)
+                    self.assertEqual(report["rust_object_calls_to_memcpy_memset_memmove"], [name] if refused else [])
+                    self.assertEqual(f"calls {name};" in result.stderr, refused)
+                    CASES_RUN.append(f"rust-call-{name}-{'defined' if defined else 'undefined'}")
+        with self.subTest(case="no-call-control"):
+            report = check(case_object("entry"))
+            self.assertTrue(report["checks"]["no_Rust_object_calls_to_memcpy_memset_memmove"])
+            CASES_RUN.append("rust-call-none")
+
     def test_rethunk_and_sls_static_mitigation_gates(self):
         # Synthetic case_object("entry") contains a naked `ret` without `int3`:
         # under NV_RS_KERNEL_RETHUNK=1 it must fail `no_naked_ret_under_rethunk`,

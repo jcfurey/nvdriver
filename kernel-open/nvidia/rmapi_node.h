@@ -4,6 +4,36 @@
 struct device;
 struct pci_dev;
 struct nv_rs_gpu_owner;
+
+/* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
+struct nv_rs_rmapi_gpu_desc {
+    struct device *dev;
+    u32 domain;
+    u8 bus;
+    u8 slot;
+    u8 function;
+    u16 vendor;
+    u16 device;
+    u16 subsystem_vendor;
+    u16 subsystem;
+    u8 revision;
+    u32 pci_class; /* pdev->class: base, sub, programming interface */
+    u32 irq;
+    u64 bar0;
+    u64 bar0_size;
+    u64 bar1;
+    u64 bar1_size;
+    u64 bar2;
+    u64 bar2_size;
+    u32 boot0;
+    u8 dma_bits;
+    /* PDB_PROP_GPU_PRIMARY_DEVICE: the boot VGA device or the GPU of a firmware framebuffer console
+     * (bit 0 of nv_rs_rmapi_gpu.reserved, the BOOT_MASTER bit of the GPU id info). */
+    u8 primary;
+    int (*read32)(void *cookie, u64 offset, u32 *value);
+    void (*release)(void *cookie);
+    void *cookie;
+};
 /* RM API nodes of the Rust driver: the control node /dev/nvidia-rs-rmapi-ctl and one device
  * node /dev/nvidia-rs-rmapi-gpu<minor> per listed GPU. They speak the escape protocol of the
  * original's nodes as far as the implementation notes say; they do not use the original's
@@ -22,12 +52,18 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0);
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
                                 int (*read32)(void *cookie, u64 offset, u32 *value),
                                 void (*release)(void *cookie), void *cookie);
+int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc);
+int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
+                                       int (*read32)(void *cookie, u64 offset, u32 *value),
+                                       void (*release)(void *cookie), void *cookie);
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
+void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
+unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw);

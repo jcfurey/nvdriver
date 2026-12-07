@@ -471,6 +471,37 @@ the 10.1.1.200 run above.
   `modprobe --dump-modversions` 287/287 on kernel 7.0.0-44). 10.1.1.200 and 10.1.1.122 were reset
   to upstream `afd40e8` with no local overrides and rebuilt from it.
 
+- **Both hosts on upstream HEAD `5879d3b3`, rebooted into it, verified 2026-12-04:** 10.1.1.200
+  (kernel 7.0.0-44, `nvidia_rs` srcversion `0CB7FFED2573DF873431A66`) and 10.1.1.122
+  (kernel 6.8.0-151, `2DC12B734A9D1C17698B253`) each boot with `nvidia_rs` + both bridges +
+  `nvidia_rs_drm` + `nvidia_rs_modeset` loaded, the GPU bound to `nvidia_rs`,
+  `nvdriver-devnodes.service` active with four `/dev/nvidia*` bind mounts, `238 nvidia-caps` in
+  `/proc/devices`, the capability files and the three `nvidia-caps/*-minors` index files matching
+  stock, and taint **12288** — no `TAINT_PROPRIETARY_MODULE` bit, i.e. stock `nvidia` never
+  loads. `nvidia-smi` succeeds on the first call on both; both run the user's Strata at ~31.6 GiB
+  with HTTP 200.
+- **The `b764024` (#472) "no devices" regression does not reproduce at HEAD.** On 10.1.1.122 it
+  was persistent there (five attempts over ~2 min: `nvidia-smi` *No devices were found*, torch
+  `Error 101: invalid device ordinal`), while `ca3d44e` — its direct parent — and `5879d3b3` both
+  enumerate fine. One residual: right after an install the *first* NVML call returned *No devices
+  were found* once and every later call worked; after the reboot the first call was already fine.
+- **New issue [nvdriver/nvdriver#528](https://github.com/nvdriver/nvdriver/issues/528):**
+  unloading `nvidia_rs_drm` and `nvidia_rs_modeset` leaves **4 module references** behind, so
+  `nvidia_rs` keeps refcount 4 with an empty `/sys/module/nvidia_rs/holders`, no process holding
+  any `/dev/nvidia-rs*` node, and `rmmod nvidia_rs` fails forever — only a reboot clears it.
+  Reproduced on both hosts at `5879d3b3`. Until it is fixed, do not unload those two modules on a
+  host where you still want to reload `nvidia_rs`. It became reachable because HEAD's install path
+  loads them; the leak itself was not bisected.
+- **The repository moved: `QuixiAI/nvdriver` → `nvdriver/nvdriver`** (`#520`). The `didiniao`
+  token is an outside collaborator with `pull` only: pushing needs the fork, and creating an
+  issue with `labels` fails with 403 — create it unlabelled.
+- **10.1.1.122 now unlocks the GV100 HBM clock too** (`v100_hbm_ndiv=82`, written live while
+  Strata sat at 98 % utilisation: `GV100 HBM2 clock unlocked: 877.5 MHz -> 1107.0 MHz (NDIV 65 ->
+  82, locked in 0 us)`, no interruption, HTTP stayed 200) and the option is persisted in
+  `/etc/modprobe.d/nvdriver.conf`. 10.1.1.200 carries
+  `options nvidia_rs runtime_engines=1 pci_target=* driver_version=580.196.07 v100_hbm_ndiv=82`;
+  10.1.1.122 needs no `driver_version` because its userspace is the reference 580.178.04.
+
 ## 4. State of the working tree (important)
 
 ### It validates again, with the channel slice parked (2026-11-24)

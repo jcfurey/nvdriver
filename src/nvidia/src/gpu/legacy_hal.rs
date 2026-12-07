@@ -1589,6 +1589,65 @@ pub mod pre_gsp_boot {
             },
         ]
     }
+
+    /// Poll iterations for `exec_mmio_ops`. Matches the kernel bring-up loops
+    /// (10_000 x 1 us); a poll that never matches must fail loudly, never
+    /// silently continue with the last observed value.
+    pub const MMIO_POLL_ITERATIONS: u32 = 10_000;
+
+    /// Failure classes for `exec_mmio_ops`. `Register` preserves the provider's
+    /// own error; `BusLost` is a `0xffff_ffff`/`0xbad*` BAR0 readback (device
+    /// gone or reset); `Timeout` means the poll exhausted `MMIO_POLL_ITERATIONS`
+    /// without matching.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ExecError<E> {
+        Register(E),
+        BusLost,
+        Timeout,
+    }
+
+    /// Executes a slice of `MmioOp` against a caller-owned register provider,
+    /// returning the last read value (if any). Polls are decomposed into plain
+    /// `Read32` operations, so the provider never receives `Poll32`. A poll
+    /// that reads a lost BAR0 (`0xffff_ffff` or `0xbad*_****`) or never reaches
+    /// its condition is an error instead of a silent success with a stale
+    /// readback.
+    pub fn exec_mmio_ops<E: Copy>(
+        mut apply: impl FnMut(MmioOp) -> Result<u32, E>,
+        ops: &[MmioOp],
+        mut delay_us: impl FnMut(),
+    ) -> Result<u32, ExecError<E>> {
+        let mut last_read = 0u32;
+        for &op in ops {
+            match op {
+                MmioOp::Write32 { .. } => {
+                    apply(op).map_err(ExecError::Register)?;
+                }
+                MmioOp::Read32 { .. } => {
+                    last_read = apply(op).map_err(ExecError::Register)?;
+                }
+                MmioOp::Poll32 { reg, mask, expect } => {
+                    let mut matched = false;
+                    for _ in 0..MMIO_POLL_ITERATIONS {
+                        let value = apply(MmioOp::Read32 { reg }).map_err(ExecError::Register)?;
+                        if value == u32::MAX || value >> 20 == 0xbad {
+                            return Err(ExecError::BusLost);
+                        }
+                        last_read = value;
+                        if value & mask == expect {
+                            matched = true;
+                            break;
+                        }
+                        delay_us();
+                    }
+                    if !matched {
+                        return Err(ExecError::Timeout);
+                    }
+                }
+            }
+        }
+        Ok(last_read)
+    }
 }
 
 /// Maxwell & Pascal FIFO Runlist (8-byte entries), CCSR (`0x800000`), and PBDMA/RAMFC
@@ -2452,6 +2511,102 @@ mod tests {
             fifo::encode_ramfc_userd_ptr(0x0000_0005_1234_5000, 9, 2),
             ((0x1234_5000u32) | 2, 5)
         );
+    }
+
+    #[test]
+    fn exec_mmio_ops_reports_poll_timeout_bus_loss_and_last_read() {
+        use super::MmioOp;
+        use pre_gsp_boot::{exec_mmio_ops, ExecError};
+
+        // Writes return their provider result; the executor returns the last read.
+        let ops = [
+            MmioOp::Write32 { reg: 1, val: 7 },
+            MmioOp::Read32 { reg: 2 },
+        ];
+        let mut reads = 0u32;
+        let result: Result<u32, ExecError<i32>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Write32 { reg, val } => {
+                    assert_eq!((reg, val), (1, 7));
+                    Ok(0)
+                }
+                MmioOp::Read32 { reg } => {
+                    reads += 1;
+                    Ok(reg + 100)
+                }
+                MmioOp::Poll32 { .. } => Err(-22),
+            },
+            &ops,
+            || {},
+        );
+        assert_eq!(result, Ok(102));
+        assert_eq!(reads, 1);
+
+        // A poll that never matches is a timeout, never a silent success.
+        let poll = [MmioOp::Poll32 {
+            reg: 0x10_0c80,
+            mask: 1 << 15,
+            expect: 0,
+        }];
+        let result: Result<u32, ExecError<()>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Read32 { .. } => Ok(1 << 15),
+                MmioOp::Write32 { .. } => Ok(0),
+                MmioOp::Poll32 { .. } => unreachable!(),
+            },
+            &poll,
+            || {},
+        );
+        assert_eq!(result, Err(ExecError::Timeout));
+
+        // A poll that observes a lost BAR0 (`0xffff_ffff`) fails immediately.
+        let result: Result<u32, ExecError<()>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Read32 { .. } => Ok(u32::MAX),
+                MmioOp::Write32 { .. } => Ok(0),
+                MmioOp::Poll32 { .. } => unreachable!(),
+            },
+            &poll,
+            || {},
+        );
+        assert_eq!(result, Err(ExecError::BusLost));
+
+        // `0xbad*` PRI error readbacks are also bus loss.
+        let result: Result<u32, ExecError<()>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Read32 { .. } => Ok(0xbad0_0001),
+                MmioOp::Write32 { .. } => Ok(0),
+                MmioOp::Poll32 { .. } => unreachable!(),
+            },
+            &poll,
+            || {},
+        );
+        assert_eq!(result, Err(ExecError::BusLost));
+
+        // A matching poll succeeds with the matched value as the last read.
+        let mut values = [1u32 << 15, 1 << 15, 0, 0x42].into_iter();
+        let result: Result<u32, ExecError<()>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Read32 { .. } => Ok(values.next().unwrap()),
+                MmioOp::Write32 { .. } => Ok(0),
+                MmioOp::Poll32 { .. } => unreachable!(),
+            },
+            &poll,
+            || {},
+        );
+        assert_eq!(result, Ok(0));
+
+        // Provider errors are preserved.
+        let result: Result<u32, ExecError<&str>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Read32 { .. } => Err("gone"),
+                MmioOp::Write32 { .. } => Ok(0),
+                MmioOp::Poll32 { .. } => unreachable!(),
+            },
+            &[MmioOp::Read32 { reg: 3 }],
+            || {},
+        );
+        assert_eq!(result, Err(ExecError::Register("gone")));
     }
 
     #[test]

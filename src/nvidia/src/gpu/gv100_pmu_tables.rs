@@ -826,7 +826,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     if es < 16 || n > 32 {
         return None;
     }
-    let (mut mask, mut smask, mut top) = (0u32, 0u32, 0u16);
+    let (mut mask, mut smask, mut top, mut derived) = (0u32, 0u32, 0u16, 0u32);
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
@@ -834,6 +834,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             0x01 => mask |= 1 << i,
             0x02 => {
                 mask |= 1 << i;
+                derived += 1;
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
                 if a >= 32 || b >= 32 {
                     return None;
@@ -844,6 +845,13 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             _ => {}
         }
         i += 1;
+    }
+    // [O] The sub-group layout (one entry per input index) was matched on a board with a
+    // single type-2 device. A table with several (one PCIe board in #136 has four, sharing
+    // inputs) has no stock reference, and the PMU halted on it, so refuse it: no power
+    // reading rather than a PMU fault.
+    if derived > 1 {
+        return None;
     }
     Some(PwrDevices {
         t,
@@ -877,9 +885,9 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         }
         i += 1;
     }
-    o.e32_header(0x28, 8, d.mask, 0)?; // [O] slot count 8 although the table has 20
-                                       // Header extras: +0x18 device count, +0x1c device mask (derived); +0x0c = 2,
-                                       // +0x12 = 100, +0x14 = 1 and five 0xff (named-device indices, unset) are [O].
+    o.e32_header(0x28, pwr_device_slots(d.mask), d.mask, 0)?;
+    // Header extras: +0x18 device count, +0x1c device mask (derived); +0x0c = 2,
+    // +0x12 = 100, +0x14 = 1 and five 0xff (named-device indices, unset) are [O].
     o.u32(0x0c, 2)?;
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
@@ -1087,6 +1095,13 @@ pub fn request_byte(cmd: usize, i: usize) -> u8 {
     }
 }
 
+/// PWR_DEVICE group slot count: the highest device index + 1. [O] 8 on the reference board
+/// (mask 0x83); 16 for mask 0x83ff on a PCIe board in #136, where the hard-coded 8 made the
+/// PMU fault in the device walk and the derived count let the group SET return status 0.
+pub fn pwr_device_slots(mask: u32) -> u16 {
+    (32 - mask.leading_zeros()) as u16
+}
+
 /// What the copy-out region needs from the VBIOS: the PWR_DEVICE mask (devices of type
 /// 1 or 2) and the sub-group count (highest input index of a type-2 device + 1), the same
 /// values the SET group (command 8) carries. `None` if the table is not understood.
@@ -1096,7 +1111,7 @@ pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
 }
 
 /// Byte `i` of the copy-out region for a [`pwr_device_status_shape`]: header
-/// `01 ff 28 00`, slots 8 ([O], as the SET group), mask; at 0xc10 (after 32 status
+/// `01 ff 28 00`, slots ([`pwr_device_slots`], as the SET group), mask; at 0xc10 (after 32 status
 /// slots of 0x60) the sub-group header `01 ff ff 00`, count, mask 0; zero elsewhere.
 pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
     const SUB: usize = 0x10 + 32 * 0x60;
@@ -1106,7 +1121,7 @@ pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
         0 | SUB => 0x01,
         1 => 0xff,
         2 => COPY_OUT.class,
-        4 => 8,
+        4 => pwr_device_slots(mask) as u8,
         8..=11 => m[i - 8],
         _ if i == SUB + 1 || i == SUB + 2 => 0xff,
         _ if i == SUB + 4 || i == SUB + 5 => c[i - SUB - 4],

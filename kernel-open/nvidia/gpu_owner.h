@@ -3,11 +3,15 @@
 #define NV_RS_GPU_OWNER_H
 #include "gpu_bridge.h"
 struct nv_rs_gpu_owner;
+/* Open/remove path tracing (bring-up diagnostics, issue #24). */
+int nv_rs_open_trace_enabled(void);
+void nv_rs_open_trace(const char *where);
 /* External GPU references pin module text; driver base refs do not. The final
  * put runs in active VFS/probe or exit-joined work context, which keeps current
  * callback code alive through the return after module_put. */
 bool nv_rs_gpu_module_get(void);
 void nv_rs_gpu_module_put(void);
+bool nv_rs_is_runtime_kthread(void);
 int nv_rs_gpu_owner_queue_init(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then
  * joins workers. Persistent cleanup errors deliberately prevent teardown. */
@@ -41,6 +45,8 @@ size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
                                  u32 lock_us, u32 reason_mask);
+void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_khz,
+                                 u32 fault_kind, u32 fault_fbpa, u32 fault_value);
 u32 nv_rs_v100_hbm_ndiv_gen(void);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
@@ -54,6 +60,7 @@ u32 nv_rs_idle_pstate_delay_s(void);
 u32 nv_rs_idle_pstate_gpc_khz(void);
 u32 nv_rs_vram_limit_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
+void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_ndiv, u32 applied_khz);
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after);
 void nv_rs_pmgr_power_log(u32 gpu_id, u32 load_st, u32 poll_st, u32 ch0_mw, u32 ch7_mw);
@@ -65,6 +72,7 @@ void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 sta
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);

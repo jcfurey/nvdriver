@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn nv_rs_thread_process_context() -> bool;
     fn nv_rs_gpu_module_get() -> bool;
     fn nv_rs_gpu_module_put();
+    fn nv_rs_is_runtime_kthread() -> bool;
 }
 const INVALID_STATE: NvStatus = NvStatus(0x40);
 const NO_MEMORY: NvStatus = NvStatus(0x51);
@@ -191,14 +192,17 @@ impl Registry {
             if database.setup_flags & thread_timeout::ENABLED == 0 {
                 return Ok(None);
             }
-            if !nv_rs_gpu_module_get() {
+            let pin_module = !nv_rs_is_runtime_kthread();
+            if pin_module && !nv_rs_gpu_module_get() {
                 return Err(INVALID_STATE);
             }
             let mut process_flags = 0;
             let task = match NonNull::new(nv_rs_thread_task_get(&mut process_flags)) {
                 Some(task) => task,
                 None => {
-                    nv_rs_gpu_module_put();
+                    if pin_module {
+                        nv_rs_gpu_module_put();
+                    }
                     return Err(INVALID_STATE);
                 }
             };
@@ -206,7 +210,9 @@ impl Registry {
                 Some(value) => value.cast::<StoredNode>(),
                 None => {
                     nv_rs_thread_task_put(task.as_ptr());
-                    nv_rs_gpu_module_put();
+                    if pin_module {
+                        nv_rs_gpu_module_put();
+                    }
                     return Err(NO_MEMORY);
                 }
             };
@@ -214,6 +220,7 @@ impl Registry {
                 registry: self,
                 pointer,
                 published: false,
+                pinned_module: pin_module,
                 _task: PhantomData,
             };
             ptr::write(
@@ -324,6 +331,7 @@ pub struct Entry<'a> {
     registry: &'a Registry,
     pointer: NonNull<StoredNode>,
     published: bool,
+    pinned_module: bool,
     _task: PhantomData<*mut ()>,
 }
 impl Entry<'_> {
@@ -494,7 +502,9 @@ impl Drop for Entry<'_> {
             ptr::drop_in_place(self.pointer.as_ptr());
             nv_rs_thread_storage_free(self.pointer.as_ptr().cast());
             nv_rs_thread_task_put(task.as_ptr());
-            nv_rs_gpu_module_put();
+            if self.pinned_module {
+                nv_rs_gpu_module_put();
+            }
         }
     }
 }

@@ -19,8 +19,9 @@ sys.path.insert(0, str(ROOT / 'tools'))
 
 class FirstOpenVerdict(unittest.TestCase):
     def exercise(self, runtime=False, bringup=0, open_errno=None, restore_error=False, inventory=True,
-                 stock_driver=True):
+                 stock_driver=True, python_executable=None):
         # No real child process, device open, sysfs access or file write is allowed.
+        expected_python = python_executable or sys.executable
         state = {'loaded': False, 'logs': 0, 'calls': [], 'report': None}
         node = Path('/dev/nvidia-rs-0000:ee:00.0')
         link = Path('/sys/bus/pci/devices/0000:ee:00.0/driver')
@@ -68,7 +69,7 @@ class FirstOpenVerdict(unittest.TestCase):
                 state['loaded'] = True
             elif command == ['rmmod', 'nvidia_rs']:
                 state['loaded'] = False
-            elif command[:2] == ['/usr/bin/python3', str(ROOT / 'tools/gpu_binding.py')]:
+            elif command[:2] == [expected_python, str(ROOT / 'tools/gpu_binding.py')]:
                 self.assertIn(command[2], ('release', 'restore'))
                 rc = int(restore_error and command[2] == 'restore')
                 output = '{}'
@@ -87,7 +88,7 @@ class FirstOpenVerdict(unittest.TestCase):
             argv += ['--module-param', 'runtime_engines=1']
         with contextlib.ExitStack() as stack:
             for target, replacement in (
-                ('sys.argv', argv), ('os.geteuid', lambda: 0), ('subprocess.run', run),
+                ('sys.argv', argv), ('sys.executable', expected_python), ('os.geteuid', lambda: 0), ('subprocess.run', run),
                 ('os.open', open_device), ('os.close', lambda fd: self.assertEqual(fd, 12345)),
                 ('pathlib.Path.read_text', read_text), ('pathlib.Path.read_bytes', read_bytes),
                 ('pathlib.Path.write_text', write_text), ('pathlib.Path.write_bytes', lambda *a: self.fail('unexpected write')),
@@ -135,6 +136,16 @@ class FirstOpenVerdict(unittest.TestCase):
     def test_runtime_success_does_not_bypass_other_gates(self):
         self.assertFalse(self.exercise(runtime=True, restore_error=True)['passed'])
         self.assertFalse(self.exercise(runtime=True, inventory=False)['passed'])
+
+    def test_uses_sys_executable_for_gpu_binding(self):
+        # Non-FHS hosts (e.g. NixOS) do not have /usr/bin/python3; the helper
+        # subprocess must reuse sys.executable.
+        self.assertTrue(
+            self.exercise(
+                runtime=True,
+                python_executable='/nix/store/fake-python3/bin/python3',
+            )['passed']
+        )
 
 
 if __name__ == '__main__':

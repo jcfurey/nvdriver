@@ -195,3 +195,136 @@ fn compare_original_acr_unload() {
     }
     assert!(rows >= 171 && images >= 100, "{rows} rows, {images} images");
 }
+
+fn gp104_cold_pmu() -> Model {
+    // Cold P4 inputs. The reset readbacks and the final halt are emulated.
+    model(
+        "fail= a37b=0 a37f=1 a390=0 a391=0 g252c=0 g4de4=0 g69e4=0 g914=0 g915=1 \
+         g917=0 g918=0 g91d=0 g926=0 g97c=0 ge00=0 k108=0 lp234=1 m8ccf=0 mc=1 \
+         o1eb=0 p9a2=0 pg=0 ps=0 v2d8=0",
+        "10a040=300 80=8f 20c=206cd0cc 10a3c0=0,1,1,1,1,1,1,1,1,1,1,1,0 \
+         1221fc=0 10a3c4=77 10a10c=80 10a04c=0 0=134000a1 10ae24=110 10a268=100 \
+         2240c=0 10a108=400e0100 10a100=20,32",
+        "",
+        &[],
+    )
+}
+
+#[test]
+fn gp104_halt_checks_post_before_requesting_a_stop() {
+    let mut io = gp104_cold_pmu();
+    let inputs = inputs_of(&io);
+    let state = PmuFalcon {
+        byte_3b6: true,
+        byte_3bb: true,
+        ..PmuFalcon::default()
+    };
+    assert_eq!(halt(&mut io, &pmu(), &state, &inputs), Ok(NvStatus::OK));
+    assert_eq!(io.trace, ["gs:1", "r:2240c:0", "gs:0"]);
+
+    io.trace.clear();
+    io.reads.insert(0x2240c, vec![2]);
+    io.reads.insert(0x10a048, vec![0]);
+    io.reads.insert(0x10a0a4, vec![0x200]);
+    assert_eq!(halt(&mut io, &pmu(), &state, &inputs), Ok(NvStatus::OK));
+    assert_eq!(
+        io.trace,
+        [
+            "gs:1",
+            "r:2240c:2",
+            "pg:0",
+            "ts:0:0",
+            "r:10a048:0",
+            "w:10a048:100",
+            "w:10a0a4:2",
+            "r:10a0a4:200",
+            "gs:0"
+        ]
+    );
+}
+
+#[test]
+#[ignore = "requires the stock 580.178.04 PMU loader and the captured P4 board PROM"]
+fn gp104_devinit_launch_matches_original() {
+    use crate::gpu::vbios_devinit;
+
+    let board = std::fs::read(std::env::var_os("NV_RS_P4_PROM").unwrap()).unwrap();
+    let image = vbios_devinit::parse_devinit_from_rom(&board).unwrap();
+    let mut code = vec![0; vbios_devinit::MAX_DEVINIT_DMA_BYTES];
+    let mut data = vec![0; vbios_devinit::MAX_DEVINIT_DMA_BYTES];
+    let packed = vbios_devinit::pack_devinit_buffers(&board, &image, &mut code, &mut data).unwrap();
+    let descriptor = vbios_devinit::build_pmu_bl_desc(&packed, 0x1_2345_6000, 0x2_3456_7000);
+    let mut io = gp104_cold_pmu();
+    let inputs = inputs_of(&io);
+    let fw = std::fs::read(std::env::var_os("NV_RS_GP104_DEVINIT_FIRMWARE").unwrap()).unwrap();
+    let pack = Pack::parse(&fw).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0; loader_scratch_bytes(&pack).unwrap()];
+    let mut falcon = PmuFalcon {
+        byte_3b6: true,
+        byte_3bb: true,
+        ..PmuFalcon::default()
+    };
+    let mut pmu = PmuState::default();
+    let status = launch(
+        &mut io,
+        &pack,
+        &mut workspace,
+        &mut scratch,
+        &mut falcon,
+        &mut pmu,
+        &inputs,
+        &descriptor,
+        vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
+    );
+    assert_eq!(status, Ok(NvStatus::OK));
+    assert_eq!(pmu.word_f60, 0xb);
+    let registers: Vec<_> = io
+        .trace
+        .iter()
+        .map(String::as_str)
+        .filter(|entry| entry.starts_with("r:") || entry.starts_with("w:"))
+        .collect();
+    assert_eq!(registers.len(), 215);
+    assert_eq!(
+        sha256(registers.join(" ").as_bytes()),
+        "ae77c6d78a06dbd57a6287a4475a6611499d28406a26ebae11ac96f2cbbcbb00"
+    );
+    for (mc_present, post, expected) in [
+        (true, 2, NvStatus::OK),
+        (true, 0, acr_load::GENERIC),
+        (false, 2, NvStatus::NOT_SUPPORTED),
+        (false, 0, acr_load::GENERIC),
+    ] {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x1728, vec![0]);
+        io.reads.insert(0x1724, vec![0x6800_e208]);
+        io.reads.insert(0x1594, vec![0x7000_501b]);
+        io.reads.insert(0x1598, vec![0x2208_1000]);
+        io.reads.insert(0x10_a100, vec![0x20, 0x20, 0x32]);
+        let post_reads = if mc_present {
+            vec![0, post]
+        } else {
+            vec![post]
+        };
+        io.reads.insert(0x2_240c, post_reads);
+        let inputs = Inputs {
+            mc_present,
+            ..inputs
+        };
+        let mut pmu = PmuState::default();
+        let status = gp104_devinit_on_pmu(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut scratch,
+            &mut falcon,
+            &mut pmu,
+            &inputs,
+            &descriptor,
+        );
+        assert_eq!(status, Ok(expected));
+        assert_eq!(pmu.word_f60, NO_IMAGE);
+        assert_eq!(io.trace.last(), Some(&format!("r:2240c:{post:x}")));
+    }
+}

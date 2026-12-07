@@ -6,6 +6,8 @@ use nv_rs_abi::NvStatus;
 
 /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` parameter block size (48 bytes).
 pub const CAPS_PARAMS_BYTES: usize = 48;
+/// `NV2080_CTRL_NVLINK_GET_NVLINK_STATUS_PARAMS` size in the 580.178.04 export table.
+pub const STATUS_PARAMS_BYTES_580: usize = 13_344;
 
 /// NVLink protocol version (`NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +156,68 @@ pub fn encode_status(enabled_mask: u64, out: &mut [u8]) -> NvStatus {
         out[0x08..0x0c].copy_from_slice(&1u32.to_le_bytes());
         out[0x10..0x18].copy_from_slice(&enabled_mask.to_le_bytes());
     }
+    NvStatus::OK
+}
+
+/// Whether 580.178.04 constructs a `KernelNvlink` child (class `0xce6818`, GPU+0x2320) on a
+/// pre-GSP discrete chip, by `PMC_BOOT_0` architecture and implementation (as returned by
+/// `GpuFacts::arch`). `None` for a chip the original's chip HAL (`_nv006052rm`) does not map.
+///
+/// The child is built from the chip's presence list (GPU+0x2e0, installed per chip HAL index
+/// by `_nv005978rm` for PF_MONOLITHIC): only GP100 (`_nv030448rm`) and GV100 (`_nv030452rm`)
+/// list class `0xce6818`; GM107 `_nv030444rm`, GM108 `_nv030445rm`, GM200/GM204
+/// `_nv030446rm`, GM206 `_nv030447rm`, GP102/GP104 `_nv030449rm`, GP106/GP107
+/// `_nv030450rm` and GP108 `_nv030451rm` do not. Present here means the object is built; the
+/// PreInit sweep can still remove it at run time (`_nv042034rm`), which is not modelled.
+pub const fn pre_gsp_kernel_nvlink_present(architecture: u32, implementation: u32) -> Option<bool> {
+    match (architecture, implementation) {
+        (0x130, 0) | (0x140, 0) => Some(true),
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6) | (0x130, 2 | 4 | 6 | 7 | 8) => Some(false),
+        _ => None,
+    }
+}
+
+fn zero(out: &mut [u8], start: usize, end: usize) {
+    for b in out[start..end].iter_mut() {
+        *b = core::hint::black_box(0);
+    }
+}
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) when the GPU has no `KernelNvlink`:
+/// `_nv047202rm` clears `enabledLinkMask` (+0x0c), the `enabledLinkMask` bitmask (+0x20, 16
+/// bytes), `discoveredLinkMask` (+0x08) and its bitmask (+0x10, 16 bytes), finds GPU+0x2320
+/// NULL and returns `NV_OK`. `capsTbl` and the version bytes (+0x00..+0x08) are not written.
+pub fn encode_caps_without_kernel_nvlink(out: &mut [u8]) -> NvStatus {
+    if out.len() < CAPS_PARAMS_BYTES {
+        return NvStatus(0x3a);
+    }
+    zero(out, 0x08, 0x30);
+    NvStatus::OK
+}
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`) when the GPU has no
+/// `KernelNvlink` on bare metal (GPU+0xe00 clear; the virtual branch differs and is not
+/// modelled), 580 layout: `_nv057433rm` writes `enabledLinkMask` (+0x00) = 0, clears the
+/// link-mask struct at +0x08 (16 bytes) and returns `NV_OK`. Nothing else is written.
+pub fn encode_status_without_kernel_nvlink(out: &mut [u8]) -> NvStatus {
+    if out.len() < 24 {
+        return NvStatus(0x3a);
+    }
+    zero(out, 0x00, 0x04);
+    zero(out, 0x08, 0x18);
+    NvStatus::OK
+}
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`) on a GPU that has NVLink but no
+/// enabled link (Tesla P100 PCIe): `enabledLinkMask` 0, `enabledLinks.lenMasks` 1 (+0x08),
+/// `enabledLinks.masks[0]` 0 and every `linkInfo` entry zero, as stock 580.178.04 answers on a
+/// Tesla P100 PCIe 16 GB [O] (`ctrl2080nvlink.h` / `ctrl2080nvlink_common.h` layout).
+pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
+    let st = encode_status(0, out);
+    if st != NvStatus::OK {
+        return st;
+    }
+    out[0x08] = 1;
     NvStatus::OK
 }
 

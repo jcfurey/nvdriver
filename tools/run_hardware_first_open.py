@@ -116,7 +116,7 @@ def run(*command, timeout=300):
 
 
 def binding(action):
-    step = run("/usr/bin/python3", str(BINDING), action, bdf)
+    step = run(sys.executable, str(BINDING), action, bdf)
     try:
         step["report"] = json.loads(step.pop("stdout"))
     except ValueError:

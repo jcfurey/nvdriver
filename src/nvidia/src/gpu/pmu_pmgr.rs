@@ -328,6 +328,46 @@ impl IdlePstateGovernor {
         }
         None
     }
+
+    /// [`Self::tick_with_clock`] that also stores every NDIV `apply_clock` wrote
+    /// successfully in `live_ndiv` (`SavedP0State::cur_gpc_ndiv`): entering `LowPower`,
+    /// re-applying a changed `idle_ndiv` while already in `LowPower`, and waking to
+    /// `Active`. A failed write leaves it unchanged. This keeps reports of the clock in
+    /// effect, such as the capped-request notice, from naming the active clock while the
+    /// GPU idles at the floor (#367). It never touches the GPC retune baseline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_tracking_live_ndiv<F: FnMut(IdlePstateMode, u16) -> bool>(
+        &mut self,
+        enabled: bool,
+        delay_secs: u32,
+        gpu_util_pct: u32,
+        activity_seen: bool,
+        idle_ndiv: u16,
+        active_ndiv: u16,
+        live_ndiv: Option<&mut u16>,
+        mut apply_clock: F,
+    ) -> Option<IdlePstateMode> {
+        let mut written = None;
+        let transition = self.tick_with_clock(
+            enabled,
+            delay_secs,
+            gpu_util_pct,
+            activity_seen,
+            idle_ndiv,
+            active_ndiv,
+            |mode, ndiv| {
+                let ok = apply_clock(mode, ndiv);
+                if ok {
+                    written = Some(ndiv);
+                }
+                ok
+            },
+        );
+        if let (Some(ndiv), Some(live)) = (written, live_ndiv) {
+            *live = ndiv;
+        }
+        transition
+    }
 }
 
 impl Default for IdlePstateGovernor {

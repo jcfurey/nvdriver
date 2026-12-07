@@ -38,8 +38,8 @@ subdevice you already hold".
 
 ### 2. Reply buffers: two name commands, two different layouts
 
-`gpu_name_string` (handler cited above) writes a flags word first and the name starting at
-offset 4 of the parameter buffer:
+`gpu_name_string` (handler cited above) reads a `u32` flags word at offset 0 and writes the
+name starting at offset 4 of the parameter buffer:
 
 - reads `u32` flags at offset 0 (`gpu.rs:3012`)
 - writes the string at offset 4 for flag 0 (narrow) and as UTF-16LE at offset 4 for flag 1

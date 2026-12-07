@@ -72,6 +72,30 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertEqual(report["exact_crc_match_count"], 0)
         self.assertEqual(report["bridge_exported_count"], 76)
 
+    def test_explicit_r620_detects_missing_access_bits_backing(self) -> None:
+        data = self._uvm_base_inputs()
+        data["expected_symbol_count"] = 79
+        result = uvm_check.evaluate_conformance(**data)
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["checks"]["r620_access_bits_handlers_wired"])
+        self.assertEqual(set(result["missing_access_bits_handlers"]), set(uvm_check.R620_ACCESS_BITS_HANDLERS))
+
+    def test_stock_imports_require_access_bits_even_when_exact_checks_are_skipped(self) -> None:
+        inputs = self._uvm_base_inputs(modversions=False)
+        inputs["stock_uvm_und"].update(uvm_check.R620_ACCESS_BITS_SYMBOLS)
+        inputs["stock_nv_def"].update(uvm_check.R620_ACCESS_BITS_SYMBOLS)
+        inputs["skipped_exact_gate"] = True
+        report = uvm_check.evaluate_conformance(**inputs)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["checks"]["r620_access_bits_handlers_wired"])
+        handlers = set(uvm_check.R620_ACCESS_BITS_HANDLERS)
+        inputs["bridge_und"].update(handlers)
+        inputs["rust_def"].update(handlers)
+        inputs["nv_rs_symvers"].update(dict.fromkeys(handlers, "0x00000000"))
+        report = uvm_check.evaluate_conformance(**inputs)
+        self.assertTrue(report["passed"])
+        self.assertTrue(report["checks"]["r620_access_bits_handlers_wired"])
+
     def test_uvm_fails_without_modversions_when_export_missing(self) -> None:
         inputs = self._uvm_base_inputs(modversions=False)
         inputs["bridge_def"].remove("nvUvmInterfaceSym00")
@@ -125,6 +149,34 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertEqual(report["missing_modversions_inputs"], ["stock_drm"])
         # stock modeset and bridge CRCs for nvidia_get_rm_ops are equal, so crc_mismatches stays empty.
         self.assertEqual(report["crc_mismatches"], [])
+
+    def test_explicit_crc_exception_requires_both_values(self) -> None:
+        cases = [
+            (uvm_check, self._uvm_base_inputs(), "stock_uvm_crcs", "nvUvmInterfaceSym00"),
+            (ms_check, self._modeset_base_inputs(), "stock_ms_crcs", "nvidia_get_rm_ops"),
+        ]
+        for checker, inputs, stock_crcs, symbol in cases:
+            with self.subTest(checker=checker.__name__):
+                inputs["allowed_crc_differences"] = frozenset({symbol})
+                inputs[stock_crcs][symbol] = "0x11111111"
+                result = checker.evaluate_conformance(**inputs)
+                self.assertTrue(result["passed"])
+                self.assertEqual(result["allowed_crc_mismatches"][0]["symbol"], symbol)
+                del inputs[stock_crcs][symbol]
+                result = checker.evaluate_conformance(**inputs)
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["allowed_crc_mismatches"], [])
+                self.assertEqual(result["unexpected_crc_mismatches"][0]["symbol"], symbol)
+
+    def test_modeset_rejects_missing_crcs_in_explicit_stock_cross_check(self) -> None:
+        inputs = self._modeset_base_inputs()
+        inputs["stock_drm_crcs"] = {}
+        inputs["stock_modeset_symvers"] = {}
+        result = ms_check.evaluate_conformance(**inputs)
+        self.assertTrue(result["stock_drm_modeset_nvkmskapi_checked"])
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["stock_drm_modeset_nvkmskapi_crc_mismatches"][0]["symbol"],
+                         "nvKmsKapiGetFunctionsTable")
 
     def test_parse_modversions_returns_none_when_versions_section_absent(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nvrs-modver-test-") as tmpdir:

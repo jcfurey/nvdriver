@@ -131,6 +131,25 @@ the PMU init handshake (`pmu_init`/`pmu_post_init`, referenced from `kernel/pci.
 invoked from the bring-up path. Until the stack is driven in order, 1290 MHz is the honest
 ceiling here — 19% below the 1530 MHz stock reaches.
 
+### Same cap on two more boards (2026-12-04)
+
+The signature is not specific to that machine. Two independent hosts, both at `5879d3b3`, asking
+for a *lower* 905 mV (NDIV 183 = 1372.5 MHz), so the payload differs from the 950 mV case above:
+
+| Host | GPU | Kernel | `dmesg` |
+|---|---|---|---|
+| 10.1.1.200 | Tesla V100-**PCIE**-32GB (`10de:1db6`) | `7.0.0-44-generic` | `GV100 PMU VOLT gpu=0x00000200 load=0xd6d6d6d6 get=0x56 set=0xffff uv=830000->905000 vid0_pwm1=0x000` |
+| 10.1.1.122 | Tesla V100-**SXM2**-32GB (`10de:1db5`) | `6.8.0-151-generic` | `GV100 PMU VOLT gpu=0x00000100 load=0xd6d6d6d6 get=0x56 set=0xffff uv=830000->905000 vid0_pwm1=0x000` |
+
+Both then log `GV100 P0 boost active: GPC 555.0 -> 1290.0 MHz, XBAR 1380.0 MHz` and report
+`clocks.sm = 1290`, while `v100_p0_gpc_ndiv=183` and `v100_p0_volt_uv=905000` are confirmed loaded
+from `/etc/modprobe.d/nvdriver.conf`. HBM (`v100_hbm_ndiv=82`) does reach 1107.0 MHz on both, so
+what holds is exactly the `!volt_raised` branch — not the divider, the NAFLL, or the V/F table.
+
+Across PCIe and SXM2 packages, two kernel series, two `gpu=` ids and two target voltages the answer
+is identical, which supports the conclusion above: the missing piece is the PMU task stack, not the
+board or the RPC payload.
+
 ## Installation notes (what the documented path needed here)
 
 `install.sh` could not complete as shipped, for two reasons:

@@ -52,6 +52,13 @@ KMODS_ORDER = [
     ("9p", "kernel/fs/9p/9p.ko", True),
 ]
 
+# Stock `nvidia.ko` (580.x) links against the kernel's ECDH helpers for its SPDM/confidential
+# computing code (`crypto_ecdh_shared_secret`, `ecc_*`). Distribution kernels such as Ubuntu's
+# build them as modules, so the stock arm stages them (when not built in) ahead of nvidia.ko.
+STOCK_KMODS = [
+    ("ecc", "kernel/crypto/ecc.ko"),
+    ("ecdh_generic", "kernel/crypto/ecdh_generic.ko"),
+]
 
 def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
     """Locate a host kernel module whether uncompressed (.ko) or compressed (.ko.zst/.xz/.gz)."""
@@ -366,7 +373,15 @@ def stage_busybox(fs: Path, src: Path | None = None) -> None:
     dst = fs / "bin/busybox"
     shutil.copy2(src, dst)
     try:
-        ldd = subprocess.run(["ldd", str(src)], capture_output=True, text=True, timeout=30)
+        # ldd localises its "not a dynamic executable" message (e.g. German "Das Programm ist
+        # nicht dynamisch gelinkt"); force the C locale so the static-binary check below matches.
+        ldd = subprocess.run(
+            ["ldd", str(src)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"},
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"failed to inspect busybox dependencies with ldd for {src}: {exc}") from exc
     out = ldd.stdout or ""
@@ -503,6 +518,13 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         ko_name = f"{mod_name}.ko"
         stage_host_kmod(kind, src, fs / "kmods" / ko_name)
         staged_kmods.append(ko_name)
+    if driver == "stock":
+        for mod_name, rel in STOCK_KMODS:
+            kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
+            if kind not in ("builtin", "missing") and src is not None:
+                ko_name = f"{mod_name}.ko"
+                stage_host_kmod(kind, src, fs / "kmods" / ko_name)
+                staged_kmods.append(ko_name)
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.

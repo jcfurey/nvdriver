@@ -17,6 +17,22 @@ import gpu_binding  # noqa: E402
 
 
 class DualGpuParityTests(unittest.TestCase):
+    def test_health_requires_a_successful_process_listing(self) -> None:
+        failed = subprocess.CompletedProcess(["ps"], 1, "", "process list unavailable")
+        with (mock.patch.object(dual_gpu_parity.Path, "read_text", return_value="0"),
+              mock.patch.object(subprocess, "run", return_value=failed)):
+            with self.assertRaisesRegex(SystemExit, "process list unavailable"):
+                dual_gpu_parity.check_health()
+
+    def test_health_detects_a_blocked_nvidia_task(self) -> None:
+        for listing, healthy in (("STAT COMMAND\nS nvidia-helper\n", True),
+                                 ("STAT COMMAND\nD nv_open_q\n", False)):
+            with self.subTest(listing=listing):
+                ps = subprocess.CompletedProcess(["ps"], 0, listing, "")
+                with (mock.patch.object(dual_gpu_parity.Path, "read_text", return_value="128"),
+                      mock.patch.object(subprocess, "run", return_value=ps)):
+                    self.assertEqual(dual_gpu_parity.check_health(), (128, healthy))
+
     def test_dmesg_timestamp_and_filter(self) -> None:
         sample = "\n".join([
             "[   10.500000] nvidia_rs: old line",

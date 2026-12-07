@@ -40,6 +40,11 @@ extern "C" fn nv_rs_rmapi_kernel_close_gpu(_: u32, counted: bool) {
     assert_eq!(counted, COUNTED.swap(false, SeqCst));
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_rmapi_os_free_pages(_: u64) {
+    unreachable!()
+}
+
 mod rmapi_node {
     use super::modeset_ffi::NvRsModesetVramAlloc;
 
@@ -71,6 +76,10 @@ mod rmapi_node {
         _: u32,
         _: &mut NvRsModesetVramAlloc,
     ) -> i32 {
+        unreachable!()
+    }
+
+    pub unsafe fn query_modeset_rm_mem(_: u32, _: u32, _: &mut NvRsModesetVramAlloc) -> i32 {
         unreachable!()
     }
 

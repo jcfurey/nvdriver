@@ -1,0 +1,40 @@
+0000000000074840 <_nv049710rm>:
+   74840:	endbr64
+   74844:	push   %r12
+   74846:	lea    0x2078(%rdi),%rax
+   7484d:	lea    0x2098(%rdi),%rsi
+   74854:	movq   $0x0,0x2068(%rdi)
+   7485f:	mov    %rax,0x2070(%rdi)
+   74866:	lea    0x24f8(%rdi),%rax
+   7486d:	nopl   (%rax)
+   74870:	mov    %rsi,-0x8(%rsi)
+   74874:	add    $0x20,%rsi
+   74878:	cmp    %rax,%rsi
+   7487b:	jne    74870 <_nv049710rm+0x30>
+   7487d:	movq   $0x0,0x24f0(%rdi)
+   74888:	xor    %r12d,%r12d
+   7488b:	cmpb   $0x0,0x24b(%rdi)
+   74892:	jne    7489a <_nv049710rm+0x5a>
+   74894:	mov    %r12d,%eax
+   74897:	pop    %r12
+   74899:	ret
+   7489a:	mov    $0x1,%r8d
+   748a0:	xor    %ecx,%ecx
+   748a2:	mov    $0x0,%rdx
+			748a5: R_X86_64_32S	.text+0x74bc0
+   748a9:	call   748ae <_nv049710rm+0x6e>
+			748aa: R_X86_64_PC32	_nv059559rm-0x4
+   748ae:	mov    %eax,%r12d
+   748b1:	test   %eax,%eax
+   748b3:	je     74894 <_nv049710rm+0x54>
+   748b5:	mov    %eax,%edx
+   748b7:	mov    $0x411000,%esi
+   748bc:	mov    $0xe6e1714,%edi
+   748c1:	xor    %eax,%eax
+   748c3:	call   748c8 <_nv049710rm+0x88>
+			748c4: R_X86_64_PC32	_nv047869rm-0x4
+   748c8:	mov    $0x41,%esi
+   748cd:	mov    %r12d,%edi
+   748d0:	call   748d5 <_nv049710rm+0x95>
+			748d1: R_X86_64_PC32	_nv046747rm-0x4
+   748d5:	jmp    74894 <_nv049710rm+0x54>

@@ -8,10 +8,10 @@
 //! `target_id = 1`, PMU), packs the signed Devinit HS IMEM + DMEM/tables/scripts
 //! into two <64 KiB DMA buffers, and runs them on the PMU Falcon via
 //! `_nv052043rm` (`acr_unload::launch_hs`, `image_type = 0xb`).
-use super::registers::RegisterIo;
+use super::{acr_load::PMU_BASE, bus_stage, nvdec_hs_run as flcn, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
-/// Register polled by `_nv031121rm(gpu, 2)`: bit 1 (`0x2`) = `DEVINIT_COMPLETED`.
+/// Register polled by GP104 `_nv031120rm(gpu, 2)` and GV100 `_nv031121rm(gpu, 2)`.
 pub const REG_DEVINIT_COMPLETED: u32 = 0x2_240c;
 pub const DEVINIT_COMPLETED_BIT: u32 = 1 << 1;
 /// Image type passed to `_nv052043rm` by `_nv000286rm`.
@@ -74,6 +74,77 @@ pub struct PackedDevinit {
 /// `_nv031121rm(gpu, 2)`: returns `true` if Devinit POST has already completed.
 pub fn is_gpu_posted<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
     Ok(io.read32(REG_DEVINIT_COMPLETED)? & DEVINIT_COMPLETED_BIT != 0)
+}
+
+/// A failed BAR0 read can look like a completed POST if only bit 1 is checked.
+pub fn gp104_posted<I: RegisterIo>(io: &mut I) -> Option<bool> {
+    let word = io.read32(REG_DEVINIT_COMPLETED).ok()?;
+    (word != u32::MAX && word >> 20 != 0xbad).then_some(word & DEVINIT_COMPLETED_BIT != 0)
+}
+
+/// GP104 first-open admission. Read the framebuffer geometry only after Devinit
+/// has completed, under the same register lock used to start the adapter.
+pub fn gp104_posted_vram_bytes<I: RegisterIo>(io: &mut I) -> Option<u64> {
+    if !gp104_posted(io)? {
+        return None;
+    }
+    crate::mmu::vram::read_vram_bytes_for_family(super::chip_arch::ArchFamily::Pascal, |reg| {
+        io.read32(reg).ok()
+    })
+}
+
+/// Single-GPU cold path in _nv000283rm before _nv000286rm. The clock
+/// constructor has run, and ClockManager+8a0 is still null at this stage.
+pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Result<(), NvStatus> {
+    // GPU+780 (_nv031068rm), then GPU+610 (_nv031273rm) for selector 2.
+    io.write32(bus_stage::BUS_INTR_0, 0xe)?;
+    io.write32(bus_stage::TIMEOUT_ADDRESS, 0)?;
+    let posted = io.read32(REG_DEVINIT_COMPLETED)?;
+    io.write32(REG_DEVINIT_COMPLETED, posted & !DEVINIT_COMPLETED_BIT)?;
+
+    // _nv031059rm selects the empty GP104 MC+1b0 and ClockManager+378
+    // (_nv020721rm), which invokes ClockManager+380 (_nv020717rm).
+    io.write32(0x13_73f0, 1)?;
+    io.write32(0x13_7380, 0)?;
+    io.write32(0x13_7360, 3)?;
+    let divider = io.read32(0x13_7310)?;
+    let value = divider & 0xffff_c0c0 | 0x606;
+    io.write32(0x13_7310, value)?;
+    if divider & (1 << 27) != 0 {
+        io.write32(0x13_7310, value & !(1 << 27))?;
+    }
+    if io.read32(0x2_05e4)? & 1 == 0 || gpu_4de4 {
+        io.write32(0xe9f8, 3)?;
+    }
+    Ok(())
+}
+
+/// PMU+310 (`_nv051954rm`) with the GP104 bus, VBIOS and PMU callbacks.
+pub fn gp104_preos<I: flcn::Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
+    if io.read32(0x1728)? & 1 != 0 || io.read32(0x1724)? & (1 << 30) == 0 {
+        return Ok(NvStatus::OK);
+    }
+    let mut timeout = io.timeout_start(150_000, 0)?;
+    let mut status = NvStatus::OK;
+    while !matches!((io.read32(0x1594)? >> 12) & 0xf, 5 | 8) {
+        if status == flcn::TIMEOUT {
+            return Ok(status);
+        }
+        status = io.timeout_check(&mut timeout, 0x4d)?;
+    }
+    while status == NvStatus::OK {
+        match (io.read32(0x1598)? >> 12) & 0xf {
+            0 => status = io.timeout_check(&mut timeout, 0x62)?,
+            1 => {
+                // _nv028552rm reads CPUCTL. The GP104 callback selected for
+                // a running Falcon (_nv052401rm) returns immediately.
+                io.read32(PMU_BASE + flcn::CPUCTL)?;
+                break;
+            }
+            _ => break,
+        }
+    }
+    Ok(status)
 }
 
 fn rd16(b: &[u8], off: usize) -> Result<u16, Error> {
@@ -1121,6 +1192,92 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::vec;
+
+    #[test]
+    fn p4_vram_requires_completed_post_and_valid_geometry() {
+        use crate::gpu::acr_load::tests::model;
+
+        for post in [0, u32::MAX, 0xbad0_0002] {
+            let mut io = model("fail=", &std::format!("2240c={post:x}"), "", &[]);
+            assert_eq!(gp104_posted_vram_bytes(&mut io), None);
+            assert_eq!(io.trace.len(), 1);
+        }
+        for (geometry, bytes) in [
+            (0, None),
+            (0xbad0_0208, None),
+            (u32::MAX, None),
+            (0x4000_0208, Some(7680_u64 << 20)),
+            (0x0000_0208, Some(8192_u64 << 20)),
+        ] {
+            let mut io = model(
+                "fail=",
+                &std::format!("2240c=2 100ce0={geometry:x}"),
+                "",
+                &[],
+            );
+            assert_eq!(gp104_posted_vram_bytes(&mut io), bytes);
+            assert_eq!(
+                io.trace,
+                ["r:2240c:2", &std::format!("r:100ce0:{geometry:x}")]
+            );
+        }
+    }
+
+    #[test]
+    fn gp104_devinit_preparation_matches_original() {
+        use crate::gpu::acr_load::tests::model;
+
+        for row in include_str!("../../../../tests/oracles/gp104-devinit-prepare.txt").lines() {
+            let mut fields = row.split('|');
+            let gpu_4de4 = fields.next().unwrap() == "1";
+            let mut io = model("fail=", fields.next().unwrap(), "", &[]);
+            gp104_prepare_devinit(&mut io, gpu_4de4).unwrap();
+            assert_eq!(io.trace.join(" "), fields.next().unwrap(), "{row}");
+        }
+    }
+
+    #[test]
+    fn gp104_preos_matches_original() {
+        use crate::gpu::acr_load::tests::model;
+
+        for row in include_str!("../../../../tests/oracles/gp104-preos.txt").lines() {
+            let mut fields = row.split('|');
+            let mut io = model("fail=", fields.next().unwrap(), fields.next().unwrap(), &[]);
+            let status = u32::from_str_radix(fields.next().unwrap(), 16).unwrap();
+            assert_eq!(gp104_preos(&mut io), Ok(NvStatus(status)), "{row}");
+            assert_eq!(io.trace.join(" "), fields.next().unwrap(), "{row}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the captured Tesla P4 board PROM"]
+    fn packs_gp104_devinit_like_the_original() {
+        use crate::gpu::wpr_blob::tests::sha256;
+
+        let path = std::env::var_os("NV_RS_P4_PROM").expect("set the path to the P4 PROM");
+        let rom = std::fs::read(path).unwrap();
+        assert_eq!(
+            sha256(&rom),
+            "3b88ad0a6e69eb90898bd53f4fbca449ca1435f6ca13071a319c0392a14d3208"
+        );
+        let img = parse_devinit_from_rom(&rom).unwrap();
+        let mut code = vec![0xa5; MAX_DEVINIT_DMA_BYTES];
+        let mut data = vec![0xa5; MAX_DEVINIT_DMA_BYTES];
+        let packed = pack_devinit_buffers(&rom, &img, &mut code, &mut data).unwrap();
+        // Both digests include the padding written by 580.178.04 _nv000288rm.
+        assert_eq!(
+            (packed.code_buf_size, packed.data_buf_size),
+            (0x3a00, 0x5900)
+        );
+        assert_eq!(
+            sha256(&code[..packed.code_buf_size as usize]),
+            "f74218b0e31a41b7da7570504e487ebdd77c7cd5dc9185a1115e1c7d7d79ae7a"
+        );
+        assert_eq!(
+            sha256(&data[..packed.data_buf_size as usize]),
+            "b0d09ee425ea0ef634ba41c7809911677b7332a8900cdcf07a13d7e0f0cab39c"
+        );
+    }
 
     #[test]
     fn parses_real_gv100_prom_and_packs_devinit_buffers() {

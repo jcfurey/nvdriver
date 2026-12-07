@@ -28,7 +28,7 @@ pub fn legacy_offset(primary: ImageView<'_>, alternate: ImageView<'_>) -> Result
             let word = bytes
                 .get(0x36..0x38)
                 .ok_or(OffsetError::Safety(SafetyError::Bounds))?;
-            Ok(u32::from(u16::from_le_bytes(word.try_into().unwrap())))
+            Ok(u32::from(crate::le::u16(word, 0)))
         }
     }
 }

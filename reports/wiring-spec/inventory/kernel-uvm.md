@@ -1,0 +1,151 @@
+# Inventory: kernel-uvm
+
+Kernel crate: UVM FFI, memory/VRAM, page tables, fault, BAR/WPR/DMA
+
+- uncalled `pub`/`pub(crate)` fns: **135** across 10 files
+- `#[allow(dead_code)]` sites: **0**
+
+## Uncalled functions
+
+| # | symbol | file:line | defs |
+|---:|---|---|---:|
+| 1 | `initialize_board` | `src/nvidia/kernel/fault_bar2.rs:163` | 1 |
+| 2 | `prepare_instance` | `src/nvidia/kernel/fault_bar2.rs:291` | 1 |
+| 3 | `board_plan` | `src/nvidia/kernel/fault_bar2.rs:372` | 1 |
+| 4 | `inspect_instance` | `src/nvidia/kernel/fault_bar2.rs:385` | 1 |
+| 5 | `inspect_virtual_page` | `src/nvidia/kernel/fault_bar2.rs:395` | 1 |
+| 6 | `bind_progress` | `src/nvidia/kernel/fault_bar2.rs:487` | 1 |
+| 7 | `begin_bind_wait` | `src/nvidia/kernel/fault_bar2.rs:493` | 1 |
+| 8 | `poll_bind` | `src/nvidia/kernel/fault_bar2.rs:531` | 2 |
+| 9 | `begin_tlb_completion` | `src/nvidia/kernel/fault_bar2.rs:590` | 1 |
+| 10 | `poll_tlb_completion` | `src/nvidia/kernel/fault_bar2.rs:632` | 1 |
+| 11 | `release_bind_guard_for_recovery` | `src/nvidia/kernel/fault_bar2.rs:673` | 1 |
+| 12 | `unpublished_virtual_address` | `src/nvidia/kernel/fault_bar2.rs:694` | 1 |
+| 13 | `backing_extent` | `src/nvidia/kernel/fault_bar2.rs:710` | 1 |
+| 14 | `inspect_page` | `src/nvidia/kernel/fault_bar2.rs:713` | 1 |
+| 15 | `into_io` | `src/nvidia/kernel/fault_ring.rs:46` | 1 |
+| 16 | `prepare_prefix` | `src/nvidia/kernel/mmu_init.rs:52` | 1 |
+| 17 | `advance_parent` | `src/nvidia/kernel/mmu_init.rs:79` | 1 |
+| 18 | `attach_registry` | `src/nvidia/kernel/mmu_init.rs:143` | 1 |
+| 19 | `configure_registry` | `src/nvidia/kernel/mmu_init.rs:163` | 1 |
+| 20 | `software_max_va_bytes` | `src/nvidia/kernel/mmu_init.rs:228` | 1 |
+| 21 | `software_format_version` | `src/nvidia/kernel/mmu_init.rs:231` | 1 |
+| 22 | `inspect_unpublished` | `src/nvidia/kernel/shared_bar2.rs:648` | 1 |
+| 23 | `begin_tlb` | `src/nvidia/kernel/shared_bar2.rs:869` | 1 |
+| 24 | `poll_tlb` | `src/nvidia/kernel/shared_bar2.rs:926` | 1 |
+| 25 | `required_reference` | `src/nvidia/kernel/shared_bar2.rs:1298` | 1 |
+| 26 | `from_base` | `src/nvidia/kernel/small_vm.rs:68` | 1 |
+| 27 | `buffer_dma_address` | `src/nvidia/kernel/small_vm.rs:404` | 1 |
+| 28 | `inspect_mapping` | `src/nvidia/kernel/small_vm.rs:437` | 1 |
+| 29 | `completion_word` | `src/nvidia/kernel/small_vm.rs:547` | 1 |
+| 30 | `output_word_after_release` | `src/nvidia/kernel/small_vm.rs:580` | 1 |
+| 31 | `nv_rs_sysmem_state_size` | `src/nvidia/kernel/system_memory_ffi.rs:79` | 1 |
+| 32 | `nv_rs_sysmem_state_align` | `src/nvidia/kernel/system_memory_ffi.rs:83` | 1 |
+| 33 | `nv_rs_sysmem_pin_size` | `src/nvidia/kernel/system_memory_ffi.rs:87` | 1 |
+| 34 | `nv_rs_sysmem_pin_align` | `src/nvidia/kernel/system_memory_ffi.rs:91` | 1 |
+| 35 | `nv_rs_sysmem_prepare` | `src/nvidia/kernel/system_memory_ffi.rs:101` | 1 |
+| 36 | `nv_rs_sysmem_allocate` | `src/nvidia/kernel/system_memory_ffi.rs:173` | 1 |
+| 37 | `nv_rs_sysmem_info` | `src/nvidia/kernel/system_memory_ffi.rs:203` | 1 |
+| 38 | `nv_rs_sysmem_pin` | `src/nvidia/kernel/system_memory_ffi.rs:232` | 1 |
+| 39 | `nv_rs_sysmem_unpin` | `src/nvidia/kernel/system_memory_ffi.rs:265` | 1 |
+| 40 | `nv_rs_sysmem_sync` | `src/nvidia/kernel/system_memory_ffi.rs:288` | 1 |
+| 41 | `nv_rs_sysmem_close` | `src/nvidia/kernel/system_memory_ffi.rs:310` | 1 |
+| 42 | `nv_rs_uvm_iface_register_uvm_callbacks` | `src/nvidia/kernel/uvm_interface_ffi.rs:95` | 1 |
+| 43 | `nv_rs_uvm_iface_deregister_uvm_ops` | `src/nvidia/kernel/uvm_interface_ffi.rs:104` | 1 |
+| 44 | `nv_rs_uvm_iface_register_gpu` | `src/nvidia/kernel/uvm_interface_ffi.rs:113` | 1 |
+| 45 | `nv_rs_uvm_iface_unregister_gpu` | `src/nvidia/kernel/uvm_interface_ffi.rs:134` | 1 |
+| 46 | `nv_rs_uvm_iface_session_create` | `src/nvidia/kernel/uvm_interface_ffi.rs:146` | 1 |
+| 47 | `nv_rs_uvm_iface_session_destroy` | `src/nvidia/kernel/uvm_interface_ffi.rs:168` | 1 |
+| 48 | `nv_rs_uvm_iface_device_create` | `src/nvidia/kernel/uvm_interface_ffi.rs:177` | 1 |
+| 49 | `nv_rs_uvm_iface_device_destroy` | `src/nvidia/kernel/uvm_interface_ffi.rs:199` | 1 |
+| 50 | `nv_rs_uvm_iface_get_gpu_info` | `src/nvidia/kernel/uvm_interface_ffi.rs:208` | 1 |
+| 51 | `nv_rs_uvm_iface_get_fb_info` | `src/nvidia/kernel/uvm_interface_ffi.rs:230` | 1 |
+| 52 | `nv_rs_uvm_iface_get_ecc_info` | `src/nvidia/kernel/uvm_interface_ffi.rs:251` | 1 |
+| 53 | `nv_rs_uvm_iface_get_nvlink_info` | `src/nvidia/kernel/uvm_interface_ffi.rs:281` | 1 |
+| 54 | `nv_rs_uvm_iface_query_caps` | `src/nvidia/kernel/uvm_interface_ffi.rs:302` | 1 |
+| 55 | `nv_rs_uvm_iface_query_copy_engines_caps` | `src/nvidia/kernel/uvm_interface_ffi.rs:320` | 1 |
+| 56 | `nv_rs_uvm_iface_memory_alloc_fb` | `src/nvidia/kernel/uvm_interface_ffi.rs:337` | 1 |
+| 57 | `nv_rs_uvm_iface_memory_alloc_sys` | `src/nvidia/kernel/uvm_interface_ffi.rs:360` | 1 |
+| 58 | `nv_rs_uvm_iface_memory_free` | `src/nvidia/kernel/uvm_interface_ffi.rs:396` | 1 |
+| 59 | `nv_rs_uvm_iface_service_device_interrupts_rm` | `src/nvidia/kernel/uvm_interface_ffi.rs:405` | 1 |
+| 60 | `nv_rs_uvm_iface_own_page_fault_intr` | `src/nvidia/kernel/uvm_interface_ffi.rs:414` | 1 |
+| 61 | `nv_rs_uvm_iface_address_space_create` | `src/nvidia/kernel/uvm_interface_ffi.rs:427` | 1 |
+| 62 | `nv_rs_uvm_iface_address_space_destroy` | `src/nvidia/kernel/uvm_interface_ffi.rs:461` | 1 |
+| 63 | `nv_rs_uvm_iface_set_page_directory` | `src/nvidia/kernel/uvm_interface_ffi.rs:470` | 1 |
+| 64 | `nv_rs_uvm_iface_unset_page_directory` | `src/nvidia/kernel/uvm_interface_ffi.rs:533` | 1 |
+| 65 | `nv_rs_uvm_iface_p2p_object_create` | `src/nvidia/kernel/uvm_interface_ffi.rs:552` | 1 |
+| 66 | `nv_rs_uvm_iface_p2p_object_destroy` | `src/nvidia/kernel/uvm_interface_ffi.rs:589` | 1 |
+| 67 | `nv_rs_uvm_iface_tsg_allocate` | `src/nvidia/kernel/uvm_interface_ffi.rs:608` | 1 |
+| 68 | `nv_rs_uvm_iface_tsg_destroy` | `src/nvidia/kernel/uvm_interface_ffi.rs:630` | 1 |
+| 69 | `nv_rs_uvm_iface_channel_allocate` | `src/nvidia/kernel/uvm_interface_ffi.rs:639` | 1 |
+| 70 | `nv_rs_uvm_iface_channel_destroy` | `src/nvidia/kernel/uvm_interface_ffi.rs:725` | 1 |
+| 71 | `nv_rs_uvm_iface_paging_channel_allocate` | `src/nvidia/kernel/uvm_interface_ffi.rs:750` | 1 |
+| 72 | `nv_rs_uvm_iface_paging_channel_destroy` | `src/nvidia/kernel/uvm_interface_ffi.rs:772` | 1 |
+| 73 | `nv_rs_uvm_iface_toggle_prefetch_faults` | `src/nvidia/kernel/uvm_interface_ffi.rs:781` | 1 |
+| 74 | `nv_rs_uvm_iface_report_fatal_error` | `src/nvidia/kernel/uvm_interface_ffi.rs:790` | 1 |
+| 75 | `nv_rs_uvm_iface_init_access_cntr_info` | `src/nvidia/kernel/uvm_interface_ffi.rs:799` | 1 |
+| 76 | `nv_rs_uvm_iface_destroy_access_cntr_info` | `src/nvidia/kernel/uvm_interface_ffi.rs:820` | 1 |
+| 77 | `nv_rs_uvm_iface_enable_access_cntr` | `src/nvidia/kernel/uvm_interface_ffi.rs:829` | 1 |
+| 78 | `nv_rs_uvm_iface_disable_access_cntr` | `src/nvidia/kernel/uvm_interface_ffi.rs:845` | 1 |
+| 79 | `nv_rs_uvm_iface_flush_replayable_fault_buffer` | `src/nvidia/kernel/uvm_interface_ffi.rs:854` | 1 |
+| 80 | `nv_rs_uvm_iface_has_pending_non_replayable_faults` | `src/nvidia/kernel/uvm_interface_ffi.rs:863` | 1 |
+| 81 | `nv_rs_uvm_iface_dup_address_space` | `src/nvidia/kernel/uvm_interface_ffi.rs:884` | 1 |
+| 82 | `nv_rs_uvm_iface_dup_allocation` | `src/nvidia/kernel/uvm_interface_ffi.rs:909` | 1 |
+| 83 | `nv_rs_uvm_iface_dup_memory` | `src/nvidia/kernel/uvm_interface_ffi.rs:934` | 1 |
+| 84 | `nv_rs_uvm_iface_free_duped_handle` | `src/nvidia/kernel/uvm_interface_ffi.rs:1017` | 1 |
+| 85 | `nv_rs_uvm_iface_memory_cpu_map` | `src/nvidia/kernel/uvm_interface_ffi.rs:1026` | 1 |
+| 86 | `nv_rs_uvm_iface_memory_cpu_unmap` | `src/nvidia/kernel/uvm_interface_ffi.rs:1049` | 1 |
+| 87 | `nv_rs_uvm_iface_retain_channel` | `src/nvidia/kernel/uvm_interface_ffi.rs:1058` | 1 |
+| 88 | `nv_rs_uvm_iface_bind_channel_resources` | `src/nvidia/kernel/uvm_interface_ffi.rs:1135` | 1 |
+| 89 | `nv_rs_uvm_iface_stop_channel` | `src/nvidia/kernel/uvm_interface_ffi.rs:1180` | 1 |
+| 90 | `nv_rs_uvm_iface_release_channel` | `src/nvidia/kernel/uvm_interface_ffi.rs:1199` | 1 |
+| 91 | `nv_rs_uvm_iface_paging_channels_map` | `src/nvidia/kernel/uvm_interface_ffi.rs:1208` | 1 |
+| 92 | `nv_rs_uvm_iface_paging_channels_unmap` | `src/nvidia/kernel/uvm_interface_ffi.rs:1231` | 1 |
+| 93 | `nv_rs_uvm_iface_paging_channel_push_stream` | `src/nvidia/kernel/uvm_interface_ffi.rs:1243` | 1 |
+| 94 | `nv_rs_uvm_iface_report_non_replayable_fault` | `src/nvidia/kernel/uvm_interface_ffi.rs:1264` | 1 |
+| 95 | `nv_rs_uvm_iface_get_non_replayable_faults` | `src/nvidia/kernel/uvm_interface_ffi.rs:1273` | 1 |
+| 96 | `nv_rs_uvm_iface_get_pma_object` | `src/nvidia/kernel/uvm_interface_ffi.rs:1294` | 1 |
+| 97 | `nv_rs_uvm_iface_pma_register_eviction_callbacks` | `src/nvidia/kernel/uvm_interface_ffi.rs:1312` | 1 |
+| 98 | `nv_rs_uvm_iface_pma_unregister_eviction_callbacks` | `src/nvidia/kernel/uvm_interface_ffi.rs:1321` | 1 |
+| 99 | `nv_rs_uvm_iface_init_fault_info` | `src/nvidia/kernel/uvm_interface_ffi.rs:1330` | 1 |
+| 100 | `nv_rs_uvm_iface_destroy_fault_info` | `src/nvidia/kernel/uvm_interface_ffi.rs:1370` | 1 |
+| 101 | `nv_rs_uvm_iface_get_external_alloc_ptes` | `src/nvidia/kernel/uvm_interface_ffi.rs:1379` | 1 |
+| 102 | `nv_rs_uvm_iface_get_external_alloc_phys_addrs` | `src/nvidia/kernel/uvm_interface_ffi.rs:1491` | 1 |
+| 103 | `nv_rs_uvm_iface_get_channel_resource_ptes` | `src/nvidia/kernel/uvm_interface_ffi.rs:1560` | 1 |
+| 104 | `nv_rs_uvm_iface_pma_alloc_pages` | `src/nvidia/kernel/uvm_interface_ffi.rs:1610` | 1 |
+| 105 | `nv_rs_uvm_iface_pma_pin_pages` | `src/nvidia/kernel/uvm_interface_ffi.rs:1632` | 1 |
+| 106 | `nv_rs_uvm_iface_pma_free_pages` | `src/nvidia/kernel/uvm_interface_ffi.rs:1654` | 1 |
+| 107 | `nv_rs_uvm_iface_csl_init_context` | `src/nvidia/kernel/uvm_interface_ffi.rs:2362` | 1 |
+| 108 | `nv_rs_uvm_iface_deinit_csl_context` | `src/nvidia/kernel/uvm_interface_ffi.rs:2430` | 1 |
+| 109 | `nv_rs_uvm_iface_csl_rotate_key` | `src/nvidia/kernel/uvm_interface_ffi.rs:2463` | 1 |
+| 110 | `nv_rs_uvm_iface_csl_rotate_iv` | `src/nvidia/kernel/uvm_interface_ffi.rs:2531` | 1 |
+| 111 | `nv_rs_uvm_iface_csl_increment_iv` | `src/nvidia/kernel/uvm_interface_ffi.rs:2557` | 1 |
+| 112 | `nv_rs_uvm_iface_csl_query_message_pool` | `src/nvidia/kernel/uvm_interface_ffi.rs:2582` | 1 |
+| 113 | `nv_rs_uvm_iface_csl_log_encryption` | `src/nvidia/kernel/uvm_interface_ffi.rs:2602` | 1 |
+| 114 | `nv_rs_uvm_iface_csl_encrypt` | `src/nvidia/kernel/uvm_interface_ffi.rs:2620` | 1 |
+| 115 | `nv_rs_uvm_iface_csl_decrypt` | `src/nvidia/kernel/uvm_interface_ffi.rs:2660` | 1 |
+| 116 | `nv_rs_uvm_iface_get_p2p_caps` | `src/nvidia/kernel/uvm_interface_ffi.rs:2700` | 1 |
+| 117 | `nv_rs_uvm_iface_csl_sign` | `src/nvidia/kernel/uvm_interface_ffi.rs:2754` | 1 |
+| 118 | `nv_rs_uvm_iface_access_bits_buf_alloc` | `src/nvidia/kernel/uvm_interface_ffi.rs:2810` | 1 |
+| 119 | `nv_rs_uvm_iface_access_bits_buf_free` | `src/nvidia/kernel/uvm_interface_ffi.rs:2831` | 1 |
+| 120 | `nv_rs_uvm_iface_access_bits_buf_dump` | `src/nvidia/kernel/uvm_interface_ffi.rs:2840` | 1 |
+| 121 | `nv_rs_uvm_iface_register_uvm_events` | `src/nvidia/kernel/uvm_interface_ffi.rs:2861` | 1 |
+| 122 | `nv_rs_uvm_iface_deregister_uvm_events` | `src/nvidia/kernel/uvm_interface_ffi.rs:2870` | 1 |
+| 123 | `nv_rs_uvm_service_replayable_faults` | `src/nvidia/kernel/uvm_node.rs:1501` | 1 |
+| 124 | `nv_rs_uvm_file_size` | `src/nvidia/kernel/uvm_node.rs:1553` | 1 |
+| 125 | `nv_rs_uvm_file_align` | `src/nvidia/kernel/uvm_node.rs:1558` | 1 |
+| 126 | `nv_rs_uvm_file_init` | `src/nvidia/kernel/uvm_node.rs:1565` | 1 |
+| 127 | `nv_rs_uvm_route_size` | `src/nvidia/kernel/uvm_node.rs:1585` | 1 |
+| 128 | `nv_rs_uvm_file_ioctl` | `src/nvidia/kernel/uvm_node.rs:1608` | 1 |
+| 129 | `nv_rs_uvm_route_status_offset` | `src/nvidia/kernel/uvm_node.rs:1659` | 1 |
+| 130 | `nv_rs_uvm_file_mmap` | `src/nvidia/kernel/uvm_node.rs:1677` | 1 |
+| 131 | `nv_rs_uvm_file_vma_closed` | `src/nvidia/kernel/uvm_node.rs:1713` | 1 |
+| 132 | `nv_rs_uvm_file_release` | `src/nvidia/kernel/uvm_node.rs:1728` | 1 |
+| 133 | `nv_rs_uvm_node_cleanup` | `src/nvidia/kernel/uvm_node.rs:1748` | 1 |
+| 134 | `pin_for_gpu` | `src/nvidia/kernel/vram.rs:317` | 1 |
+| 135 | `new_single_device` | `src/nvidia/kernel/wpr_shadow.rs:170` | 1 |
+
+## `#[allow(dead_code)]` sites
+
+| # | file:line | annotated item |
+|---:|---|---|

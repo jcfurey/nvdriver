@@ -45,30 +45,39 @@ optional_step() {
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
+step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
+step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
 step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
 step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
+step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
+STOCK_KMODS_DIR=${NV_RS_STOCK_KMODS_DIR:-target/stock-580-kmods}
+if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
+    step parity_ledger_strict python3 tools/build_parity_ledger.py --strict --check
+else
+    echo "SKIP parity_ledger_strict (stock 580.178.04 binaries not present in $STOCK_KMODS_DIR)"
+fi
 optional_step gsp_620_headers python3 tools/oracle_gsp_620.py
 optional_step gp106_oracles bash tools/gp106/check.sh all
-guest_skip() {
+skip_step() {
     local name=$1 reason=$2
     echo "$reason" >"$LOGS/$name.log"
     echo "SKIP $name ($reason)"
 }
 if ! step guest_build sh tools/vm/build_guest_test.sh; then
-    guest_skip initramfs "guest build failed"
-    guest_skip guest "guest build failed"
-    guest_skip guest_iommu "guest build failed"
+    skip_step initramfs "guest build failed"
+    skip_step guest "guest build failed"
+    skip_step guest_iommu "guest build failed"
 elif ! step initramfs sh tools/vm/build_initramfs.sh; then
-    guest_skip guest "initramfs build failed"
-    guest_skip guest_iommu "initramfs build failed"
+    skip_step guest "initramfs build failed"
+    skip_step guest_iommu "initramfs build failed"
 else
     step guest python3 tools/vm/run_guest.py
     step guest_iommu python3 tools/vm/run_guest.py --iommu
@@ -76,7 +85,7 @@ fi
 step result_gate python3 tests/vm/test_result_gate.py
 # The live step runs target/compat32-rust-driver; build it on a fresh tree (a failure shows up as FAIL live).
 if [ "$SKIP_LIVE" = "1" ]; then
-    echo "SKIP live (--offline / NV_RS_SKIP_LIVE=1)"
+    skip_step live "--offline / NV_RS_SKIP_LIVE=1"
 else
     [ -x target/compat32-rust-driver ] || python3 tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out target/compat32-rust-driver >"$LOGS/compat32_build.log" 2>&1
     step live sudo -n python3 tools/run_live_control.py

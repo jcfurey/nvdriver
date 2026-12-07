@@ -1,7 +1,7 @@
 //! PCI probe's Rust-owned preparation state. This is not engine readiness.
 use crate::dma::LinuxDma;
 use core::{
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
@@ -9,10 +9,13 @@ use core::{
 };
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
+    fn nv_rs_pci_retain_devinit_dma(pci: *mut c_void);
+    fn nv_rs_pci_drain_removed_dma(pci: *mut c_void) -> i32;
     fn nv_rs_pci_power_get(pci: *mut c_void) -> i32;
     fn nv_rs_pci_power_put(pci: *mut c_void);
     fn nv_rs_gpu_module_get() -> bool;
     fn nv_rs_gpu_module_put();
+    fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
@@ -57,6 +60,15 @@ impl PciIdentity {
         ((self.domain as u64) << 32) | ((self.bus as u64) << 8) | self.slot as u64
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DevinitProgress {
+    Fresh,
+    Idle,
+    LaunchIncomplete,
+    BusPending,
+    DmaRetained,
+}
+
 pub struct KernelGpu {
     // One base reference belongs to the PCI driver until removal's last action.
     lifetime: AtomicU32,
@@ -65,6 +77,8 @@ pub struct KernelGpu {
     cleanup: Option<Cleanup>,
     pci: NonNull<c_void>,
     dma: Option<LinuxDma>,
+    retained_devinit_dma: Cell<Option<LinuxDma>>,
+    devinit_progress: Cell<DevinitProgress>,
     boot: BootRegisters,
     device: u16,
     architecture: u32,
@@ -333,6 +347,7 @@ struct Operation {
 /// or a worker joined by module exit. !Send alone does not establish that rule.
 pub struct GpuLease {
     raw: NonNull<KernelGpu>,
+    pinned_module: bool,
 }
 impl GpuLease {
     /// # Safety
@@ -506,7 +521,8 @@ impl GpuLease {
             if !valid(storage) {
                 return Err(-22);
             }
-            if !nv_rs_gpu_module_get() {
+            let pin_module = !nv_rs_is_runtime_kthread();
+            if pin_module && !nv_rs_gpu_module_get() {
                 return Err(-19);
             }
             let counter = &*ptr::addr_of!((*storage).lifetime);
@@ -521,7 +537,9 @@ impl GpuLease {
                 }
             });
             if let Err(state) = acquired {
-                nv_rs_gpu_module_put();
+                if pin_module {
+                    nv_rs_gpu_module_put();
+                }
                 return Err(
                     if state & (REMOVED | CLOSED) != 0 || state & REFERENCES == 0 {
                         -19
@@ -532,11 +550,14 @@ impl GpuLease {
             }
             if (*storage).cleanup.is_none() {
                 release(storage);
-                nv_rs_gpu_module_put();
+                if pin_module {
+                    nv_rs_gpu_module_put();
+                }
                 return Err(-95);
             }
             Ok(Self {
                 raw: NonNull::new_unchecked(storage),
+                pinned_module: pin_module,
             })
         }
     }
@@ -582,6 +603,12 @@ impl GpuLease {
             let gpu = self.raw.as_ptr();
             Ok(((*gpu).architecture, (*gpu).implementation))
         }
+    }
+    pub(crate) fn device(&self) -> Result<u16, i32> {
+        if self.removed() {
+            return Err(-19);
+        }
+        Ok(unsafe { (*self.raw.as_ptr()).device })
     }
     fn removed(&self) -> bool {
         unsafe {
@@ -689,6 +716,17 @@ impl LockedGpuRegisters {
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
     }
+    pub(crate) fn devinit_progress(&self) -> &Cell<DevinitProgress> {
+        unsafe { &(*self.registers.gpu.raw.as_ptr()).devinit_progress }
+    }
+    pub(crate) fn retain_devinit_dma(&mut self, dma: LinuxDma) {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            (*gpu).retained_devinit_dma.set(Some(dma));
+            (*gpu).devinit_progress.set(DevinitProgress::DmaRetained);
+            nv_rs_pci_retain_devinit_dma((*gpu).pci.as_ptr());
+        }
+    }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
             self.registers.gpu.pci_identity()?,
@@ -764,7 +802,9 @@ impl Drop for GpuLease {
     fn drop(&mut self) {
         unsafe {
             release(self.raw.as_ptr());
-            nv_rs_gpu_module_put();
+            if self.pinned_module {
+                nv_rs_gpu_module_put();
+            }
         }
     }
 }
@@ -849,6 +889,8 @@ impl KernelGpu {
                 cleanup: None,
                 pci: NonNull::new_unchecked(pci),
                 dma: Some(dma),
+                retained_devinit_dma: Cell::new(None),
+                devinit_progress: Cell::new(DevinitProgress::Fresh),
                 boot: BootRegisters {
                     boot0: info.boot0,
                     boot1: info.boot1,
@@ -900,6 +942,14 @@ impl KernelGpu {
         Ok(())
     }
     fn close_dma(&mut self) -> Result<(), i32> {
+        if let Some(dma) = self.retained_devinit_dma.get_mut().as_mut() {
+            let status = unsafe { nv_rs_pci_drain_removed_dma(self.pci.as_ptr()) };
+            if status != 0 {
+                return Err(status);
+            }
+            unsafe { dma.force_close() }.map_err(|error| error.0)?;
+            self.retained_devinit_dma.set(None);
+        }
         let Some(dma) = self.dma.take() else {
             return Ok(());
         };
@@ -932,6 +982,11 @@ impl KernelGpu {
             ptr::write(ptr::addr_of_mut!((*storage).cleanup), self.cleanup);
             ptr::write(ptr::addr_of_mut!((*storage).pci), self.pci);
             ptr::write(ptr::addr_of_mut!((*storage).dma), self.dma);
+            ptr::write(
+                ptr::addr_of_mut!((*storage).retained_devinit_dma),
+                self.retained_devinit_dma,
+            );
+            ptr::write(ptr::addr_of_mut!((*storage).devinit_progress), self.devinit_progress);
             ptr::write(ptr::addr_of_mut!((*storage).boot), self.boot);
             ptr::write(ptr::addr_of_mut!((*storage).device), self.device);
             ptr::write(

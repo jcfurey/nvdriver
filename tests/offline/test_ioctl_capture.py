@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -18,6 +19,52 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "ioctl_capture"))
 
 import replay_diff  # noqa: E402
+
+
+def _group_capture_controls(json_path: Path) -> Counter[tuple[int, int, int]]:
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    counts: Counter[tuple[int, int, int]] = Counter()
+    for steps in data["workloads"].values():
+        for step in steps:
+            if step.get("kind") == "control":
+                counts[(int(step["cmd"]), int(step["size"]), int(step["status"]))] += 1
+    return counts
+
+
+def _diff_controls_tsv(json_path: Path, tsv_path: Path) -> list[str]:
+    expected = _group_capture_controls(json_path)
+    actual: dict[tuple[int, int, int], int] = {}
+    mismatches: list[str] = []
+
+    for lineno, raw in enumerate(tsv_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) != 4:
+            mismatches.append(f"line {lineno}: expected 4 tab-separated columns, got {len(cols)}: {raw!r}")
+            continue
+        cmd = int(cols[0], 0)
+        size = int(cols[1], 0)
+        status = int(cols[2], 0)
+        count = int(cols[3], 0)
+        key = (cmd, size, status)
+        if key in actual:
+            mismatches.append(
+                f"duplicate row at line {lineno}: cmd=0x{cmd:x} size={size} status=0x{status:x}"
+            )
+            continue
+        actual[key] = count
+
+    for key in sorted(set(expected) | set(actual)):
+        exp_count = expected.get(key, 0)
+        act_count = actual.get(key, 0)
+        if exp_count != act_count:
+            cmd, size, status = key
+            mismatches.append(
+                f"cmd=0x{cmd:x} size={size} status=0x{status:x}: expected count={exp_count}, actual count={act_count}"
+            )
+    return mismatches
 
 
 def _make_rm_control_record(dev: str, cmd: int, size: int, status: int) -> dict:
@@ -197,6 +244,49 @@ int main(void) {
             )
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
+
+    def test_golden_controls_tsv_matches_stock_capture(self) -> None:
+        capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
+        tsv = ROOT / "captures" / "golden" / "controls.tsv"
+        expected = _group_capture_controls(capture)
+        self.assertGreater(len(expected), 0)
+        mismatches = _diff_controls_tsv(capture, tsv)
+        self.assertEqual(mismatches, [], "\n".join(mismatches))
+
+    def test_controls_tsv_detects_missing_or_altered_counts(self) -> None:
+        capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
+        tsv = ROOT / "captures" / "golden" / "controls.tsv"
+        lines = tsv.read_text(encoding="utf-8").splitlines()
+        first_data_idx = next(i for i, line in enumerate(lines) if line.strip() and not line.lstrip().startswith("#"))
+        first_cols = lines[first_data_idx].split("\t")
+        first_cmd = first_cols[0]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # Dropping a row from controls.tsv must fail and identify the missing command.
+            dropped = root / "dropped.tsv"
+            dropped.write_text(
+                "\n".join(lines[:first_data_idx] + lines[first_data_idx + 1 :]) + "\n",
+                encoding="utf-8",
+            )
+            mismatches = _diff_controls_tsv(capture, dropped)
+            self.assertEqual(len(mismatches), 1)
+            self.assertIn(f"cmd={first_cmd}", mismatches[0])
+            self.assertIn("actual count=0", mismatches[0])
+
+            # Changing a count by one must fail and report both expected and actual counts.
+            altered = root / "altered.tsv"
+            orig_count = int(first_cols[3], 0)
+            altered_cols = [*first_cols[:3], str(orig_count + 1)]
+            altered_lines = list(lines)
+            altered_lines[first_data_idx] = "\t".join(altered_cols)
+            altered.write_text("\n".join(altered_lines) + "\n", encoding="utf-8")
+            mismatches = _diff_controls_tsv(capture, altered)
+            self.assertEqual(len(mismatches), 1)
+            self.assertIn(f"cmd={first_cmd}", mismatches[0])
+            self.assertIn(f"expected count={orig_count}", mismatches[0])
+            self.assertIn(f"actual count={orig_count + 1}", mismatches[0])
 
 
 if __name__ == "__main__":

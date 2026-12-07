@@ -12,7 +12,7 @@
 //! | OBJMC | `_nv003374rm`: no field of `mc_init::State` | `_nv043560rm` = `mc_init::construct_engine`, stores nothing |
 //! | KernelMc | none | none; both fields are stored by InitLocked |
 //! | Intr | `_nv005787rm`: Intr+3f7 = 1 | `_nv037522rm` = `intr_init::construct_engine` |
-//! | OBJTMR | none of the fields below | `_nv059547rm` has no body here; the fields below are zero after it |
+//! | OBJTMR | none of the fields below (+24b is zero) | `_nv059547rm` = `timer::construct::construct_engine` |
 //! | OBJBUS | `_nv005812rm`: OBJBUS+460, +461, +467, +469 = 0 | `_nv018445rm` = `bus_stage::construct_engine` |
 //!
 //! Binder values are those of reports/gv100-engine-hal-bindings.json
@@ -28,8 +28,7 @@
 //!
 //! Not derived here, and passed in as `Foreign`: fields of engine objects
 //! whose constructors have no body in this driver (Perf, MemorySystem,
-//! KernelGmmu, Lpwr). OBJTMR's own constructor is in the same position; its
-//! fields are stated as constants and are checked by the same oracle.
+//! KernelGmmu, Lpwr).
 //!
 //! These are the values after the attach. The pre-stage steps of
 //! `_nv000790rm` that run before the PreInit pass change some of them on a
@@ -77,6 +76,9 @@ pub const GV100_GPU_4DD8: u32 = 1;
 pub const GV100_INTR_3F7: bool = true;
 /// OBJTMR+24e after construction.
 pub const GV100_TIMER_24E: bool = false;
+/// OBJTMR+24b, the byte `_nv049710rm` tests before creating the +24f8
+/// event: zero in the object the original constructs for a GV100.
+pub const GV100_TIMER_24B: bool = false;
 
 /// Fields of other engines' objects that a body of the first engines reads
 /// or writes. Their constructors have no body in this driver, so the caller
@@ -103,7 +105,8 @@ pub struct TimerLists {
     pub os_258: bool,
 }
 
-/// Both lists are empty after construction.
+/// Both lists are empty after construction: the constructor stores both
+/// heads as null.
 pub const CONSTRUCTED_TIMER_LISTS: TimerLists = TimerLists {
     alarm_250: false,
     os_258: false,
@@ -116,11 +119,22 @@ pub struct Constructed {
     pub intr_3f7: bool,
     pub timer_24e: bool,
     pub timer_lists: TimerLists,
+    /// What the OBJTMR constructor stored.
+    pub timer_construct: timer::construct::Constructed,
 }
 
-/// What the two constructors with registry reads and allocations call.
-pub trait Services: intr_init::ConstructServices + bus_stage::ConstructServices {}
-impl<T: intr_init::ConstructServices + bus_stage::ConstructServices> Services for T {}
+/// What the constructors with registry reads and allocations call.
+pub trait Services:
+    intr_init::ConstructServices + timer::construct::ConstructServices + bus_stage::ConstructServices
+{
+}
+impl<
+        T: intr_init::ConstructServices
+            + timer::construct::ConstructServices
+            + bus_stage::ConstructServices,
+    > Services for T
+{
+}
 
 /// Which constructor returned a status other than success. The original
 /// deletes such an object, so the engine is then not constructed.
@@ -188,6 +202,14 @@ pub fn gv100<S: Services>(
     if status != NvStatus::OK {
         return Ok(Err(Declined {
             class_id: super::engine_bodies::INTR,
+            status,
+        }));
+    }
+    // OBJTMR: zeroed object, then the constructor.
+    let (timer_construct, status) = timer::construct::construct_engine(services, GV100_TIMER_24B)?;
+    if status != NvStatus::OK {
+        return Ok(Err(Declined {
+            class_id: super::engine_bodies::OBJTMR,
             status,
         }));
     }
@@ -292,6 +314,7 @@ pub fn gv100<S: Services>(
         intr_3f7: GV100_INTR_3F7,
         timer_24e: GV100_TIMER_24E,
         timer_lists: CONSTRUCTED_TIMER_LISTS,
+        timer_construct,
     }))
 }
 

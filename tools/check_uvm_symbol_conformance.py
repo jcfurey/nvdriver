@@ -11,10 +11,17 @@ Checks:
    matching CRC. The 615 bridge declines RetainChannel before acquiring a handle.
 4. nvidia_rs.ko itself does NOT export nvUvmInterface* directly (preserving side-by-side
    Dual-GPU Parity compatibility with stock nvidia.ko on the host).
+
+By default the stock modules are the ones installed on the host
+(`modinfo -n nvidia-uvm` / `modinfo -n nvidia`).  `--stock-uvm-ko` and
+`--stock-nvidia-ko` (or the `NV_RS_STOCK_UVM_KO` / `NV_RS_STOCK_NVIDIA_KO`
+environment variables) point the comparison at a stock build tree instead, so the
+same check can run against a locally built stock module set.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
+import argparse
 import json
 import os
 import re
@@ -34,6 +41,22 @@ NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
 BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/uvm-symbol-conformance.json"
+
+
+# Rust handlers behind the 620.73.04 access-bits entry points. They are not
+# part of the stock 580 symbol set, but the bridge has to reach them: stock
+# UVM allocates one access-bits buffer per parent GPU and aborts the whole GPU
+# registration when the allocation fails (uvm_gpu.c:3034-3038).
+R620_ACCESS_BITS_SYMBOLS = frozenset({
+    "nvUvmInterfaceAccessBitsBufAlloc",
+    "nvUvmInterfaceAccessBitsBufFree",
+    "nvUvmInterfaceAccessBitsDump",
+})
+R620_ACCESS_BITS_HANDLERS = (
+    "nv_rs_uvm_iface_access_bits_buf_alloc",
+    "nv_rs_uvm_iface_access_bits_buf_free",
+    "nv_rs_uvm_iface_access_bits_buf_dump",
+)
 
 
 def find_tool(name: str) -> str:
@@ -219,6 +242,8 @@ def evaluate_conformance(
     skipped_exact_gate: bool = False,
     bridge_version: str = "",
     stock_uvm_version: str = "",
+    expected_symbol_count: int | None = None,
+    allowed_crc_differences: frozenset[str] = frozenset(),
 ) -> dict:
     required_uvm_syms = sorted(stock_uvm_und & stock_nv_def)
     missing_bridge_exports = [s for s in required_uvm_syms if s not in bridge_symvers or s not in bridge_def]
@@ -266,18 +291,36 @@ def evaluate_conformance(
     required_uvm_iface_syms = [s for s in required_uvm_syms if s.startswith("nvUvmInterface")]
 
     is_r615 = bridge_version == "615.71.09"
-    expected_interfaces = 79 if is_r615 else 76
-    expected_handlers = 75 if is_r615 else 76
+    if expected_symbol_count is None:
+        expected_symbol_count = 79 if is_r615 else 76
+    missing_access_bits_handlers = [
+        s for s in R620_ACCESS_BITS_HANDLERS if s not in bridge_nv_rs_imports
+    ]
+    # The host's stock UVM may need these even when exact stock CRC checks are skipped.
+    check_access_bits = (
+        bool(R620_ACCESS_BITS_SYMBOLS.intersection(stock_uvm_und))
+        or expected_symbol_count >= 79
+        or len(missing_access_bits_handlers) < len(R620_ACCESS_BITS_HANDLERS)
+    )
+    expected_backing_count = (75 if is_r615 else 76) + (len(R620_ACCESS_BITS_HANDLERS) if check_access_bits else 0)
+    allowed_crc_mismatches = []
+    unexpected_crc_mismatches = []
+    for mismatch in crc_mismatches:
+        if (mismatch["symbol"] in allowed_crc_differences
+                and mismatch["stock_crc"] is not None and mismatch["bridge_crc"] is not None):
+            allowed_crc_mismatches.append(mismatch)
+        else:
+            unexpected_crc_mismatches.append(mismatch)
     exact_checks = {
-        f"stock_uvm_required_symbol_count_{expected_interfaces}": len(required_uvm_iface_syms) == expected_interfaces,
+        "stock_uvm_required_symbol_count_matches_expectation": len(required_uvm_iface_syms) == expected_symbol_count,
         "all_stock_uvm_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
-        "all_stock_uvm_modversions_crcs_match": (not modversions_mismatch) and len(crc_mismatches) == 0,
+        "all_stock_uvm_modversions_crcs_match": (not modversions_mismatch) and not unexpected_crc_mismatches,
     }
-    if bridge_version:
+    if bridge_version == "615.71.09":
         exact_checks["stock_uvm_version_matches_bridge"] = stock_uvm_version == bridge_version
     internal_checks = {
-        f"all_{expected_handlers}_rust_ffi_handlers_linked_and_exported": (
-            len(bridge_nv_rs_imports) == expected_handlers
+        "all_expected_rust_ffi_handlers_linked_and_exported": (
+            len(bridge_nv_rs_imports) == expected_backing_count
             and (not bridge_version or ("nv_rs_uvm_iface_retain_channel" in bridge_nv_rs_imports) != is_r615)
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
@@ -285,6 +328,8 @@ def evaluate_conformance(
         "bridge_to_nvidia_rs_modversions_crcs_match": (not modversions_mismatch) and len(bridge_to_nv_rs_crc_mismatches) == 0,
         "no_direct_nvUvmInterface_collision_in_nvidia_rs": len(nv_rs_direct_uvm_collisions) == 0,
     }
+    if check_access_bits:
+        internal_checks["r620_access_bits_handlers_wired"] = not missing_access_bits_handlers
     checks = {**exact_checks, **internal_checks}
     passed = all(internal_checks.values()) if skipped_exact_gate else all(checks.values())
 
@@ -298,6 +343,11 @@ def evaluate_conformance(
         "skipped_exact_gate": skipped_exact_gate,
         "stock_uvm_ko": str(stock_uvm_ko),
         "stock_nvidia_ko": str(stock_nv_ko),
+        "expected_symbol_count": expected_symbol_count,
+        "allowed_crc_differences": sorted(allowed_crc_differences),
+        "allowed_crc_mismatches": allowed_crc_mismatches,
+        "missing_access_bits_handlers": missing_access_bits_handlers,
+        "unexpected_crc_mismatches": unexpected_crc_mismatches,
         "required_symbol_count": len(required_uvm_syms),
         "bridge_exported_count": len(required_uvm_syms) - len(missing_bridge_exports),
         "exact_crc_match_count": (len(required_uvm_syms) - len(crc_mismatches)) if modversions_enabled else 0,
@@ -312,20 +362,75 @@ def evaluate_conformance(
     }
 
 
+def stock_module(explicit: str | None, env: str, module: str) -> Path:
+    """Locate a stock module: explicit path, environment override, or modinfo."""
+    if explicit:
+        return Path(explicit)
+    from_env = os.environ.get(env)
+    if from_env:
+        return Path(from_env)
+    return Path(run(find_tool("modinfo"), "-n", module).strip())
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--stock-uvm-ko",
+        help="stock nvidia-uvm.ko to compare against (default: modinfo -n nvidia-uvm)",
+    )
+    parser.add_argument(
+        "--stock-nvidia-ko",
+        help="stock nvidia.ko that provides the interface (default: modinfo -n nvidia)",
+    )
+    parser.add_argument(
+        "--report",
+        help="report path (default: reports/uvm-symbol-conformance.json)",
+    )
+    parser.add_argument(
+        "--expected-symbol-count",
+        type=int,
+        default=None,
+        help="number of required nvUvmInterface* symbols (default: 79 for the R615 bridge, 76 otherwise)",
+    )
+    parser.add_argument(
+        "--allow-crc-difference",
+        action="append",
+        default=[],
+        metavar="SYMBOL",
+        help=(
+            "stock symbol whose CONFIG_MODVERSIONS CRC is known to differ because the "
+            "stock tree is a different driver version (repeatable)"
+        ),
+    )
+    args = parser.parse_args()
+
+    report_out = Path(args.report) if args.report else REPORT_OUT
+
     for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
         if not p.exists():
             print(f"ERROR: missing build artifact: {p}", file=sys.stderr)
             return 2
 
     modinfo_bin = find_tool("modinfo")
-    stock_uvm_ko = Path(run(modinfo_bin, "-n", "nvidia-uvm").strip())
-    stock_nv_ko = Path(run(modinfo_bin, "-n", "nvidia").strip())
+    stock_uvm_ko = stock_module(args.stock_uvm_ko, "NV_RS_STOCK_UVM_KO", "nvidia-uvm")
+    stock_nv_ko = stock_module(
+        args.stock_nvidia_ko, "NV_RS_STOCK_NVIDIA_KO", "nvidia"
+    )
+    for p in (stock_uvm_ko, stock_nv_ko):
+        if not p.exists():
+            print(f"ERROR: missing stock module: {p}", file=sys.stderr)
+            return 2
     bridge_version = run(modinfo_bin, "-F", "version", str(BRIDGE_KO)).strip()
     stock_uvm_version = run(modinfo_bin, "-F", "version", str(stock_uvm_ko)).strip()
     reference_version = "615.71.09" if bridge_version == "615.71.09" else read_reference_driver_version()
     stock_nvidia_version = run(modinfo_bin, "-F", "version", str(stock_nv_ko)).strip()
-    strict_conformance = os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
+    strict_conformance = (
+        os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
+        or bool(args.stock_uvm_ko or args.stock_nvidia_ko)
+        or bool(os.environ.get("NV_RS_STOCK_UVM_KO") or os.environ.get("NV_RS_STOCK_NVIDIA_KO"))
+        or bool(args.allow_crc_difference)
+        or args.expected_symbol_count is not None
+    )
     skipped_exact_gate = bool(
         not strict_conformance
         and bridge_version != "615.71.09"
@@ -362,6 +467,8 @@ def main() -> int:
         skipped_exact_gate=skipped_exact_gate,
         bridge_version=bridge_version,
         stock_uvm_version=stock_uvm_version,
+        expected_symbol_count=args.expected_symbol_count,
+        allowed_crc_differences=frozenset(args.allow_crc_difference),
     )
     passed = report["passed"]
     if skipped_exact_gate:
@@ -371,8 +478,8 @@ def main() -> int:
             "internal bridge <-> nvidia_rs.ko wiring checks still enforced.",
             file=sys.stderr,
         )
-    REPORT_OUT.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_OUT.write_text(json.dumps(report, indent=2) + "\n")
+    report_out.parent.mkdir(parents=True, exist_ok=True)
+    report_out.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({
         "passed": passed,
         "modversions_enabled": report["modversions_enabled"],

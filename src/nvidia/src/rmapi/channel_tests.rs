@@ -2021,6 +2021,7 @@ fn work_submit_token_writes_the_notifier() {
                 cache: 0,
                 gpu_cacheable: false,
                 kernel_mapped: true,
+                shared: false,
             },
         },
     };
@@ -5284,6 +5285,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 cache: 0,
                 gpu_cacheable: false,
                 kernel_mapped: false,
+                shared: false,
             },
         },
     };

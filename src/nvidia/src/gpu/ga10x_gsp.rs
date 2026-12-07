@@ -166,6 +166,45 @@ pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64
     Some((len, len.div_ceil(BAR1_PD0_SPAN) as usize))
 }
 
+/// How much of the video memory `[at, end)` to zero next through a BAR1 window that shows `[0, mapped)` 1:1: up to the
+/// next multiple of 16 MiB, so that one mapping stays small. `None`: nothing left that the window shows.
+pub const fn bar1_zero_len(at: u64, end: u64, mapped: u64) -> Option<u64> {
+    const CHUNK: u64 = 16 << 20;
+    let end = if end < mapped { end } else { mapped };
+    if at >= end {
+        return None;
+    }
+    let (left, chunk) = (end - at, CHUNK - at % CHUNK);
+    Some(if left < chunk { left } else { chunk })
+}
+
+/// Zeroes the full `[phys, phys + bytes)` VRAM range using `bar1_zero` for the fast 1:1 BAR1
+/// prefix below `bar1_mapped` and `bar0_fill` for both BAR1 fallbacks and any tail at or above
+/// `bar1_mapped`. Fails closed on alignment/overflow errors or if `bar0_fill` fails.
+pub fn zero_vram_range<E>(
+    phys: u64,
+    bytes: u64,
+    bar1_mapped: u64,
+    einval: E,
+    mut bar1_zero: impl FnMut(u64, u64) -> bool,
+    mut bar0_fill: impl FnMut(u64, u64) -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    if (phys & 3) != 0 || (bytes & 3) != 0 {
+        return Err(einval);
+    }
+    let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(einval)?);
+    while let Some(len) = bar1_zero_len(at, end, bar1_mapped) {
+        if !bar1_zero(at, len) {
+            bar0_fill(at, len)?;
+        }
+        at += len;
+    }
+    if at < end {
+        bar0_fill(at, end - at)?;
+    }
+    Ok(())
+}
+
 /// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
 /// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
 /// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
@@ -221,6 +260,19 @@ const NPDE: u32 = 0x4544_504e;
 /// `s_vbiosParseFwsecUcodeDescFromBit` accepts.
 const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 
+/// Where the PCI ROM image starts in the PROM. Some boards (A100 PCIe) wrap the PROM in an `"NVGI"` header and put
+/// the first `0x55aa` image at a later 512-byte boundary; every other PROM starts with the image at 0. `rd32` reads
+/// the little-endian word at a 4-byte-aligned PROM offset below `len`.
+pub fn pci_rom_offset(rd32: impl Fn(usize) -> u32, len: usize) -> usize {
+    if len < 4 || rd32(0) != u32::from_le_bytes(*b"NVGI") {
+        return 0;
+    }
+    (0x200..=len - 4)
+        .step_by(0x200)
+        .find(|&o| rd32(o) & 0xffff == u32::from(ROM_SIG))
+        .unwrap_or(0)
+}
+
 /// Walks the PCI images, finds the BIT table, its falcon-ucode table (`'p'` version 2) and FWSEC's descriptor in
 /// it. A truncated image record ends the image walk; the BIT entries and the falcon table entries are each checked
 /// to fit before they are read.
@@ -232,6 +284,28 @@ pub fn find_fwsec(rom: &[u8]) -> Result<VbiosFwsec> {
 /// (`want_v2 = false`, Ampere/Ada+) so a GA10x VBIOS carrying both descriptors never selects V2.
 pub fn find_fwsec_for_arch(rom: &[u8], want_v2: bool) -> Result<VbiosFwsec> {
     find_fwsec_inner(rom, Some(want_v2))
+}
+
+/// Selects the FWSEC descriptor for `family`, returning `(vbios_fwsec, is_v2)`:
+/// - Turing (`Tu10x` / `Tu11x`): V2 only.
+/// - `Ga100` (A100 PCIe 40 GB `#584`): V3 if present, otherwise falls back to V2
+///   (matching stock `kern_vbios.c:1067-1082` + `kgspExecuteHsFalcon_TU102` for `GA100`).
+/// - GA10x / AD10x+: V3 only (never selects V2 when a dual-descriptor VBIOS carries both).
+pub fn find_fwsec_for_family(
+    rom: &[u8],
+    family: GspFirmwareChipFamily,
+) -> Result<(VbiosFwsec, bool)> {
+    if is_turing(family) {
+        return find_fwsec_for_arch(rom, true).map(|v| (v, true));
+    }
+    if family == GspFirmwareChipFamily::Ga100 {
+        return match find_fwsec_for_arch(rom, false) {
+            Ok(v) => Ok((v, false)),
+            Err(Error::NotFound) => find_fwsec_for_arch(rom, true).map(|v| (v, true)),
+            Err(e) => Err(e),
+        };
+    }
+    find_fwsec_for_arch(rom, false).map(|v| (v, false))
 }
 
 fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
@@ -1508,9 +1582,28 @@ pub const fn pci_config_mirror_for_family(
     }
 }
 
-/// What `GSP_SET_SYSTEM_INFO` carries from the PCI device (nouveau `r535_gsp_rpc_set_system_info`
-/// & stock 580.178.04 `kgspPopulateGspRmInitMessage` / `GspSystemInfo`).
+/// `HYPERVISOR_TYPE` enum values from 580.178.04 `nv-hypervisor.h:31-38`.
+/// Note that `0` is `OS_HYPERVISOR_XEN` — bare metal MUST send `HYPERVISOR_UNKNOWN` (`4`).
+pub const HYPERVISOR_XEN: u32 = 0;
+pub const HYPERVISOR_VMWARE: u32 = 1;
+pub const HYPERVISOR_HYPERV: u32 = 2;
+pub const HYPERVISOR_KVM: u32 = 3;
+pub const HYPERVISOR_UNKNOWN: u32 = 4;
+
+/// `BUSINFO` (`g_chipset_nvoc.h:220-227`, 10 bytes with trailing alignment pad): PCI IDs of the
+/// first host bridge (`FHBBusInfo` at `+0x8a`) and chipset (`chipsetIDInfo` at `+0x94`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BusInfo {
+    pub device_id: u16,
+    pub vendor_id: u16,
+    pub subdevice_id: u16,
+    pub subvendor_id: u16,
+    pub revision_id: u8,
+}
+
+/// What `GSP_SET_SYSTEM_INFO` carries from the PCI device (nouveau `r535_gsp_rpc_set_system_info`
+/// & stock 580.178.04 `rpcGspSetSystemInfo_v17_00` / `clSyncWithGsp` / `GspSystemInfo`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemInfo {
     pub bar0: u64,
     pub bar1: u64,
@@ -1526,12 +1619,62 @@ pub struct SystemInfo {
     pub subsystem_vendor: u16,
     pub subsystem_device: u16,
     pub revision: u8,
+    /// `OOR_ARCH` (`g_gpu_nvoc.h:362-366`): 0 = X86_64, 3 = AARCH64, 4 = NONE.
+    pub oor_arch: u8,
     pub behind_bridge: bool,
     pub flr_supported: bool,
     pub bar0_64b: bool,
+    pub upstream_l0s_unsupported: bool,
+    pub upstream_l1_unsupported: bool,
+    pub upstream_address_valid: bool,
+    pub fhb_bus_info: BusInfo,
+    pub chipset_id_info: BusInfo,
+    /// `HYPERVISOR_TYPE` (`nv-hypervisor.h:31-38`): 4 (`HYPERVISOR_UNKNOWN`) on bare metal.
+    pub hypervisor_type: u32,
     pub is_passthru: bool,
     pub link_cap: u32,
     pub host_page_size: u64,
+}
+
+impl Default for SystemInfo {
+    fn default() -> Self {
+        Self {
+            bar0: 0,
+            bar1: 0,
+            bar3: 0,
+            io: 0,
+            bdf: 0,
+            max_user_va: 0,
+            pci_config_mirror_base: 0,
+            pci_config_mirror_size: 0,
+            vendor: 0,
+            device: 0,
+            subsystem_vendor: 0,
+            subsystem_device: 0,
+            revision: 0,
+            oor_arch: 0,
+            behind_bridge: false,
+            flr_supported: false,
+            bar0_64b: false,
+            upstream_l0s_unsupported: false,
+            upstream_l1_unsupported: false,
+            upstream_address_valid: false,
+            fhb_bus_info: BusInfo::default(),
+            chipset_id_info: BusInfo::default(),
+            hypervisor_type: HYPERVISOR_UNKNOWN,
+            is_passthru: false,
+            link_cap: 0,
+            host_page_size: 0,
+        }
+    }
+}
+
+fn write_bus_info(out: &mut [u8], off: usize, b: &BusInfo) -> Result<()> {
+    wr16(out, off, b.device_id)?;
+    wr16(out, off + 2, b.vendor_id)?;
+    wr16(out, off + 4, b.subdevice_id)?;
+    wr16(out, off + 6, b.subvendor_id)?;
+    wr8(out, off + 8, b.revision_id)
 }
 
 pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
@@ -1551,10 +1694,17 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
         u32::from(s.subsystem_device) << 16 | u32::from(s.subsystem_vendor),
     )?;
     wr32(out, 0x60, u32::from(s.revision))?;
-    wr64(out, 0x70, 1)?; // clPdbProperties bit 0 (PCIe root port / sysmem access)
+    wr8(out, 0x68, s.oor_arch)?; // oorArch
+    wr64(out, 0x70, 1)?; // clPdbProperties bit 0 (PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE)
     wr8(out, 0x7c, u8::from(s.behind_bridge))?; // bGpuBehindBridge
     wr8(out, 0x7d, u8::from(s.flr_supported))?; // bFlrSupported
     wr8(out, 0x7e, u8::from(s.bar0_64b))?; // b64bBar0Supported
+    wr8(out, 0x84, u8::from(s.upstream_l0s_unsupported))?; // bUpstreamL0sUnsupported
+    wr8(out, 0x85, u8::from(s.upstream_l1_unsupported))?; // bUpstreamL1Unsupported
+    wr8(out, 0x89, u8::from(s.upstream_address_valid))?; // upstreamAddressValid
+    write_bus_info(out, 0x8a, &s.fhb_bus_info)?; // FHBBusInfo
+    write_bus_info(out, 0x94, &s.chipset_id_info)?; // chipsetIDInfo
+    wr32(out, 0x344, s.hypervisor_type)?; // hypervisorType (4 = OS_HYPERVISOR_UNKNOWN)
     wr8(out, 0x34a, u8::from(s.is_passthru))?; // bIsPassthru
     wr32(out, 0x384, s.link_cap)?; // PCI_EXP_LNKCAP
     wr64(out, 0x398, s.host_page_size)
@@ -1706,6 +1856,12 @@ pub struct StaticInfo {
     /// The client heap: the largest region that is not protected, less its reserved part.
     pub heap_base: u64,
     pub heap_limit: u64,
+    /// GSP-RM 615: the heap size the stock CPU-RM reports for this region table (`fb_heap_gmc::pma_total`); 0 when
+    /// not known (580).
+    pub pma_total: u64,
+    /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
+    /// decoded (580).
+    pub is_tesla: bool,
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -1715,6 +1871,50 @@ fn hex_digit(c: u8) -> Option<u8> {
         b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     }
+}
+
+/// Decodes an R580 `NV2080_CTRL_GPU_GET_GID_INFO_PARAMS` payload (`length` + `data[256]`) into
+/// its canonical 16-byte binary GPU UUID.
+///
+/// Accepts a 16-byte binary GID (`length == 16`) or a canonical ASCII GID
+/// `"GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"` (`length` in `40..=256`, with any trailing bytes
+/// past byte 40 required to be NUL padding). Returns `None` on malformed length or syntax.
+pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
+    if length > 256 || data.len() < length {
+        return None;
+    }
+    let slice = &data[..length];
+    if length == 16 {
+        let mut u = [0u8; 16];
+        copy(&mut u, slice);
+        return Some(u);
+    }
+    if length >= 40 && slice[0] == b'G' && slice[1] == b'P' && slice[2] == b'U' && slice[3] == b'-'
+    {
+        if slice[12] != b'-' || slice[17] != b'-' || slice[22] != b'-' || slice[27] != b'-' {
+            return None;
+        }
+        for &c in &slice[40..] {
+            if c != 0 {
+                return None;
+            }
+        }
+        let mut u = [0u8; 16];
+        let mut n = 0usize;
+        let mut idx = 4usize;
+        while idx < 40 {
+            if idx == 12 || idx == 17 || idx == 22 || idx == 27 {
+                idx += 1;
+                continue;
+            }
+            let v = hex_digit(slice[idx])?;
+            u[n / 2] |= v << if n & 1 == 0 { 4 } else { 0 };
+            n += 1;
+            idx += 1;
+        }
+        return Some(u);
+    }
+    None
 }
 
 pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
@@ -1738,33 +1938,8 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
     // gidInfo (NV2080_CTRL_GPU_GET_GID_INFO_PARAMS): index, flags, length, data[256]; binary (16 bytes) or ASCII
     // "GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
     let glen = rd32(b, GID + 8)? as usize;
-    let data = span(b, GID + 12, glen.min(256))?;
-    if glen == 16 {
-        let mut u = [0u8; 16];
-        copy(&mut u, data);
-        s.uuid = Some(u);
-    } else if glen >= 40
-        && data.len() >= 40
-        && data[0] == b'G'
-        && data[1] == b'P'
-        && data[2] == b'U'
-        && data[3] == b'-'
-    {
-        let mut u = [0u8; 16];
-        let mut n = 0usize;
-        for &c in data[4..].iter() {
-            if n == 32 {
-                break;
-            }
-            if let Some(v) = hex_digit(c) {
-                u[n / 2] |= v << if n & 1 == 0 { 4 } else { 0 };
-                n += 1;
-            }
-        }
-        if n == 32 {
-            s.uuid = Some(u);
-        }
-    }
+    let data = span(b, GID + 12, 256)?;
+    s.uuid = decode_gid_uuid(glen, data);
     let regions = (rd32(b, FB_REGIONS)? as usize).min(16);
     let mut best = 0u64;
     for i in 0..regions {
@@ -1787,12 +1962,85 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
     Ok(s)
 }
 
+/// `NV2080_CTRL_CMD_PERF_BOOST` (8 B CPU-RM control: `u32 flags @ 0`, `u32 duration @ 4`).
+pub const CMD_PERF_BOOST: u32 = 0x2080_200a;
+/// `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X` (8 B physical/GSP-RM control:
+/// `NvBool flags @ 0` + 3 pad bytes, `NvU32 duration @ 4`).
+pub const CMD_INTERNAL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
+pub const LEN_INTERNAL_PERF_BOOST_SET_2X: usize = 8;
+/// `NV2080_CTRL_PERF_BOOST_DURATION_*` (seconds).
+pub const PERF_BOOST_DURATION_MAX: u32 = 3600;
+pub const PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
+
+/// Validates `NV2080_CTRL_PERF_BOOST_PARAMS` (`params`, 8 B) and encodes
+/// `NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X` into `out` (8 B), matching OpenRM
+/// `subdeviceCtrlCmdKPerfBoost_IMPL` / `kperfBoostSet_IMPL`. Returns `(flags, duration)` on
+/// success or `NV_ERR_INVALID_ARGUMENT` (`0x1f`) on invalid length or out-of-range duration.
+#[inline]
+pub fn translate_perf_boost_2x(
+    params: &[u8],
+    out: &mut [u8],
+) -> core::result::Result<(u32, u32), u32> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if params.len() < LEN_INTERNAL_PERF_BOOST_SET_2X || out.len() < LEN_INTERNAL_PERF_BOOST_SET_2X {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    let flags = rd32(params, 0).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    let duration = rd32(params, 4).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    if duration != PERF_BOOST_DURATION_INFINITE && duration > PERF_BOOST_DURATION_MAX {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    wr32(out, 0, flags & 0xff).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr32(out, 4, duration).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    Ok((flags, duration))
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn nvgi_wrapped_prom_starts_at_the_first_pci_rom_image() {
+        // A100 PCIe 40 GB PROM: an "NVGI" header, then the PCI ROM image (0x55aa) at 0x5e00.
+        let mut prom = vec![0u8; 0x1_0000];
+        prom[..4].copy_from_slice(b"NVGI");
+        prom[0x5dc..0x5de].copy_from_slice(&[0x55, 0xaa]); // unaligned 0x55aa bytes inside the header area
+        prom[0x5e00..0x5e02].copy_from_slice(&[0x55, 0xaa]);
+        let rd32 = |p: &[u8], o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
+        assert_eq!(pci_rom_offset(|o| rd32(&prom, o), prom.len()), 0x5e00);
+        // A plain ROM (and an NVGI header with no PCI image) keeps offset 0.
+        let mut plain = vec![0u8; 0x1000];
+        plain[..2].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(pci_rom_offset(|o| rd32(&plain, o), plain.len()), 0);
+        let mut bare = vec![0u8; 0x1000];
+        bare[..4].copy_from_slice(b"NVGI");
+        assert_eq!(pci_rom_offset(|o| rd32(&bare, o), bare.len()), 0);
+    }
+
+    #[test]
+    fn short_prom_reads_only_whole_words_below_len() {
+        // `rd32` may read only a whole word below `len`; a reader that indexes the slice panics otherwise.
+        let rd32 = |p: &[u8], o: usize| {
+            u32::from_le_bytes(p[o..o + 4].try_into().expect("read past the PROM"))
+        };
+        for len in 0..4 {
+            let p = vec![0u8; len];
+            assert_eq!(pci_rom_offset(|o| rd32(&p, o), len), 0);
+        }
+        // An NVGI PROM of 0x201 bytes: the word at 0x200 does not fit, so it is not read.
+        let mut p = vec![0u8; 0x201];
+        p[..4].copy_from_slice(b"NVGI");
+        p[0x200] = 0x55;
+        assert_eq!(pci_rom_offset(|o| rd32(&p, o), p.len()), 0);
+        // The last whole word fits: an image at 0x200 in a 0x204-byte PROM is found.
+        let mut p = vec![0u8; 0x204];
+        p[..4].copy_from_slice(b"NVGI");
+        p[0x200..0x202].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(pci_rom_offset(|o| rd32(&p, o), p.len()), 0x200);
+    }
 
     #[test]
     fn booters_parse_as_on_the_rtx_3090() {
@@ -1946,6 +2194,27 @@ mod tests {
         wr32(&mut rom, 0x306, end as u32).unwrap();
         wr32(&mut rom, end, 60 << 16 | 2 << 8 | 1).unwrap();
         assert_eq!(find_fwsec(&rom).unwrap().desc, 0x400);
+    }
+
+    #[test]
+    fn find_fwsec_for_family_falls_back_to_v2_on_ga100_only() {
+        let mut rom = rom_with_fwsec();
+        rom[0x304] = 0x05;
+        for (i, v) in V2.iter().enumerate() {
+            wr32(&mut rom, 0x400 + 4 * i, *v).unwrap();
+        }
+        // V2-only PROM (A100 PCIe 40 GB, #584): Turing and GA100 accept V2; GA10x refuses it.
+        let (v_tu, is_v2_tu) = find_fwsec_for_family(&rom, GspFirmwareChipFamily::Tu10x).unwrap();
+        assert!(is_v2_tu);
+        assert_eq!(v_tu.desc, 0x400);
+        let (v_ga100, is_v2_ga100) =
+            find_fwsec_for_family(&rom, GspFirmwareChipFamily::Ga100).unwrap();
+        assert!(is_v2_ga100);
+        assert_eq!(v_ga100.desc, 0x400);
+        assert_eq!(
+            find_fwsec_for_family(&rom, GspFirmwareChipFamily::Ga10x),
+            Err(Error::NotFound)
+        );
     }
 
     #[test]
@@ -2234,6 +2503,20 @@ mod tests {
         assert_eq!(ga100.frts_size, 0);
 
         let mut buf = vec![0u8; SYSTEM_INFO_BYTES];
+        let fhb = BusInfo {
+            device_id: 0x4668,
+            vendor_id: 0x8086,
+            subdevice_id: 0x7d25,
+            subvendor_id: 0x1462,
+            revision_id: 0x02,
+        };
+        let chipset = BusInfo {
+            device_id: 0x1c46,
+            vendor_id: 0x8086,
+            subdevice_id: 0x7d25,
+            subvendor_id: 0x1462,
+            revision_id: 0x05,
+        };
         let s = SystemInfo {
             bdf: (1u64 << 32) | (0xb3 << 8) | 2,
             pci_config_mirror_base: 0x09_2000,
@@ -2241,6 +2524,12 @@ mod tests {
             behind_bridge: true,
             flr_supported: true,
             bar0_64b: true,
+            upstream_l0s_unsupported: true,
+            upstream_l1_unsupported: false,
+            upstream_address_valid: true,
+            fhb_bus_info: fhb,
+            chipset_id_info: chipset,
+            hypervisor_type: HYPERVISOR_KVM,
             is_passthru: true,
             link_cap: 0x0043_f104,
             host_page_size: 4096,
@@ -2254,8 +2543,26 @@ mod tests {
         assert_eq!(buf[0x7c], 1);
         assert_eq!(buf[0x7d], 1);
         assert_eq!(buf[0x7e], 1);
+        assert_eq!(buf[0x84], 1);
+        assert_eq!(buf[0x85], 0);
+        assert_eq!(buf[0x89], 1);
+        assert_eq!(rd16(&buf, 0x8a).unwrap(), 0x4668);
+        assert_eq!(rd16(&buf, 0x8c).unwrap(), 0x8086);
+        assert_eq!(rd16(&buf, 0x8e).unwrap(), 0x7d25);
+        assert_eq!(rd16(&buf, 0x90).unwrap(), 0x1462);
+        assert_eq!(buf[0x92], 0x02);
+        assert_eq!(rd16(&buf, 0x94).unwrap(), 0x1c46);
+        assert_eq!(rd16(&buf, 0x96).unwrap(), 0x8086);
+        assert_eq!(buf[0x9c], 0x05);
+        assert_eq!(rd32(&buf, 0x344).unwrap(), HYPERVISOR_KVM);
         assert_eq!(buf[0x34a], 1);
         assert_eq!(rd32(&buf, 0x384).unwrap(), 0x0043_f104);
+
+        // Bare-metal default must encode OS_HYPERVISOR_UNKNOWN (4), never OS_HYPERVISOR_XEN (0).
+        let mut bm = vec![0u8; SYSTEM_INFO_BYTES];
+        write_system_info(&mut bm, &SystemInfo::default()).unwrap();
+        assert_eq!(rd32(&bm, 0x344).unwrap(), HYPERVISOR_UNKNOWN);
+        assert_eq!(bm[0x34a], 0);
     }
 
     #[test]
@@ -2555,6 +2862,113 @@ mod tests {
     }
 
     #[test]
+    fn bar1_zero_len_covers_exactly_what_the_window_shows() {
+        const MIB: u64 = 1 << 20;
+        let pieces = |at: u64, end: u64, mapped: u64| {
+            let (mut at, mut v) = (at, Vec::new());
+            while let Some(len) = bar1_zero_len(at, end, mapped) {
+                v.push((at, len));
+                at += len;
+            }
+            v
+        };
+        // A cursor, and a block that starts and ends inside a 16 MiB piece.
+        assert_eq!(pieces(0x5000, 0x6000, 8192 * MIB), [(0x5000, 0x1000)]);
+        assert_eq!(
+            pieces(15 * MIB, 33 * MIB, 8192 * MIB),
+            [(15 * MIB, MIB), (16 * MIB, 16 * MIB), (32 * MIB, MIB)]
+        );
+        // A 256 MiB window: up to its end, and nothing above it.
+        assert_eq!(pieces(255 * MIB, 300 * MIB, 256 * MIB), [(255 * MIB, MIB)]);
+        assert_eq!(pieces(256 * MIB, 300 * MIB, 256 * MIB), []);
+        // No window, an empty block.
+        assert_eq!(pieces(0, MIB, 0), []);
+        assert_eq!(pieces(MIB, MIB, 256 * MIB), []);
+    }
+
+    #[test]
+    fn zero_vram_range_zeroes_tail_above_bar1_and_fails_closed_on_error() {
+        const MIB: u64 = 1 << 20;
+        // Straddling 256 MiB BAR1 boundary: prefix via BAR1, tail via BAR0.
+        let mut bar1_ops = Vec::new();
+        let mut bar0_ops = Vec::new();
+        assert_eq!(
+            zero_vram_range(
+                255 * MIB,
+                45 * MIB,
+                256 * MIB,
+                -22i32,
+                |at, len| {
+                    bar1_ops.push((at, len));
+                    true
+                },
+                |at, len| {
+                    bar0_ops.push((at, len));
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(bar1_ops, vec![(255 * MIB, MIB)]);
+        assert_eq!(bar0_ops, vec![(256 * MIB, 44 * MIB)]);
+
+        // Completely above BAR1 window (or bar1_mapped == 0): full extent goes through BAR0.
+        let mut bar0_only = Vec::new();
+        assert_eq!(
+            zero_vram_range(
+                256 * MIB,
+                8 * MIB,
+                256 * MIB,
+                -22i32,
+                |_, _| panic!("BAR1 must not be called above bar1_mapped"),
+                |at, len| {
+                    bar0_only.push((at, len));
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(bar0_only, vec![(256 * MIB, 8 * MIB)]);
+
+        // BAR0 failure on the tail above BAR1 fails closed (never reports Ok).
+        assert_eq!(
+            zero_vram_range(
+                255 * MIB,
+                2 * MIB,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Err(-5i32),
+            ),
+            Err(-5)
+        );
+
+        // Unaligned / overflowing spans fail closed with EINVAL before touching hardware.
+        assert_eq!(
+            zero_vram_range(
+                0x1001,
+                0x1000,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Ok(())
+            ),
+            Err(-22)
+        );
+        assert_eq!(
+            zero_vram_range(
+                u64::MAX - 0xfff,
+                0x2000,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Ok(())
+            ),
+            Err(-22)
+        );
+    }
+
+    #[test]
     fn bar1_identity_extent_rounds_the_last_pd0_up() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
@@ -2670,5 +3084,52 @@ mod tests {
         assert_eq!(rd16(&buf, 0x5e).unwrap(), 0x0b19);
         assert_eq!(rd32(&buf, 0x60).unwrap(), 0xa1);
         assert_eq!(buf[0x7e], 0); // 32-bit BAR0
+    }
+
+    #[test]
+    fn perf_boost_translation_matches_control_table_and_bounds() {
+        const RMCTRL_ROUTE_TO_PHYSICAL: u32 = 0x40;
+        const RMCTRL_INTERNAL: u32 = 0x80;
+
+        let user_ctrl = crate::rmapi::server::control_info(CMD_PERF_BOOST).unwrap();
+        assert_eq!(
+            user_ctrl.param_size as usize,
+            LEN_INTERNAL_PERF_BOOST_SET_2X
+        );
+        assert_eq!(user_ctrl.flags & RMCTRL_ROUTE_TO_PHYSICAL, 0);
+
+        let phys_ctrl = crate::rmapi::server::control_info(CMD_INTERNAL_PERF_BOOST_SET_2X).unwrap();
+        assert_eq!(
+            phys_ctrl.param_size as usize,
+            LEN_INTERNAL_PERF_BOOST_SET_2X
+        );
+        assert_ne!(phys_ctrl.flags & RMCTRL_ROUTE_TO_PHYSICAL, 0);
+        assert_ne!(phys_ctrl.flags & RMCTRL_INTERNAL, 0);
+
+        // Flags truncate to NvBool (low 8 bits) with padding bytes zeroed; INFINITE allowed.
+        let mut req = [0u8; 8];
+        let mut out = [0xaau8; 8];
+        wr32(&mut req, 0, 0xdead_be12).unwrap();
+        wr32(&mut req, 4, PERF_BOOST_DURATION_INFINITE).unwrap();
+        assert_eq!(
+            translate_perf_boost_2x(&req, &mut out),
+            Ok((0xdead_be12, PERF_BOOST_DURATION_INFINITE))
+        );
+        assert_eq!(out, [0x12, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]);
+
+        // Max valid finite duration (3600 s) succeeds; 3601 s and 0xfffffffe fail with 0x1f.
+        wr32(&mut req, 0, 0x02).unwrap();
+        wr32(&mut req, 4, PERF_BOOST_DURATION_MAX).unwrap();
+        assert!(translate_perf_boost_2x(&req, &mut out).is_ok());
+
+        wr32(&mut req, 4, PERF_BOOST_DURATION_MAX + 1).unwrap();
+        assert_eq!(translate_perf_boost_2x(&req, &mut out), Err(0x1f));
+
+        wr32(&mut req, 4, PERF_BOOST_DURATION_INFINITE - 1).unwrap();
+        assert_eq!(translate_perf_boost_2x(&req, &mut out), Err(0x1f));
+
+        // Short buffers rejected.
+        assert_eq!(translate_perf_boost_2x(&req[..4], &mut out), Err(0x1f));
+        assert_eq!(translate_perf_boost_2x(&req, &mut out[..4]), Err(0x1f));
     }
 }

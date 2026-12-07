@@ -1,0 +1,55 @@
+{
+  "uncalled_total": 759,
+  "dead_code_total": 73,
+  "shards": {
+    "gpu-boot": {
+      "desc": "GPU boot / firmware path (GSP, ACR/SEC2, PMU, Falcon, LSF, WPR, ROM/VBIOS, devinit)",
+      "uncalled": 91,
+      "files": 32,
+      "dead_code": 0
+    },
+    "gpu-engines-clock": {
+      "desc": "GPU engines + clock/power (GR/FECS, CE/copy, FIFO, runlist, NVDEC, clock tree, thermal, voltage, ASPM)",
+      "uncalled": 79,
+      "files": 31,
+      "dead_code": 0
+    },
+    "gpu-hal-core": {
+      "desc": "GPU HAL and core object model (legacy_hal, arch, registers, gv100*, base/bringup, instances)",
+      "uncalled": 51,
+      "files": 11,
+      "dead_code": 0
+    },
+    "gpu-bus-display": {
+      "desc": "GPU bus / fabric / display (PCIe/PF, MC, IRQ/MSI-X, NVLink, display, SR-IOV, ECC, L2, multi-GPU)",
+      "uncalled": 88,
+      "files": 26,
+      "dead_code": 0
+    },
+    "mmu": {
+      "desc": "MMU / page tables / TLB / fault buffers",
+      "uncalled": 54,
+      "files": 21,
+      "dead_code": 0
+    },
+    "api-surface": {
+      "desc": "UVM interface, common ABI crate, RM API/controls/events/transport/system memory, compute, hardware",
+      "uncalled": 90,
+      "files": 30,
+      "dead_code": 4
+    },
+    "kernel-uvm": {
+      "desc": "Kernel crate: UVM FFI, memory/VRAM, page tables, fault, BAR/WPR/DMA",
+      "uncalled": 135,
+      "files": 10,
+      "dead_code": 0
+    },
+    "kernel-runtime": {
+      "desc": "Kernel crate: adapter/devinit, GPU objects, FIFO, IRQ, timers, clock store, modeset, ROM, registry",
+      "uncalled": 171,
+      "files": 33,
+      "dead_code": 69
+    }
+  },
+  "kernel_warnings": 8
+}

@@ -263,12 +263,15 @@ def bench_llama_cpp() -> dict:
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed rc={proc.returncode}: {proc.stderr[-500:]}")
     rows = json.loads(proc.stdout)
+    workloads = {(512, 0): "llama_pp512_tps", (0, 128): "llama_tg128_tps"}
     res = {}
     for row in rows:
-        if row.get("n_prompt", 0) > 0 and row.get("n_gen", 0) == 0:
-            res["llama_pp512_tps"] = round(float(row["avg_ts"]), 2)
-        elif row.get("n_gen", 0) > 0 and row.get("n_prompt", 0) == 0:
-            res["llama_tg128_tps"] = round(float(row["avg_ts"]), 2)
+        metric = workloads.get((row.get("n_prompt"), row.get("n_gen")))
+        if metric is not None:
+            res[metric] = round(float(row["avg_ts"]), 2)
+    missing_metrics = [metric for metric in workloads.values() if metric not in res]
+    if missing_metrics:
+        raise RuntimeError(f"llama-bench missing requested results: {', '.join(missing_metrics)}")
     return res
 
 

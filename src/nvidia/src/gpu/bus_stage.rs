@@ -244,13 +244,11 @@ pub fn load_slot_188<S: LoadServices>(
     Ok(NvStatus::OK)
 }
 
-/// _nv018640rm, the GV100 function at OBJBUS+220, with the functions it calls
-/// at OBJBUS+210 (_nv018450rm), 370 (_nv018468rm), 230 (_nv018641rm) and 228
-/// (_nv018636rm, which returns success).
-pub fn load_slot_220<S: LoadServices>(
+/// Shared prefix of OBJBUS+220 (_nv018640rm) through OBJBUS+370.
+fn enable_bus_interrupts<S: RegisterIo + Diagnostics>(
     services: &mut S,
-    mut state: State,
-) -> Result<(State, NvStatus), NvStatus> {
+    mask: &mut u32,
+) -> Result<(), NvStatus> {
     if services.read32(BUS_INTR_0)? & 8 != 0 {
         let address = services.read32(TIMEOUT_ADDRESS)?;
         let detail = services.read32(TIMEOUT_DETAIL)?;
@@ -267,8 +265,69 @@ pub fn load_slot_220<S: LoadServices>(
         services.write32(BUS_INTR_0, pending | 8)?;
     }
     // _nv018468rm.
-    state.bus_668 |= INTERRUPT_MASK_AT_LOAD;
-    services.write32(BUS_INTR_EN_0, state.bus_668)?;
+    *mask |= INTERRUPT_MASK_AT_LOAD;
+    services.write32(BUS_INTR_EN_0, *mask)
+}
+
+const GP104_BUS_WINDOWS: [u32; 2] = [0x12_2310, 0x12_232c];
+
+/// A fresh PCI owner cannot tell from POST whether the previous owner's
+/// OBJBUS+220 and GPU+788 writes finished. Check their register effects.
+pub fn gp104_devinit_bus_ready(io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
+    let interrupts = INTERRUPT_MASK_AT_CONSTRUCT | INTERRUPT_MASK_AT_LOAD;
+    let mut ready = true;
+    for (reg, mask, expected) in [
+        (BUS_INTR_EN_0, interrupts, interrupts),
+        (GP104_BUS_WINDOWS[0], 0x3_ffff, 0x800),
+        (GP104_BUS_WINDOWS[1], 0x3_ffff, 0x800),
+        (BUS_INTR_0, 0xe, 0),
+        (TIMEOUT_ADDRESS, u32::MAX, 0),
+    ] {
+        let value = io.read32(reg)?;
+        if value == u32::MAX || value >> 20 == 0xbad {
+            return Err(INVALID_STATE);
+        }
+        ready &= value & mask == expected;
+    }
+    Ok(ready)
+}
+
+/// GP104 OBJBUS+220 and GPU+788 on the single-GPU return from _nv000283rm.
+pub fn gp104_finish_devinit<S: RegisterIo + Diagnostics>(
+    services: &mut S,
+    bus_668: &mut u32,
+    mut log_fault: impl FnMut(u32, u32, u32),
+) -> Result<(), NvStatus> {
+    enable_bus_interrupts(services, bus_668)?;
+    // OBJBUS+230 (_nv018642rm) returns immediately. OBJBUS+228 is _nv018638rm.
+    for register in GP104_BUS_WINDOWS {
+        let value = services.read32(register)?;
+        services.write32(register, value & 0xfffc_0000 | 0x800)?;
+    }
+    // GPU+788 (_nv031065rm) reads all three words even if no interrupt is pending.
+    let pending = services.read32(BUS_INTR_0)?;
+    let address = services.read32(TIMEOUT_ADDRESS)?;
+    let detail = services.read32(0x908c)?;
+    if pending & 0xe != 0 && address & 1 != 0 && detail & 0xbadf_5100 == 0xbadf_5100 {
+        let location = if address & 2 == 0 {
+            0xd5_1100
+        } else {
+            0xcf_1100
+        };
+        log_fault(location, address & 0xff_fffc, detail);
+    }
+    services.write32(BUS_INTR_0, 0xe)?;
+    services.write32(TIMEOUT_ADDRESS, 0)
+}
+
+/// _nv018640rm, the GV100 function at OBJBUS+220, with the functions it calls
+/// at OBJBUS+210 (_nv018450rm), 370 (_nv018468rm), 230 (_nv018641rm) and 228
+/// (_nv018636rm, which returns success).
+pub fn load_slot_220<S: LoadServices>(
+    services: &mut S,
+    mut state: State,
+) -> Result<(State, NvStatus), NvStatus> {
+    enable_bus_interrupts(services, &mut state.bus_668)?;
     // _nv018641rm.
     let timeout = services.read32(TIMEOUT)?;
     if timeout & 0x00ff_e000 == 0 {
@@ -397,6 +456,72 @@ mod tests {
             Ok(byte.wrapping_add(id as u8))
         }
     }
+    #[test]
+    fn gp104_rebind_checks_each_finalization_write() {
+        let complete = [
+            (
+                BUS_INTR_EN_0,
+                INTERRUPT_MASK_AT_CONSTRUCT | INTERRUPT_MASK_AT_LOAD,
+            ),
+            (GP104_BUS_WINDOWS[0], 0xff80_0800),
+            (GP104_BUS_WINDOWS[1], 0x0004_0800),
+            (BUS_INTR_0, 0x10),
+            (TIMEOUT_ADDRESS, 0),
+        ];
+        assert_eq!(
+            gp104_devinit_bus_ready(&mut Model::with_reads(&complete)),
+            Ok(true)
+        );
+        for (index, unfinished) in [0, 0x78, 0x400, 8, 0x12345].into_iter().enumerate() {
+            let mut partial = complete;
+            partial[index].1 = unfinished;
+            assert_eq!(
+                gp104_devinit_bus_ready(&mut Model::with_reads(&partial)),
+                Ok(false)
+            );
+            for invalid in [u32::MAX, 0xbad0_0800] {
+                partial[index].1 = invalid;
+                assert_eq!(
+                    gp104_devinit_bus_ready(&mut Model::with_reads(&partial)),
+                    Err(INVALID_STATE)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gp104_devinit_finish_matches_original() {
+        for row in include_str!("../../../../tests/oracles/gp104-devinit-finish.txt").lines() {
+            let mut fields = row.split('|');
+            let mask = u32::from_str_radix(fields.next().unwrap(), 16).unwrap();
+            let diagnostics = fields.next().unwrap();
+            let registers = fields.next().unwrap();
+            let reads: Vec<_> = registers
+                .split_whitespace()
+                .filter_map(|op| op.strip_prefix("r:"))
+                .map(|op| {
+                    let (reg, val) = op.split_once(':').unwrap();
+                    (
+                        u32::from_str_radix(reg, 16).unwrap(),
+                        u32::from_str_radix(val, 16).unwrap(),
+                    )
+                })
+                .collect();
+            let mut io = Model::with_reads(&reads);
+            let mut bus_668 = INTERRUPT_MASK_AT_CONSTRUCT;
+            let mut fault = String::new();
+            gp104_finish_devinit(&mut io, &mut bus_668, |location, address, detail| {
+                fault = format!("{location:x},{address:x},{detail:x}");
+            })
+            .unwrap();
+            assert_eq!(bus_668, mask);
+            assert_eq!(fault, diagnostics);
+            io.trace
+                .retain(|entry| entry.starts_with("r:") || entry.starts_with("w:"));
+            assert_eq!(io.trace.join(" "), registers);
+        }
+    }
+
     impl RegisterIo for Model {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             let value = self
